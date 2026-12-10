@@ -347,17 +347,25 @@ class RateLimitRetryTests(unittest.TestCase):
                           '"upstream":"groq","model":"m"}'),
                 ], "", 0, False, 0.0
 
+            def fake_incus(*_args, **_kwargs):
+                # run_attempt's cleanup runs `incus stop`; the assertion is about
+                # the retry count, and CI has no incus installed, so the real
+                # call would exit the test process instead of exercising it.
+                return None
+
             orig = (
                 best_of_n.launch, best_of_n.seed_home, best_of_n.write_pin_settings,
                 best_of_n.push_home, best_of_n.push_binary, best_of_n.ensure_binary_deps,
                 best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines,
+                best_of_n.run_incus,
             )
             (best_of_n.launch, best_of_n.seed_home, best_of_n.write_pin_settings,
              best_of_n.push_home, best_of_n.push_binary, best_of_n.ensure_binary_deps,
-             best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines) = (
+             best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines,
+             best_of_n.run_incus) = (
                 fake_launch, fake_seed, fake_pin,
                 fake_push_home, fake_push_binary, fake_deps,
-                fake_push_task, fake_exec, fake_stream,
+                fake_push_task, fake_exec, fake_stream, fake_incus,
             )
             try:
                 rec = best_of_n.run_attempt(
@@ -373,7 +381,8 @@ class RateLimitRetryTests(unittest.TestCase):
             finally:
                 (best_of_n.launch, best_of_n.seed_home, best_of_n.write_pin_settings,
                  best_of_n.push_home, best_of_n.push_binary, best_of_n.ensure_binary_deps,
-                 best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines) = orig
+                 best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines,
+                 best_of_n.run_incus) = orig
         finally:
             best_of_n.time.sleep = real_sleep
 
