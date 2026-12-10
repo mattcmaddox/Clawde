@@ -3721,22 +3721,50 @@ pub mod config {
         ///
         /// `cfg!(test)` is not enough: a test in a *dependent* crate compiles
         /// this crate without `cfg(test)`, which is exactly how a TUI test
-        /// managed to rewrite the real settings file. Cargo places every test
-        /// executable under `<target>/<profile>/deps/`, while a built binary
-        /// sits in `<target>/<profile>/` — so that path segment is the signal
-        /// that works for every crate. Cached: the executable cannot change
-        /// mid-process.
+        /// managed to rewrite the real settings file. Cargo places test
+        /// executables either under `<target>/<profile>/deps/` or, on layouts
+        /// that keep build artifacts in the `build` tree, under
+        /// `<target>/<profile>/build/<crate>/<hash>/out/`; a built binary sits
+        /// in `<target>/<profile>/`. Those artifact directories are the signal
+        /// that works for every crate, whichever layout the toolchain picks
+        /// (CI used the second one, which made this crate's own tests resolve
+        /// the real `~/.config/clawde` and fail). Cached: the executable cannot
+        /// change mid-process.
         pub(crate) fn running_under_cargo_test() -> bool {
             static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *CACHE.get_or_init(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| {
-                        exe.parent()
-                            .and_then(|dir| dir.file_name().map(|name| name == "deps"))
-                    })
-                    .unwrap_or(false)
+                // This crate's own harness always knows it is a test build.
+                cfg!(test)
+                    || std::env::current_exe()
+                        .map(|exe| Self::looks_like_cargo_test_binary(&exe))
+                        .unwrap_or(false)
             })
+        }
+
+        /// Whether `exe` lives in one of cargo's test-executable directories.
+        ///
+        /// Separated from [`Self::running_under_cargo_test`] so the layout rules
+        /// are unit-testable: both layouts are recognized by their path, and a
+        /// real install path (`<target>/<profile>/clawde`) is not.
+        pub(crate) fn looks_like_cargo_test_binary(exe: &std::path::Path) -> bool {
+            let Some(dir) = exe.parent() else {
+                return false;
+            };
+            if dir.file_name().map(|name| name == "deps").unwrap_or(false) {
+                return true;
+            }
+            // `<target>/<profile>/build/<crate>/<hash>/out/<test-exe>`: the
+            // test binary sits in a build-script `OUT_DIR`, four levels below
+            // the `build` directory.
+            if dir.file_name().map(|name| name == "out").unwrap_or(false) {
+                return dir.ancestors().take(5).any(|ancestor| {
+                    ancestor
+                        .file_name()
+                        .map(|name| name == "build")
+                        .unwrap_or(false)
+                });
+            }
+            false
         }
 
         /// Full path to the global settings JSON file.
@@ -9344,6 +9372,30 @@ mod tests {
             "the developer's real ~/.clawde must never be in scope for a test: {}",
             path.display()
         );
+    }
+
+    /// The test-harness detection itself: both cargo layouts must be
+    /// recognized, because CI runs test executables out of a build-script
+    /// `OUT_DIR` while a local run puts them in `deps/`.
+    #[test]
+    fn cargo_test_binary_layouts_are_recognized() {
+        use std::path::Path;
+        let looks_like = crate::config::Settings::looks_like_cargo_test_binary;
+
+        assert!(looks_like(Path::new(
+            "/w/src-rust/target/debug/deps/clawde_core-0123456789abcdef"
+        )));
+        assert!(looks_like(Path::new(
+            "/w/src-rust/target/debug/build/clawde-core/8a204d8462fca495/out/clawde_core-8a204d8462fca495"
+        )));
+
+        // A built binary (the shape the idle-CPU probe and users run) must not
+        // read as a test harness, or every production path would move into a
+        // scratch directory.
+        assert!(!looks_like(Path::new("/w/src-rust/target/debug/clawde")));
+        assert!(!looks_like(Path::new("/usr/local/bin/clawde")));
+        // An `out` directory alone is not cargo's build tree.
+        assert!(!looks_like(Path::new("/home/me/out/clawde")));
     }
 
     /// The mutable runtime-state root must never resolve into the developer's
