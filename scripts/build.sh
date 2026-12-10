@@ -19,7 +19,7 @@
 #   ./build.sh clean               remove build artifacts
 #
 # Platform legs:
-#   linux-x86_64   container (rust:1.98-bookworm)  (this machine)
+#   linux-x86_64   container (rust:1.100-bookworm) (this machine)
 #   linux-aarch64  container + gcc-aarch64 cross   (this machine)
 # Windows and macOS legs were dropped (see docs/decisions/drop-windows-support.md
 # and the macOS note in the release runbook).
@@ -34,6 +34,12 @@
 # end-of-life in 2026-08; its security pool 404s mid-migration to the
 # archive, so it is no longer a reliable build base.) rustc must be >=1.98:
 # older std unconditionally references pidfd_spawnp@GLIBC_2.39 (1.91 does).
+#
+# The image tag also pins the compiler that produces shipped binaries: it is
+# 1.100.0, the version CI lints and tests with (.github/workflows/ci.yml), so a
+# release is never built by a compiler the suite has not seen. Bump this tag,
+# the prebaked image's FROM (scripts/docker/clawde-build.Dockerfile) and the
+# ci.yml pin in one commit.
 
 set -euo pipefail
 
@@ -47,7 +53,7 @@ PKG="clawde-cli"          # cargo package (its only binary is named `clawde`)
 BIN_NAME="clawde"         # binary name inside archives
 DIST_DIR="$REPO_ROOT/dist"
 INSTALL_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
-LINUX_BUILD_IMAGE="${LINUX_BUILD_IMAGE:-rust:1.98-bookworm}"  # glibc 2.36 floor; see header note
+LINUX_BUILD_IMAGE="${LINUX_BUILD_IMAGE:-rust:1.100.0-bookworm}"  # toolchain pin + glibc 2.36 floor; see header note
 # Override with the prebaked image (apt layer + aarch64 target baked in) to
 # skip per-leg package installs:  LINUX_BUILD_IMAGE=clawde-build:latest
 

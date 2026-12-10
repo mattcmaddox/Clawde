@@ -11,7 +11,7 @@
 #
 #   docker build -t clawde-build:latest -f scripts/docker/clawde-build.Dockerfile scripts/docker/
 
-FROM rust:1.98-bookworm
+FROM rust:1.100.0-bookworm
 
 RUN dpkg --add-architecture arm64 \
     && apt-get update -qq \

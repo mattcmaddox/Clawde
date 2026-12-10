@@ -58,12 +58,9 @@ jobs:
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "::notice::Release $LATEST → v$VERSION"
 
-      # Pinned to the toolchain CI tests with (ci.yml): a released binary must
-      # be built by a compiler that passed the suite, not by whatever `stable`
-      # resolves to on release day. Bump both pins together.
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
-
+      # No Rust toolchain: this job only stamps versions (python3/node). The
+      # released binaries are compiled inside the image pinned by the build
+      # jobs below.
       - name: Bump version in all sources
         run: |
           set -euo pipefail
@@ -115,24 +112,24 @@ jobs:
     runs-on: ubuntu-latest
     name: Build Linux x86_64
     needs: prepare
+    # The compiler that produces a shipped binary: scripts/build.sh compiles
+    # both Linux legs inside this image, not on the runner, so this tag — not a
+    # host rustup toolchain — is what pins the version. It matches the toolchain
+    # CI lints and tests with (ci.yml), so a release is built by a compiler the
+    # suite actually passed on. Bump this tag and the ci.yml pin in one commit.
+    env:
+      LINUX_BUILD_IMAGE: rust:1.100.0-bookworm
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
-
       - name: Cache cargo
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-rust/target
+          # Only the build tree is reusable: the container keeps its cargo home
+          # in named volumes, so ~/.cargo on the runner stays empty.
+          path: src-rust/target
           key: release-linux-x86_64-${{ hashFiles('src-rust/Cargo.lock') }}
 
       - name: Build
@@ -150,27 +147,21 @@ jobs:
     runs-on: ubuntu-latest
     name: Build Linux aarch64
     needs: prepare
+    # Same pinned image as the x86_64 leg: it carries the arm64 cross toolchain
+    # and installs it itself, so the runner needs neither Rust nor apt packages.
+    env:
+      LINUX_BUILD_IMAGE: rust:1.100.0-bookworm
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
-
-      - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-
       - name: Cache cargo
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src-rust/target
+          # Only the build tree is reusable: the container keeps its cargo home
+          # in named volumes, so ~/.cargo on the runner stays empty.
+          path: src-rust/target
           key: release-linux-aarch64-${{ hashFiles('src-rust/Cargo.lock') }}
 
       - name: Build
@@ -196,9 +187,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
-
+      # No Rust toolchain: this job only archives the downloaded binaries.
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:

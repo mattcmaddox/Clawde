@@ -58,14 +58,14 @@ Observed at the 2026-09-19 check, and the cause is local, not the address: nothi
 
 | Use | Why |
 |---|---|
-| **Docker (`build-one` legs)** — for anything SHIPPED | The release script builds in `rust:1.98-bookworm`, pinning a glibc 2.36 floor so artifacts run on older distros. buildbox's native glibc is 2.39 — bare-metal binaries would break on Debian 12 / Ubuntu 22.04. The script also self-installs the container's cross packages. |
+| **Docker (`build-one` legs)** — for anything SHIPPED | The release script builds in `rust:1.100.0-bookworm`, pinning a glibc 2.36 floor so artifacts run on older distros. buildbox's native glibc is 2.39 — bare-metal binaries would break on Debian 12 / Ubuntu 22.04. The script also self-installs the container's cross packages. |
 | **Bare metal cargo** — quick checks only | Fastest path (no container overhead, mold, native fs). Fine for compile smoke-tests or artifacts consumed only on this same machine. NEVER ship bare-metal artifacts to the release. |
 
 ## Prebaked image (skip apt on every leg)
 
-Stock `rust:1.98-bookworm` re-installs `pkg-config libasound2-dev cmake golang-go ninja-build libclang-dev` via apt inside a `--rm` container on **every** leg — ~1–3 min wasted each run. A prebaked image with the apt layer baked in removes that; Docker then caches everything.
+Stock `rust:1.100.0-bookworm` re-installs `pkg-config libasound2-dev cmake golang-go ninja-build libclang-dev` via apt inside a `--rm` container on **every** leg — ~1–3 min wasted each run. A prebaked image with the apt layer baked in removes that; Docker then caches everything.
 
-The image lives on buildbox as `clawde-build:latest` (built once, 2026-09-17; rebuild only when `scripts/build.sh`'s apt package list changes):
+The image lives on buildbox as `clawde-build:latest` (built once, 2026-09-17 against `rust:1.98-bookworm` — rebuild it now that the base is `rust:1.100.0-bookworm`, or the prebaked path silently builds with the old compiler; rebuild whenever `scripts/build.sh`'s apt package list or `FROM` changes):
 
 ```bash
 ssh -o BatchMode=yes buildbox 'docker images clawde-build --format "{{.Repository}}:{{.Tag}} {{.CreatedSince}}"'
