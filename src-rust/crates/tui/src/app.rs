@@ -7,6 +7,7 @@ use crate::dialog_select::{DialogSelectState, SelectItem};
 use crate::dialogs::McpApprovalDialogState;
 use crate::dialogs::PermissionRequest;
 use crate::diff_viewer::{build_turn_diff, DiffViewerState};
+use crate::editors::{EditorAction, TextEditor};
 use crate::export_dialog::{ExportDialogState, ExportFormat};
 use crate::import_config_dialog::ImportConfigDialogState;
 use crate::mcp_view::{McpServerView, McpToolView, McpViewState, McpViewStatus};
@@ -1562,6 +1563,10 @@ pub struct App {
     /// Mode-preset quick-pick overlay (/mode).
     pub mode_panel: crate::mode_panel::ModePanel,
     pub rustail_editor: RustailEditor,
+    /// Modal text editor for the project AGENTS.md (`/edit-agents`).
+    pub agents_editor: TextEditor,
+    /// Modal text editor for a skill markdown file (`/edit-skill <name>`).
+    pub skills_editor: TextEditor,
     /// Interactive theme creator + CRUD manager (/theme create).
     pub theme_creator: ThemeCreator,
     /// Current colour palette derived from the active theme.
@@ -1789,6 +1794,10 @@ pub struct App {
     pub pr_state: Option<String>,
     /// Current working directory path.
     pub current_dir: Option<String>,
+    /// Skill count shown in the footer, cached per working directory so the
+    /// per-frame call does not rescan the filesystem: `(dir, taken_at, count)`.
+    pub skill_count_cache:
+        std::cell::RefCell<Option<(std::path::PathBuf, std::time::Instant, usize)>>,
     /// Current git branch name.
     pub git_branch: Option<String>,
     /// Count of in-progress background tasks (drives the footer pill).
@@ -2402,6 +2411,8 @@ impl App {
             theme_screen: ThemeScreen::new(),
             mode_panel: crate::mode_panel::ModePanel::new(),
             rustail_editor: RustailEditor::new(),
+            agents_editor: TextEditor::new("AGENTS.md"),
+            skills_editor: TextEditor::new("Skill"),
             theme_creator: ThemeCreator::new(),
             palette: ColorPalette::for_theme("default"),
             stats_dialog: StatsDialogState::new(),
@@ -2503,6 +2514,7 @@ impl App {
             current_dir: std::env::current_dir()
                 .ok()
                 .and_then(|p| p.to_str().map(|s| s.to_string())),
+            skill_count_cache: std::cell::RefCell::new(None),
             git_branch: clawde_core::git_utils::get_repo_root(
                 std::env::current_dir()
                     .as_deref()
@@ -5630,6 +5642,13 @@ impl App {
             return false;
         }
 
+        // `/edit-skill <name>` opens the raw editor on that skill's markdown
+        // file; the name is resolved through skill discovery so project and
+        // global skills both work.
+        if cmd == "edit-skill" {
+            return self.open_skill_editor(args);
+        }
+
         self.intercept_slash_command(cmd)
     }
 
@@ -5683,6 +5702,10 @@ impl App {
                 // In-TUI editor for the mascot animation frames; saves back
                 // into rustail.rs (rebuild required to see the change).
                 self.rustail_editor.open();
+                true
+            }
+            "edit-agents" => {
+                self.open_agents_editor();
                 true
             }
             "stats" => {
@@ -6054,6 +6077,8 @@ impl App {
         self.session_browser.close();
         self.session_branching.close();
         self.tasks_overlay.close();
+        self.agents_editor.close();
+        self.skills_editor.close();
         self.plugin_list_overlay = None;
         self.close_attachments_overlay();
         self.export_dialog.dismiss();
@@ -6098,6 +6123,8 @@ impl App {
             || self.theme_creator.visible
             || self.mode_panel.visible
             || self.rustail_editor.visible
+            || self.agents_editor.visible
+            || self.skills_editor.visible
             || self.stats_dialog.visible
             || self.mcp_view.visible
             || self.agents_menu.visible
@@ -6366,6 +6393,109 @@ impl App {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    /// Number of skills discovered for the current project. The footer asks for
+    /// this every frame, so the result is cached for a couple of seconds rather
+    /// than rescanning the tree and reading every skill file on each draw.
+    pub fn skill_count(&self) -> usize {
+        const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+        let root = self.project_root();
+        let cached = self.skill_count_cache.borrow().clone();
+        if let Some((cached_root, taken_at, count)) = cached {
+            if cached_root == root && taken_at.elapsed() < CACHE_TTL {
+                return count;
+            }
+        }
+        let count = clawde_core::discover_skills(&root, &self.config.skills).len();
+        *self.skill_count_cache.borrow_mut() = Some((root, std::time::Instant::now(), count));
+        count
+    }
+
+    /// Open the raw editor on the project's AGENTS.md, creating it on first
+    /// save when it does not exist yet.
+    pub fn open_agents_editor(&mut self) -> bool {
+        let path = self.project_root().join("AGENTS.md");
+        self.close_secondary_views();
+        self.open_editor_file(true, &path)
+    }
+
+    /// Open the raw editor on the markdown file backing the named skill.
+    pub fn open_skill_editor(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.status_message = Some("Usage: /edit-skill <name>".to_string());
+            return true;
+        }
+        let root = self.project_root();
+        let skills = clawde_core::discover_skills(&root, &self.config.skills);
+        match skills.get(name) {
+            Some(skill) => {
+                let path = skill.source_path.clone();
+                self.close_secondary_views();
+                self.open_editor_file(false, &path)
+            }
+            None => {
+                // A name that does not resolve is a new project skill: open a
+                // template under `.clawde/skills/` so the same editor can
+                // create it. Reject names that would escape that directory.
+                let valid = name
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '-' || ch == '_');
+                if !valid {
+                    self.status_message = Some(format!(
+                        "Invalid skill name '{name}'. Use letters, digits, '-' or '_'."
+                    ));
+                    return true;
+                }
+                let path = root
+                    .join(".clawde")
+                    .join("skills")
+                    .join(format!("{name}.md"));
+                self.close_secondary_views();
+                if self.open_editor_file(false, &path) {
+                    self.skills_editor
+                        .insert_text(&format!("---\nname: {name}\ndescription: \n---\n"));
+                    // Land the cursor on the empty description line.
+                    self.skills_editor.cursor_row = 2;
+                    self.skills_editor.cursor_col = "description: ".chars().count();
+                    self.status_message = Some(format!(
+                        "New skill '{name}' — add a description and body, then save to create it."
+                    ));
+                }
+                true
+            }
+        }
+    }
+
+    /// Load `path` into the agents (`for_agents`) or skills editor.
+    fn open_editor_file(&mut self, for_agents: bool, path: &std::path::Path) -> bool {
+        let editor = if for_agents {
+            &mut self.agents_editor
+        } else {
+            &mut self.skills_editor
+        };
+        match editor.open(path) {
+            Ok(()) => true,
+            Err(err) => {
+                self.status_message = Some(format!("Cannot open {}: {err}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// Route bracketed-paste text into the open modal editor. Returns `false`
+    /// when no editor is open so the caller can fall through to the prompt.
+    pub fn paste_into_open_editor(&mut self, text: &str) -> bool {
+        if self.agents_editor.visible {
+            self.agents_editor.insert_text(text);
+            true
+        } else if self.skills_editor.visible {
+            self.skills_editor.insert_text(text);
+            true
+        } else {
+            false
+        }
     }
 
     fn refresh_global_search(&mut self) {
@@ -9456,6 +9586,53 @@ impl App {
             return false;
         }
 
+        // AGENTS.md / skill text editors intercept keys while open. Command
+        // chords resolve through the configurable TextEditor context so they
+        // stay rebindable; everything else is literal text entry or movement.
+        if self.agents_editor.visible || self.skills_editor.visible {
+            let action = key_event_to_keystroke(&key)
+                .and_then(|keystroke| {
+                    self.keybindings
+                        .resolve_single(&keystroke, &KeyContext::TextEditor)
+                })
+                .and_then(|result| match result {
+                    KeybindingResult::Action(action) if action.starts_with("editor") => {
+                        Some(action)
+                    }
+                    _ => None,
+                });
+            let editor = if self.agents_editor.visible {
+                &mut self.agents_editor
+            } else {
+                &mut self.skills_editor
+            };
+            let result = if action.as_deref() == Some("editorPaste") {
+                // Clipboard access stays in the app; the editor only receives
+                // the text (or a `None` that produces a footer hint).
+                let text = crate::image_paste::read_clipboard_text()
+                    .or_else(crate::image_paste::read_primary_text);
+                editor.paste_text(text.as_deref());
+                EditorAction::None
+            } else {
+                match action.as_deref().and_then(|a| editor.handle_action(a)) {
+                    Some(result) => result,
+                    None => editor.handle_key(key),
+                }
+            };
+            match result {
+                EditorAction::Saved(path) => self.push_notification(
+                    NotificationKind::Info,
+                    format!("Saved {}", path.display()),
+                    None,
+                ),
+                EditorAction::Error(err) => {
+                    self.push_notification(NotificationKind::Error, err, None)
+                }
+                EditorAction::None => {}
+            }
+            return false;
+        }
+
         // Privacy screen intercepts keys
         // Rewind flow overlay intercepts keys first
         if self.rewind_flow.visible {
@@ -10340,7 +10517,9 @@ impl App {
         // These modal overlays are handled before the resolver (see
         // `handle_key_event`), but their navigation keys resolve through their
         // own contexts so they stay rebindable.
-        if self.katban_controls.visible {
+        if self.agents_editor.visible || self.skills_editor.visible {
+            KeyContext::TextEditor
+        } else if self.katban_controls.visible {
             KeyContext::KatbanControls
         } else if self.keys_dialog.visible {
             KeyContext::KeysDialog
@@ -13210,6 +13389,8 @@ impl App {
             || self.theme_screen.visible
             || self.theme_creator.visible
             || self.rustail_editor.visible
+            || self.agents_editor.visible
+            || self.skills_editor.visible
             || self.stats_dialog.visible
             || self.mcp_view.visible
             || self.agents_menu.visible

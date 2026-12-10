@@ -1482,6 +1482,32 @@ pub enum TypeaheadSource {
 /// Type alias for a reference to the arg-completions callback.
 pub type ArgCompletionsRef = dyn Fn(&str, &str) -> Vec<TypeaheadSuggestion> + Send + Sync;
 
+/// Argument completions for `/edit-skill`, built from the discovered skill
+/// names.
+///
+/// `/edit-skill` is TUI-only (it has no commands-crate implementation), so its
+/// argument completion cannot come from `clawde_commands::get_arg_completions`
+/// and is assembled here instead.
+pub fn skill_name_arg_suggestions(
+    partial: &str,
+    skill_names: &[String],
+) -> Vec<TypeaheadSuggestion> {
+    let partial = partial.trim_start().to_lowercase();
+    let mut suggestions: Vec<TypeaheadSuggestion> = skill_names
+        .iter()
+        .filter(|name| name.to_lowercase().starts_with(&partial))
+        .map(|name| TypeaheadSuggestion {
+            text: format!("/edit-skill {name}"),
+            description: "Edit this skill's markdown".to_string(),
+            source: TypeaheadSource::ArgCompletion,
+            faded: false,
+            arg_value: Some(name.clone()),
+        })
+        .collect();
+    suggestions.sort_by(|a, b| a.text.cmp(&b.text));
+    suggestions
+}
+
 /// A single typeahead suggestion.
 #[derive(Debug, Clone)]
 pub struct TypeaheadSuggestion {
@@ -5154,6 +5180,27 @@ mod tests {
             compute_slash_suggestions("/history l", &cmds, &aliases, Some(&completions));
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].text, "/session list");
+    }
+
+    #[test]
+    fn edit_skill_arg_suggestions_filter_discovered_names() {
+        let names = vec![
+            "review".to_string(),
+            "reformat".to_string(),
+            "deploy".to_string(),
+        ];
+
+        let filtered = skill_name_arg_suggestions("re", &names);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|suggestion| suggestion.arg_value.clone().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["reformat", "review"]
+        );
+        assert_eq!(filtered[0].text, "/edit-skill reformat");
+        assert!(skill_name_arg_suggestions("zzz", &names).is_empty());
+        assert_eq!(skill_name_arg_suggestions(" ", &names).len(), 3);
     }
 
     #[test]

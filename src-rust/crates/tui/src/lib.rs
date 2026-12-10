@@ -124,6 +124,7 @@ pub mod dialog_select;
 pub mod dialogs;
 /// Diff viewer dialog (two-pane: file list + unified diff detail).
 pub mod diff_viewer;
+pub mod editors;
 /// Effort-level picker dialog (/effort).
 pub mod effort_picker;
 /// MCP elicitation dialog (form-based user input requested by MCP servers).
@@ -939,6 +940,139 @@ mod tests {
         assert!(rendered.contains("Builder"));
         assert!(rendered.contains("Ship the feature."));
         assert!(!rendered.contains("Edit the agent file directly"));
+    }
+
+    #[test]
+    fn edit_agents_command_opens_agents_md_editor() {
+        let temp = tempdir().unwrap();
+        let mut app = make_app();
+        app.config.project_dir = Some(temp.path().to_path_buf());
+
+        assert!(app.intercept_slash_command("edit-agents"));
+        assert!(app.agents_editor.visible);
+        assert_eq!(
+            app.agents_editor.file_path,
+            Some(temp.path().join("AGENTS.md"))
+        );
+        assert!(!app.skills_editor.visible);
+    }
+
+    #[test]
+    fn edit_skill_command_opens_the_discovered_skill_file() {
+        let temp = tempdir().unwrap();
+        let skill_dir = temp.path().join(".clawde").join("skills");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_path = skill_dir.join("review.md");
+        std::fs::write(&skill_path, "---\nname: review\n---\n\nReview it.\n").unwrap();
+
+        let mut app = make_app();
+        app.config.project_dir = Some(temp.path().to_path_buf());
+
+        assert!(app.intercept_slash_command_with_args("edit-skill", "review"));
+        assert!(app.skills_editor.visible);
+        assert_eq!(app.skills_editor.file_path, Some(skill_path));
+        assert_eq!(app.skill_count(), 1);
+    }
+
+    #[test]
+    fn paste_goes_into_the_open_editor_instead_of_the_prompt() {
+        let temp = tempdir().unwrap();
+        let mut app = make_app();
+        app.config.project_dir = Some(temp.path().to_path_buf());
+
+        assert!(app.intercept_slash_command("edit-agents"));
+        assert!(app.paste_into_open_editor("first\nsecond"));
+        assert_eq!(
+            app.agents_editor.lines,
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert!(app.prompt_input.text.is_empty());
+
+        app.agents_editor.close();
+        assert!(!app.paste_into_open_editor("tail"));
+        assert!(app.prompt_input.text.is_empty());
+    }
+
+    #[test]
+    fn editor_command_chords_resolve_through_the_text_editor_context() {
+        let temp = tempdir().unwrap();
+        let mut app = make_app();
+        app.config.project_dir = Some(temp.path().to_path_buf());
+        assert!(app.intercept_slash_command("edit-agents"));
+
+        for ch in "hello".chars() {
+            app.handle_key_event(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.agents_editor.lines, vec!["hello".to_string()]);
+
+        // Ctrl+Z is the TextEditor context's undo action, not a prompt key.
+        app.handle_key_event(ctrl(KeyCode::Char('z')));
+        assert_eq!(app.agents_editor.lines, vec![String::new()]);
+
+        app.handle_key_event(ctrl(KeyCode::Char('s')));
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("AGENTS.md")).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn open_text_editor_counts_as_a_modal() {
+        let temp = tempdir().unwrap();
+        let mut app = make_app();
+        app.config.project_dir = Some(temp.path().to_path_buf());
+
+        assert!(!app.any_modal_open());
+        assert!(app.intercept_slash_command("edit-agents"));
+        assert!(app.any_modal_open());
+        // The CLI's paste-burst fast path must stay off while the editor owns
+        // the keyboard, or typing would be routed to the prompt as a paste.
+        assert!(!app.paste_burst_allowed());
+
+        app.agents_editor.close();
+        assert!(!app.any_modal_open());
+        assert!(app.paste_burst_allowed());
+    }
+
+    #[test]
+    fn edit_skill_command_creates_a_new_skill_from_a_template() {
+        let temp = tempdir().unwrap();
+        let mut app = make_app();
+        app.config.project_dir = Some(temp.path().to_path_buf());
+
+        assert!(app.intercept_slash_command_with_args("edit-skill", "newbie"));
+        assert!(app.skills_editor.visible);
+        let path = temp.path().join(".clawde").join("skills").join("newbie.md");
+        assert_eq!(app.skills_editor.file_path, Some(path.clone()));
+        assert!(app
+            .skills_editor
+            .lines
+            .iter()
+            .any(|line| line == "name: newbie"));
+        assert!(app.skills_editor.dirty);
+
+        // Saving the template makes the skill discoverable.
+        app.handle_key_event(ctrl(KeyCode::Char('s')));
+        assert!(!app.skills_editor.dirty);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("---\nname: newbie\n"));
+        assert_eq!(app.skill_count(), 1);
+    }
+
+    #[test]
+    fn edit_skill_command_rejects_names_that_escape_the_skills_dir() {
+        let temp = tempdir().unwrap();
+        let mut app = make_app();
+        app.config.project_dir = Some(temp.path().to_path_buf());
+
+        assert!(app.intercept_slash_command_with_args("edit-skill", "../escape"));
+        assert!(!app.skills_editor.visible);
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("Invalid skill name"));
     }
 
     #[test]

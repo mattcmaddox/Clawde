@@ -1326,6 +1326,19 @@ List and manage skills. Skills are bundled prompt-commands that extend Clawde's 
 
 ---
 
+### /edit-agents and /edit-skill
+
+Open the project's `AGENTS.md` or a discovered skill's markdown in the built-in TUI editor. `/edit-agents` creates the file on first save when it does not exist yet; `/edit-skill` resolves the name through skill discovery, so project and global skills both work.
+
+```
+/edit-agents
+/edit-skill <name>
+```
+
+`Ctrl+S` saves, `Ctrl+Z` / `Ctrl+R` undo and redo, `Ctrl+V` pastes clipboard text, `Ctrl+F` opens the find bar (all matches are highlighted and the one `Enter` jumped to uses a second colour), `Ctrl+Y` / `Ctrl+P` / `Ctrl+K` operate on whole lines, and `Esc` closes (asking once more when there are unsaved changes). The dialog shows line numbers and a scrollbar on the right border. These chords are rebindable in the `TextEditor` context.
+
+---
+
 ### ultracode (top effort + keyword)
 
 Run a disciplined **ultracode** workflow for serious coding tasks. Ultracode is clawde's take on Claude Code's `ultrathink`: a supervised procedure that classifies the task, picks a mode, and — when it genuinely helps — delegates bounded work across clawde's native agent primitives, then integrates and verifies in the parent session.

@@ -91,6 +91,24 @@ These bindings are active when focus is in the chat input field.
 
 > **Modifier theme:** `Ctrl` drives text editing and app shortcuts; `Alt` drives navigation and configuration. A few shifted chords remain where they avoid a collision — `Ctrl+Shift+L` (clear line), `Alt+Shift+M` (mode picker), `Alt+Shift+I` (attachments overlay), and `Alt+Shift+H` / `Alt+Shift+U` (followup history / usage). Older `keybindings.json` files are auto-migrated.
 
+### Text Editor Context
+
+Active while the built-in `/edit-agents` or `/edit-skill` dialog has focus. Literal typing, pasted text and cursor movement are always hard-wired; only these command chords are rebindable.
+
+| Key | Action | Description |
+|-----|--------|-------------|
+| `Ctrl+S` | editorSave | Write the buffer back to its file |
+| `Ctrl+Z` | editorUndo | Undo the last edit |
+| `Ctrl+R` | editorRedo | Redo the last undone edit |
+| `Ctrl+V` | editorPaste | Paste clipboard text at the cursor |
+| `Ctrl+F` | editorFind | Open the find bar (`Enter` next, `Shift+Enter` previous, `Esc` closes); the current match is highlighted apart from the rest |
+| `Ctrl+Y` | editorYankLine | Copy the current line into the yank buffer |
+| `Ctrl+P` | editorPasteLine | Paste the yanked line below the cursor |
+| `Ctrl+K` | editorDeleteLine | Delete the current line |
+| `Ctrl+A` | editorLineStart | Move to the start of the line |
+| `Ctrl+E` | editorLineEnd | Move to the end of the line |
+| `Esc` | editorClose | Close the dialog, asking once more when there are unsaved changes |
+
 ### Confirmation Context
 
 These bindings are active when Clawde is displaying a yes/no confirmation prompt (e.g., tool permission requests).
@@ -280,6 +298,7 @@ These are the contexts the TUI produces while handling keys today.
 | `ModelsMenu` | The `/models` provider menu (Auto + per-provider on/off) |
 | `Keybindings` | The `/keybindings` reference overlay |
 | `PasteViewer` | The read-only paste viewer |
+| `TextEditor` | The `/edit-agents` and `/edit-skill` markdown editors |
 | `KatbanControls` | The Katban controls menu (`Alt+G`) |
 | `MessageSelector` | Step 1 of the `/rewind` flow (browse messages) |
 | `ModelPicker` | The model picker overlay (open with `Alt+M` or `/model`) |

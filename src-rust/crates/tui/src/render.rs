@@ -17,6 +17,7 @@ use crate::device_auth_dialog::render_device_auth_dialog;
 use crate::dialog_select::render_dialog_select;
 use crate::dialogs::{render_mcp_approval_dialog, render_permission_dialog};
 use crate::diff_viewer::render_diff_dialog;
+use crate::editors::render_text_editor;
 use crate::elicitation_dialog::render_elicitation_dialog;
 use crate::export_dialog::render_export_dialog;
 use crate::feedback_survey::render_feedback_survey;
@@ -977,6 +978,13 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     // Rustail mascot editor overlay
     if app.rustail_editor.visible {
         render_rustail_editor(frame, &app.rustail_editor, size);
+    }
+
+    // AGENTS.md / skill text editor overlay
+    if app.agents_editor.visible {
+        render_text_editor(&app.agents_editor, frame, size);
+    } else if app.skills_editor.visible {
+        render_text_editor(&app.skills_editor, frame, size);
     }
 
     if app.stats_dialog.visible {
@@ -4327,6 +4335,20 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             spans.push(Span::styled(
                 label,
                 Style::default().fg(color).add_modifier(modifier),
+            ));
+        }
+
+        // Skills counter — shows number of skills discovered from project
+        let skill_count = app.skill_count();
+        if skill_count > 0 {
+            if !spans.is_empty() {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(
+                format!(" {} skills", skill_count),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
             ));
         }
 

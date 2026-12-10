@@ -99,6 +99,11 @@ pub enum KeyContext {
     /// `delete` — and `Select` is shared with dialogs where those letters must
     /// keep meaning something else.
     AgentsMenu,
+    /// The built-in `/edit-agents` and `/edit-skill` markdown editors. Only
+    /// command chords (save, undo, close, line operations) live here; literal
+    /// typing and cursor movement stay hard-wired so text entry can never be
+    /// rebound or swallowed by a stale binding.
+    TextEditor,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -618,6 +623,18 @@ pub fn default_bindings() -> Vec<ParsedBinding> {
         ("a", "activate", KeyContext::AgentsMenu),
         ("e", "edit", KeyContext::AgentsMenu),
         ("d", "delete", KeyContext::AgentsMenu),
+        // ========== BUILT-IN TEXT EDITOR ==========
+        ("escape", "editorClose", KeyContext::TextEditor),
+        ("ctrl+s", "editorSave", KeyContext::TextEditor),
+        ("ctrl+z", "editorUndo", KeyContext::TextEditor),
+        ("ctrl+r", "editorRedo", KeyContext::TextEditor),
+        ("ctrl+v", "editorPaste", KeyContext::TextEditor),
+        ("ctrl+f", "editorFind", KeyContext::TextEditor),
+        ("ctrl+y", "editorYankLine", KeyContext::TextEditor),
+        ("ctrl+p", "editorPasteLine", KeyContext::TextEditor),
+        ("ctrl+k", "editorDeleteLine", KeyContext::TextEditor),
+        ("ctrl+a", "editorLineStart", KeyContext::TextEditor),
+        ("ctrl+e", "editorLineEnd", KeyContext::TextEditor),
     ];
 
     defaults

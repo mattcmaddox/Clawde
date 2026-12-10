@@ -731,6 +731,17 @@ fn resolve_bridge_config(
     bridge_config.is_active().then_some(bridge_config)
 }
 
+/// Route a detected key-flood paste to the open text editor, else the prompt.
+///
+/// The burst detector exists for terminals without bracketed paste; the modal
+/// check keeps a burst from ever reaching the prompt behind an open editor.
+fn route_paste_burst(app: &mut clawde_tui::app::App, burst: String) {
+    if !app.paste_into_open_editor(&burst) {
+        app.handle_paste_data(burst);
+        app.refresh_prompt_input();
+    }
+}
+
 fn handle_exit_key(
     app: &mut clawde_tui::app::App,
     key: crossterm::event::KeyEvent,
@@ -4300,8 +4311,40 @@ async fn run_interactive(
     // Network-level tools immediately on startup.
     clawde_core::set_ollama_network_blocked(app.ollama_mode == clawde_core::OllamaMode::Isolated);
 
+    // `/edit-skill` is TUI-only, so its argument completion is served from the
+    // same skill discovery the editor uses. Discovery is cached briefly because
+    // the prompt recomputes suggestions on every keystroke.
+    let completion_root = app.config.project_dir.clone().unwrap_or_else(|| {
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    });
+    let completion_skills = app.config.skills.clone();
+    let skill_names_cache: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> =
+        std::sync::Mutex::new(None);
     app.arg_completions = Some(std::sync::Arc::new(
-        |cmd_name: &str, partial: &str| -> Vec<clawde_tui::prompt_input::TypeaheadSuggestion> {
+        move |cmd_name: &str,
+              partial: &str|
+              -> Vec<clawde_tui::prompt_input::TypeaheadSuggestion> {
+            if cmd_name == "edit-skill" {
+                let mut cache = skill_names_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let fresh = cache.as_ref().is_some_and(|(taken_at, _)| {
+                    taken_at.elapsed() < std::time::Duration::from_secs(2)
+                });
+                if !fresh {
+                    let mut names: Vec<String> =
+                        clawde_core::discover_skills(&completion_root, &completion_skills)
+                            .into_keys()
+                            .collect();
+                    names.sort_unstable();
+                    *cache = Some((std::time::Instant::now(), names));
+                }
+                let names = cache
+                    .as_ref()
+                    .map(|(_, names)| names.as_slice())
+                    .unwrap_or_default();
+                return clawde_tui::prompt_input::skill_name_arg_suggestions(partial, names);
+            }
             clawde_commands::get_arg_completions(cmd_name, partial)
                 .into_iter()
                 .map(|ac| {
@@ -5174,8 +5217,7 @@ async fn run_interactive(
                         if let KeyCode::Char(c) = key.code {
                             if app.paste_burst_allowed() {
                                 if let Some(burst) = app.try_detect_paste_burst(c) {
-                                    app.handle_paste_data(burst);
-                                    app.refresh_prompt_input();
+                                    route_paste_burst(&mut app, burst);
                                     continue;
                                 }
                             }
@@ -6757,7 +6799,12 @@ async fn run_interactive(
                     // is_streaming: the prompt stays editable during a turn so a
                     // follow-up can be composed/queued — dropping the event here
                     // silently loses the pasted content.
-                    if app.permission_request.is_none()
+                    //
+                    // A modal text editor owns the paste while it is open;
+                    // otherwise the text would land in the prompt behind it.
+                    if app.paste_into_open_editor(&data) {
+                        // consumed by the editor
+                    } else if app.permission_request.is_none()
                         && !app.history_search_overlay.visible
                         && app.history_search.is_none()
                     {
@@ -10407,6 +10454,35 @@ mod unclaimed_text_key_tests {
             KeyCode::Char('\r'),
             KeyModifiers::NONE
         )));
+    }
+}
+
+#[cfg(test)]
+mod paste_burst_tests {
+    use super::*;
+    use clawde_tui::App;
+
+    #[test]
+    fn burst_routes_into_the_open_text_editor_not_the_prompt() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = App::new(Config::default(), clawde_core::cost::CostTracker::new());
+        app.config.project_dir = Some(temp.path().to_path_buf());
+        assert!(app.intercept_slash_command("edit-agents"));
+
+        route_paste_burst(&mut app, "first\nsecond".to_string());
+
+        assert_eq!(
+            app.agents_editor.lines,
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert!(app.prompt_input.text.is_empty());
+    }
+
+    #[test]
+    fn burst_without_an_editor_still_falls_back_to_the_prompt() {
+        let mut app = App::new(Config::default(), clawde_core::cost::CostTracker::new());
+        route_paste_burst(&mut app, "plain text".to_string());
+        assert!(app.prompt_input.text.contains("plain text"));
     }
 }
 
