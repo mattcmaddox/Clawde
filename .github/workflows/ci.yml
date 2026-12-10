@@ -17,6 +17,7 @@ on:
       - 'scripts/audits/unwired-code-scan.py'
       - 'scripts/validate-acp-template.py'
       - 'scripts/registry-agent.schema.json'
+      - 'scripts/eval/**'
       - '.github/workflows/ci.yml'
   pull_request:
     branches: [main]
@@ -34,6 +35,7 @@ on:
       - 'scripts/audits/unwired-code-scan.py'
       - 'scripts/validate-acp-template.py'
       - 'scripts/registry-agent.schema.json'
+      - 'scripts/eval/**'
       - '.github/workflows/ci.yml'
 
 concurrency:
@@ -101,6 +103,18 @@ jobs:
       - name: Env-mutation audit
         if: runner.os == 'Linux'
         run: python3 scripts/audit-env-tests.py
+
+      # Catalog facts snapshot: the live eval harness scores the catalog-order
+      # fixture against upstream ids derived from catalog.rs and refuses to run
+      # when the checked-in snapshot is older. That refusal used to surface only
+      # at commit time, blocking whoever came next until someone ran the derive
+      # script by hand. Checking it on every change fails the PR that introduces
+      # the drift instead.
+      - name: Catalog facts snapshot
+        if: runner.os == 'Linux'
+        run: >-
+          python3 scripts/eval/derive_catalog_facts.py --check
+          --out scripts/eval/fixtures/catalog-order/catalog_facts.json
 
       # Async file-write audit: tokio's fs::File returns Ok from `write_all`
       # once the bytes are queued to a blocking task and has no Drop impl, so

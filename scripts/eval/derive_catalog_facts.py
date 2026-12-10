@@ -64,7 +64,17 @@ def parse_catalog(path: Path) -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, help="Write JSON to this path (default: stdout)")
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help=(
+            "exit 1 when --out is missing or behind catalog.rs instead of "
+            "writing it (used by the pre-commit hook and CI)"
+        ),
+    )
     args = ap.parse_args()
+    if args.check and not args.out:
+        ap.error("--check requires --out")
 
     if not CATALOG_RS.exists():
         print(f"error: catalog source not found at {CATALOG_RS}", file=sys.stderr)
@@ -82,6 +92,17 @@ def main() -> int:
         "ids": [e["id"] for e in entries],
     }
     payload = json.dumps(facts, indent=2) + "\n"
+    if args.check:
+        if not args.out.exists() or args.out.read_text() != payload:
+            print(
+                f"error: {args.out} is out of date with "
+                f"{CATALOG_RS.relative_to(REPO_ROOT)}; run "
+                f"python3 scripts/eval/derive_catalog_facts.py --out {args.out}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{args.out} is up to date with {CATALOG_RS.relative_to(REPO_ROOT)}")
+        return 0
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(payload)

@@ -6,6 +6,7 @@ that should remain deterministic even when live free-tier services are flaky.
 """
 
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -149,6 +150,40 @@ class EvalHarnessTests(unittest.TestCase):
         fixture = Path(__file__).resolve().parent / "fixtures" / "trajectory"
         self.assertEqual(fixture_label(fixture), "scripts/eval/fixtures/trajectory")
         self.assertIsNone(fixture_label(None))
+
+    def test_catalog_facts_check_flags_a_stale_snapshot(self):
+        # The pre-commit hook and CI both call `--check`; if it ever reported a
+        # stale snapshot as current, a catalog change would land and then block
+        # every later commit at the live eval gate.
+        script = Path(__file__).resolve().parent / "derive_catalog_facts.py"
+        checked_in = Path(__file__).resolve().parent / "fixtures" / "catalog-order" / "catalog_facts.json"
+
+        fresh = subprocess.run(
+            [sys.executable, str(script), "--check", "--out", str(checked_in)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertIn("up to date", fresh.stdout)
+
+        with tempfile.TemporaryDirectory() as directory:
+            stale = Path(directory) / "catalog_facts.json"
+            stale.write_text(json.dumps({"source_sha256": "0" * 64, "ids": []}))
+            checked = subprocess.run(
+                [sys.executable, str(script), "--check", "--out", str(stale)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(checked.returncode, 1)
+            self.assertIn("out of date", checked.stderr)
+            self.assertIn("derive_catalog_facts.py --out", checked.stderr)
+
+            missing = subprocess.run(
+                [sys.executable, str(script), "--check", "--out", str(Path(directory) / "absent.json")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(missing.returncode, 1)
 
 
 if __name__ == "__main__":

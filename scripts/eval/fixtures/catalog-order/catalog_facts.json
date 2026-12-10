@@ -1,6 +1,6 @@
 {
   "source": "src-rust/crates/api/src/providers/free/catalog.rs",
-  "source_sha256": "a5374cca753d9730e631421514c1ef4d6b7d9a2c2bc7d93c6e8a7318c69c15be",
+  "source_sha256": "ff8066df2971d66a5903922d8ce808f9977efd64e5a29e23bbe5b276f52d327b",
   "upstreams": [
     {
       "id": "github-copilot",
@@ -43,11 +43,6 @@
       "default_model": "cline-free/minimax-m3.1-flash"
     },
     {
-      "id": "opencode-zen",
-      "title": "OpenCode Zen",
-      "default_model": "deepseek-v4.1-flash-free"
-    },
-    {
       "id": "zai",
       "title": "Z.AI",
       "default_model": "glm-4.7-flash"
@@ -67,7 +62,6 @@
     "cloudflare",
     "groq",
     "cline",
-    "opencode-zen",
     "zai",
     "openrouter"
   ]
