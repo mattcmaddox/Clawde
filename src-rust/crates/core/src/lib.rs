@@ -8172,11 +8172,7 @@ pub mod history {
         // Check token usage (estimate from message count)
         // Rough estimate: each message ~500 tokens on average
         let estimated_tokens = session.messages.len() as u64 * 500;
-        if context_window > 0 && estimated_tokens as f64 / context_window as f64 > 0.8 {
-            return true;
-        }
-
-        false
+        context_window > 0 && estimated_tokens as f64 / context_window as f64 > 0.8
     }
 
     /// Rename (set the title of) a session.
@@ -8255,20 +8251,12 @@ pub mod history {
         let all = list_sessions().await;
         all.into_iter()
             .filter(|s| {
-                // Check title
-                if let Some(ref title) = s.title {
-                    if title.to_lowercase().contains(&lower_query) {
-                        return true;
-                    }
-                }
-                // Check tags
-                if s.tags
-                    .iter()
-                    .any(|t| t.to_lowercase().contains(&lower_query))
-                {
-                    return true;
-                }
-                false
+                s.title
+                    .as_ref()
+                    .is_some_and(|title| title.to_lowercase().contains(&lower_query))
+                    || s.tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&lower_query))
             })
             .collect()
     }
