@@ -59,8 +59,10 @@ python3 scripts/eval/summarize.py
 # shows, the key-ring footer appears, and the attribution badge renders:
 python3 scripts/eval/tui_probe.py
 
-# Offline harness tests (no binary, credentials, or provider calls):
-python3 -m unittest discover scripts/eval -p 'test_*.py'
+# Offline harness tests (no binary, credentials, or provider calls). The
+# runner puts only the interpreter on PATH, so a test that shells out to a dev
+# tool (incus, docker, tmux) fails here instead of only on a bare CI runner:
+bash scripts/eval/run-offline-tests.sh
 
 # Baseline-versus-candidate campaign (runs offline tests first, then each live
 # fixture against both binaries and writes one campaign.json report). The
@@ -248,11 +250,14 @@ tier. Rust-side observability added alongside this harness:
   score, and judge means — overall and by tag / fixture / upstream, plus a
   per-run tail. The JSONL index uses file locking so concurrent eval jobs do
   not interleave records.
-- **Offline harness tests** (`test_eval.py`, `test_campaign.py`): validate
-  fixture schemas, source parsing, identifier matching, event parsing, judge
-  parsing, JSONL persistence, campaign aggregation, regression gates, and the
-  real subprocess deadline/pipe-draining behavior without making provider
-  calls.
+- **Offline harness tests** (`test_eval.py`, `test_campaign.py`,
+  `test_best_of_n.py`): validate fixture schemas, source parsing, identifier
+  matching, event parsing, judge parsing, JSONL persistence, campaign
+  aggregation, regression gates, and the real subprocess
+  deadline/pipe-draining behavior without making provider calls. Run them
+  through `run-offline-tests.sh`, which is what CI calls: it leaves only the
+  interpreter on PATH, so a test that starts depending on a dev-machine binary
+  fails locally rather than on a bare runner.
 
 ## Reliability notes
 

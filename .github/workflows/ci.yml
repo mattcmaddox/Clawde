@@ -49,16 +49,15 @@ jobs:
   test:
     # Skip CI for version-bump commits from the release workflow
     if: "!contains(github.event.head_commit.message, '[skip ci]')"
-    strategy:
-      fail-fast: false
-      matrix:
-        # Windows support dropped (issue #2): the platform cannot be
-        # reproduced on the Linux dev box and every change cost a
-        # push-and-wait CI cycle to surface Windows-only failures.
-        os: [ubuntu-latest, macos-latest]
-
-    runs-on: ${{ matrix.os }}
-    name: Test (${{ matrix.os }})
+    # Linux only. Windows was dropped first (issue #2, see
+    # docs/decisions/drop-windows-support.md): the platform cannot be
+    # reproduced on the Linux dev box, so every change cost a push-and-wait
+    # cycle. macOS went on 2026-12-10 (docs/decisions/drop-macos-ci.md) for the
+    # same reason plus a scarcer runner pool -- and nothing macOS-specific ever
+    # ran there: every gate below is a Linux step, so the leg only repeated
+    # `cargo test`.
+    runs-on: ubuntu-latest
+    name: Test (ubuntu-latest)
 
     steps:
       - uses: actions/checkout@v4
@@ -78,7 +77,6 @@ jobs:
       # the release build in scripts/build.sh). cmake — required by
       # btls-sys/BoringSSL via wreq — is preinstalled on all GitHub-hosted runners.
       - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev pkg-config tmux
@@ -90,8 +88,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src-rust/target
-          key: ci-${{ matrix.os }}-cargo-${{ hashFiles('src-rust/Cargo.lock') }}
-          restore-keys: ci-${{ matrix.os }}-cargo-
+          key: ci-ubuntu-latest-cargo-${{ hashFiles('src-rust/Cargo.lock') }}
+          restore-keys: ci-ubuntu-latest-cargo-
 
       - name: Run tests
         working-directory: src-rust
@@ -107,7 +105,6 @@ jobs:
       # state (env vars, working dir) without holding a crate ENV_LOCK guard —
       # the discipline that makes the parallel test run above safe to trust.
       - name: Env-mutation audit
-        if: runner.os == 'Linux'
         run: python3 scripts/audit-env-tests.py
 
       # Catalog facts snapshot: the live eval harness scores the catalog-order
@@ -117,7 +114,6 @@ jobs:
       # script by hand. Checking it on every change fails the PR that introduces
       # the drift instead.
       - name: Catalog facts snapshot
-        if: runner.os == 'Linux'
         run: >-
           python3 scripts/eval/derive_catalog_facts.py --check
           --out scripts/eval/fixtures/catalog-order/catalog_facts.json
@@ -125,10 +121,11 @@ jobs:
       # Offline eval-harness tests: fixture parsing, the assertion engine, judge
       # output parsing and the catalog-snapshot contract, with no provider calls.
       # The live gate needs free-tier keys, so these are the only automated
-      # guard on scripts/eval itself.
+      # guard on scripts/eval itself. The runner puts nothing but the
+      # interpreter on PATH, so a test that starts shelling out to a dev tool
+      # (incus, docker, tmux) fails here rather than only on a bare runner.
       - name: Eval harness tests (offline)
-        if: runner.os == 'Linux'
-        run: python3 -m unittest discover scripts/eval -p 'test_*.py'
+        run: bash scripts/eval/run-offline-tests.sh
 
       # Async file-write audit: tokio's fs::File returns Ok from `write_all`
       # once the bytes are queued to a blocking task and has no Drop impl, so
@@ -137,7 +134,6 @@ jobs:
       # built-in fixtures first, so a rotted detector fails loudly instead of
       # reporting a false all-clear over the tree.
       - name: Async file-flush audit
-        if: runner.os == 'Linux'
         run: python3 scripts/audit-tokio-file-flush.py
 
       # Feature-gate inventory: every feature declared in a workspace Cargo.toml
@@ -150,7 +146,6 @@ jobs:
       # the tree, and it gates on an invariant rather than a snapshot, so a
       # legitimate new feature never trips it.
       - name: Feature-gate inventory
-        if: runner.os == 'Linux'
         run: python3 scripts/audits/feature-gate-scan.py
 
       # Gated-feature build: the documented `--features dev_full` line from
@@ -158,7 +153,6 @@ jobs:
       # builds no optional feature, so a gated module can rot unnoticed (and a
       # passthrough that cargo would reject stay hidden until someone tries it).
       - name: Gated-feature build (dev_full)
-        if: runner.os == 'Linux'
         working-directory: src-rust
         run: cargo check --locked --package clawde-cli --features dev_full
 
@@ -169,7 +163,6 @@ jobs:
       # instead of a hand-counted one. Run with --fail-on-unwired to make it
       # blocking when clearing the list. The script self-tests its counter.
       - name: Unwired-code inventory (report only)
-        if: runner.os == 'Linux'
         run: |
           python3 scripts/audits/unwired-code-scan.py --summary \
             | tee /tmp/unwired-code-inventory.txt
@@ -189,7 +182,6 @@ jobs:
       # guard always self-tests and runs its stdlib structural + leg tiers, so
       # a skipped install degrades the check rather than failing the step.
       - name: ACP registry template guard
-        if: runner.os == 'Linux'
         run: |
           python3 -m pip install --quiet jsonschema \
             || echo "jsonschema install skipped; running structural tier only"
@@ -201,10 +193,7 @@ jobs:
       # `pub fn` declared in that crate has no caller anywhere in the workspace.
       # Run them as a dedicated fail-fast check so a silently-rotted `pub fn`
       # breaks CI loudly rather than only being caught by a full test run.
-      # Linux-only: the guard is platform-independent and the full test job
-      # above already runs it on the other OSes.
       - name: Dead-code guard
-        if: runner.os == 'Linux'
         working-directory: src-rust
         run: cargo test --workspace --locked test_no_unreferenced_pub_functions_in_workspace
 
@@ -212,22 +201,18 @@ jobs:
       # -D warnings and rustfmt-clean, so regressions must fail CI loudly
       # instead of silently accumulating drift.
       - name: Clippy (required)
-        if: runner.os == 'Linux'
         working-directory: src-rust
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: rustfmt (required)
-        if: runner.os == 'Linux'
         working-directory: src-rust
         run: cargo fmt --all --check
 
       - name: Build debug binary for TUI probe
-        if: runner.os == 'Linux'
         working-directory: src-rust
         run: cargo build --locked --package clawde-cli
 
       - name: TUI permission smoke probe
-        if: runner.os == 'Linux'
         run: |
           python3 scripts/probes/tui-permissions-smoke.py \
             --binary src-rust/target/debug/clawde \
@@ -245,7 +230,6 @@ jobs:
       # key and makes no network call — the only socket it opens is the mock.
       # tmux is installed above for the permission probe and used again here.
       - name: Image-mode probe
-        if: runner.os == 'Linux'
         run: |
           bash scripts/probes/image-mode-probe.sh src-rust/target/debug/clawde
 
@@ -257,7 +241,6 @@ jobs:
       # keys, no agent, about a minute. The lane was built on Incus and ported to
       # Docker (2026-10-13) for exactly this step: runners ship Docker, not Incus.
       - name: Katban container plumbing probe
-        if: runner.os == 'Linux'
         run: |
           python3 scripts/probes/katban-docker-card-probe.py \
             --binary src-rust/target/debug/clawde \
@@ -270,14 +253,12 @@ jobs:
       # `pip install`), and the probe is run with --require-browser so a browser
       # that failed to install fails this step instead of self-skipping green.
       - name: Install chromium for the board UI probe
-        if: runner.os == 'Linux'
         run: |
           python3 -m venv /tmp/board-probe-venv
           /tmp/board-probe-venv/bin/pip install --quiet playwright
           /tmp/board-probe-venv/bin/python -m playwright install --with-deps chromium
 
       - name: Katban board UX probe
-        if: runner.os == 'Linux'
         run: |
           /tmp/board-probe-venv/bin/python scripts/probes/katban-board-ux-probe.py \
             --binary src-rust/target/debug/clawde \
@@ -289,7 +270,6 @@ jobs:
       # inline reasoning an upstream can leave in its content — is
       # deterministic.
       - name: Cat Chat guest UX probe
-        if: runner.os == 'Linux'
         run: |
           /tmp/board-probe-venv/bin/python scripts/probes/catchat-ux-probe.py \
             --binary src-rust/target/debug/clawde \
