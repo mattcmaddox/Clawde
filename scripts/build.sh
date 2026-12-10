@@ -38,8 +38,10 @@
 # The image tag also pins the compiler that produces shipped binaries: it is
 # 1.100.0, the version CI lints and tests with (.github/workflows/ci.yml), so a
 # release is never built by a compiler the suite has not seen. Bump this tag,
-# the prebaked image's FROM (scripts/docker/clawde-build.Dockerfile) and the
-# ci.yml pin in one commit.
+# RUSTC_PIN below, the prebaked image's FROM
+# (scripts/docker/clawde-build.Dockerfile) and the ci.yml pin in one commit.
+# The pin is enforced, not assumed: every leg checks the image's rustc before
+# compiling, so a prebaked image left over from an older base fails loudly.
 
 set -euo pipefail
 
@@ -54,6 +56,7 @@ BIN_NAME="clawde"         # binary name inside archives
 DIST_DIR="$REPO_ROOT/dist"
 INSTALL_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 LINUX_BUILD_IMAGE="${LINUX_BUILD_IMAGE:-rust:1.100.0-bookworm}"  # toolchain pin + glibc 2.36 floor; see header note
+RUSTC_PIN="1.100.0"     # the compiler a shipped binary must be built with (see header note)
 # Override with the prebaked image (apt layer + aarch64 target baked in) to
 # skip per-leg package installs:  LINUX_BUILD_IMAGE=clawde-build:latest
 
@@ -95,6 +98,19 @@ builder_for() {  # $1 = id → container | cross | manual
     esac
 }
 
+# Refuse to build with an image whose rustc is not RUSTC_PIN. A prebaked image
+# (clawde-build:latest) is rebuilt only when someone remembers to, so without
+# this check a stale one quietly compiles a release with an older compiler.
+verify_image_toolchain() {  # $1 = image reference
+    local image="$1" have
+    have="$(docker run --rm --platform linux/amd64 "$image" rustc --version 2>/dev/null | awk '{print $2}')"
+    [[ "$have" == "$RUSTC_PIN" ]] \
+        || die "image $image has rustc ${have:-<unknown>}, expected $RUSTC_PIN.
+  Rebuild it (scripts/docker/clawde-build.Dockerfile), or drop the
+  LINUX_BUILD_IMAGE override to use the pinned default."
+    echo ":: Toolchain rustc $have confirmed in $image"
+}
+
 # Build one Linux leg inside the pinned old-glibc image. x86_64 compiles
 # natively in the container; aarch64 cross-compiles with the Debian cross
 # toolchain (no QEMU — a full emulated build would take hours). Artifacts
@@ -105,6 +121,7 @@ container_build_leg() {  # $1 = leg id
     triple="$(target_info "$id")"
     ctarget="$SRC_DIR/target/container-$id"
     echo ":: Building $id ($triple) in $LINUX_BUILD_IMAGE (glibc 2.36 floor) ..."
+    verify_image_toolchain "$LINUX_BUILD_IMAGE"
     rm -f "$SRC_DIR/target/$triple/release/clawde"
     docker run --rm -i --platform linux/amd64 \
         -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
@@ -478,7 +495,7 @@ show_targets() {
         printf "  %-16s %-35s %s\n" "$id" "$(target_info "$id")" "$(builder_for "$id")"
     done
     echo ""
-    echo "Container builder: $LINUX_BUILD_IMAGE (glibc 2.36 floor for Linux legs)"
+    echo "Container builder: $LINUX_BUILD_IMAGE (rustc $RUSTC_PIN, glibc 2.36 floor)"
     echo "  docker: $(docker info >/dev/null 2>&1 && echo running || echo 'not running (required)')"
     echo "  zip:    $(command -v zip >/dev/null 2>&1 && echo ready || echo 'not installed (falls back to python3)')"
 }

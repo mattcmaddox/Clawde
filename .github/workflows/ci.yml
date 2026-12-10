@@ -18,7 +18,12 @@ on:
       - 'scripts/validate-acp-template.py'
       - 'scripts/registry-agent.schema.json'
       - 'scripts/eval/**'
+      # Release/build plumbing: a change here cannot break the code, but it can
+      # break how the code gets shipped, so it is worth a full run.
+      - 'scripts/build.sh'
+      - 'scripts/docker/**'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
   pull_request:
     branches: [main]
     paths:
@@ -36,7 +41,12 @@ on:
       - 'scripts/validate-acp-template.py'
       - 'scripts/registry-agent.schema.json'
       - 'scripts/eval/**'
+      # Release/build plumbing: a change here cannot break the code, but it can
+      # break how the code gets shipped, so it is worth a full run.
+      - 'scripts/build.sh'
+      - 'scripts/docker/**'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
 
 concurrency:
   group: ci-${{ github.ref }}
