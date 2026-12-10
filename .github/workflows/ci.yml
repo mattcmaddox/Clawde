@@ -63,8 +63,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pinned rather than @stable: a new stable release can add a lint and turn
+      # an untouched main red with no diff to point at (clippy 1.100 started
+      # flagging an early `return true` tail under needless_bool). Bump this on
+      # purpose, in a commit that fixes whatever the new toolchain reports, and
+      # run that same version locally so `cargo clippy -D warnings` here and on a
+      # developer machine agree.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: clippy, rustfmt
 
@@ -115,6 +121,14 @@ jobs:
         run: >-
           python3 scripts/eval/derive_catalog_facts.py --check
           --out scripts/eval/fixtures/catalog-order/catalog_facts.json
+
+      # Offline eval-harness tests: fixture parsing, the assertion engine, judge
+      # output parsing and the catalog-snapshot contract, with no provider calls.
+      # The live gate needs free-tier keys, so these are the only automated
+      # guard on scripts/eval itself.
+      - name: Eval harness tests (offline)
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover scripts/eval -p 'test_*.py'
 
       # Async file-write audit: tokio's fs::File returns Ok from `write_all`
       # once the bytes are queued to a blocking task and has no Drop impl, so

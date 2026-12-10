@@ -35,16 +35,17 @@
 #   7. Idle-CPU smoke probe (`scripts/probes/idle-cpu-probe.py`) — fails if an
 #      idle TUI session repaints at full rate, i.e. the
 #      `App::needs_fast_repaint()` / poll-timeout throttle regressed. Runs with
-#      a shortened window (25s warmup / 6s idle) to stay quick; Linux-only, and
-#      skipped when the debug binary is missing or older than the staged Rust
-#      sources (a stale binary would silently test the previous code). A warmup
-#      that never settled is retried once (slow-network startup sweep); a
-#      window that burned too much CPU is not, since it fails deterministically.
+#      a shortened window (25s warmup / 6s idle) to stay quick; Linux-only. A
+#      stale (or missing) debug binary is rebuilt first, since measuring the
+#      previous build passes for the wrong code. A warmup that never settled is
+#      retried once (slow-network startup sweep); a window that burned too much
+#      CPU is not, since it fails deterministically.
 #   8. Live eval gate (`scripts/eval/run_eval.py`, catalog-order fixture) —
 #      runs the real free-provider chain and blocks the commit if the model
 #      stops enumerating the FREE_CATALOG order (answer-quality regression).
-#      Same binary staleness skip as the probe; skips when no free keys are
-#      configured; exit 2 (provider error / timeout) warns without blocking.
+#      Same automatic rebuild of a stale binary as the probe; skips when no free
+#      keys are configured; exit 2 (provider error / timeout) warns without
+#      blocking.
 #
 # Checks 1-4 run before the Rust-only early-exit, because they police non-.rs
 # files (a leaked key can be in any file type, the ACP template is JSON, the
@@ -55,8 +56,8 @@
 # first use.
 #
 # This hook prints a line for every check it skips — skip flag, missing tool,
-# missing/stale binary, absent keys — and a line when a slow check starts and
-# finishes. A silent skip and a silent multi-minute wait both read like a pass.
+# build failure, absent keys — and a line when a slow check starts and finishes.
+# A silent skip and a silent multi-minute wait both read like a pass.
 #
 # Skip for a single commit:  SKIP_CLAWDE_HOOK=1 git commit ...
 # Each CLAWDE_HOOK_SKIP_* flag disables exactly ONE check, never a later one:
@@ -297,22 +298,40 @@ fi
 # ---- Debug binary freshness (shared by checks 7 and 8) --------------------
 # Both remaining checks drive the debug binary, and both are meaningless if it
 # predates the staged Rust sources: they would measure the previous build and
-# pass. Resolve it once, here, so the probe and the eval gate cannot disagree
-# about freshness or print contradicting skip notices.
+# pass. Skipping on a stale binary silently dropped the only two checks CI does
+# not duplicate, so rebuild it once here and let both checks test the staged
+# code; they then only guard against the build having produced nothing.
 BINARY="$ROOT/src-rust/target/debug/clawde"
-if [ ! -x "$BINARY" ]; then
-    BINARY_STATE="not built"
-elif [ "$(newest_staged_rs_mtime)" -gt "$(file_mtime "$BINARY")" ]; then
-    BINARY_STATE="older than the staged Rust sources"
-else
-    BINARY_STATE="ok"
+
+# Only worth building when at least one of the two checks will actually run.
+if [ "${CLAWDE_HOOK_SKIP_IDLE_CPU:-0}" != "1" ] || [ "${CLAWDE_HOOK_SKIP_EVAL:-0}" != "1" ]; then
+    if [ ! -x "$BINARY" ]; then
+        NEEDS_BUILD="missing"
+    elif [ "$(newest_staged_rs_mtime)" -gt "$(file_mtime "$BINARY")" ]; then
+        NEEDS_BUILD="older than the staged Rust sources"
+    else
+        NEEDS_BUILD=""
+    fi
+    if [ -n "$NEEDS_BUILD" ]; then
+        echo "pre-commit: debug binary $NEEDS_BUILD — rebuilding so the probe and"
+        echo "  eval gate test the staged code ..."
+        t_build="$(date +%s)"
+        if ! cargo build -p clawde-cli >/dev/null 2>&1; then
+            echo "pre-commit: 'cargo build -p clawde-cli' FAILED, so the idle-CPU probe"
+            echo "  and the eval gate cannot test the staged code. Fix the build, or"
+            echo "  skip the two checks with CLAWDE_HOOK_SKIP_IDLE_CPU=1 CLAWDE_HOOK_SKIP_EVAL=1."
+            exit 1
+        fi
+        # A no-op rebuild is fine: cargo already proved the binary matches the
+        # sources, even when it leaves the file's mtime untouched.
+        echo "pre-commit: debug binary rebuilt ($(($(date +%s) - t_build))s)"
+    fi
 fi
 
 # ---- 7. Idle-CPU smoke probe ---------------------------------------------
 if ! skip_if_set "${CLAWDE_HOOK_SKIP_IDLE_CPU:-0}" "idle-CPU probe" CLAWDE_HOOK_SKIP_IDLE_CPU; then
-    if [ "$BINARY_STATE" != "ok" ]; then
-        echo "pre-commit: SKIPPING idle-CPU probe — debug binary $BINARY_STATE"
-        echo "  (run 'cargo build' in src-rust/ so the probe tests the staged code)."
+    if [ ! -x "$BINARY" ]; then
+        echo "pre-commit: SKIPPING idle-CPU probe — debug binary is still missing."
     elif python_audit_available scripts/probes/idle-cpu-probe.py "idle-CPU probe"; then
         echo "pre-commit: running the idle-CPU probe (~30s) ..."
         t0="$(date +%s)"
@@ -364,9 +383,8 @@ fi
 #   2 = could not be evaluated (provider error / timeout / no keys) → warn only
 # Costs ~$0.1 of free-tier tokens per run.
 if ! skip_if_set "${CLAWDE_HOOK_SKIP_EVAL:-0}" "live eval gate" CLAWDE_HOOK_SKIP_EVAL; then
-    if [ "$BINARY_STATE" != "ok" ]; then
-        echo "pre-commit: SKIPPING eval gate — debug binary $BINARY_STATE"
-        echo "  (run 'cargo build' in src-rust/ so the gate tests the staged code)."
+    if [ ! -x "$BINARY" ]; then
+        echo "pre-commit: SKIPPING eval gate — debug binary is still missing."
     elif python_audit_available scripts/eval/run_eval.py "live eval gate"; then
         # Free-provider keys must exist; without them the gate cannot run.
         AUTH_STORE="$HOME/.clawde/auth.json"
