@@ -113,6 +113,20 @@ def run_incus(args: list[str], *, timeout: float = 120.0, check: bool = True) ->
     return proc
 
 
+def pull_task_tar(name: str, *, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """Tar the task tree out of the container as a tar stream on stdout.
+
+    Its own function (rather than an inline `subprocess.run`) so the attempt
+    path can be exercised offline: a test that drives `run_attempt` must not
+    need an Incus install.
+    """
+    return subprocess.run(
+        ["incus", "exec", name, "--", "tar", "-c", "-C", CONTAINER_TASK_DIR, "."],
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
 def incus_ok() -> None:
     """Fail with exit 2 when incusd is unreachable (spec §3 prerequisite)."""
     run_incus(["list", "--format", "csv"], timeout=15)
@@ -361,10 +375,7 @@ def phase_manifest_and_pull(name: str, artifacts_dir: Path) -> dict:
     after = parse_manifest(after_text)
     diff = diff_manifests(before, after)
     pulled = artifacts_dir / "task.tar"
-    proc = subprocess.run(
-        ["incus", "exec", name, "--", "tar", "-c", "-C", CONTAINER_TASK_DIR, "."],
-        capture_output=True, timeout=30,
-    )
+    proc = pull_task_tar(name, timeout=30)
     if proc.returncode != 0:
         return {"verdict": f"fail: tar pull failed: {proc.stderr.decode(errors='replace')[-200:]}"}
     pulled.write_bytes(proc.stdout)
@@ -725,10 +736,7 @@ def run_attempt(
         # Always pull the final tree (even unchanged) — cheap, and it makes
         # every attempt inspectable by hand afterwards.
         attempt_dir.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            ["incus", "exec", name, "--", "tar", "-c", "-C", CONTAINER_TASK_DIR, "."],
-            capture_output=True, timeout=60,
-        )
+        proc = pull_task_tar(name, timeout=60)
         if proc.returncode == 0:
             (attempt_dir / "task.tar").write_bytes(proc.stdout)
         return record
