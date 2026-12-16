@@ -90,35 +90,44 @@ pub use usage::{
     FREE_USAGE_BASELINE_MODEL,
 };
 
-/// Select the first configured vision-capable free upstream in catalog order.
+/// Return every configured vision-capable free upstream in catalog order.
 ///
-/// The returned `provider/model` pin is still routed through the composite
+/// Each returned `provider/model` pin is still routed through the composite
 /// FreeProvider by the query layer, so transient failures can fall through to
-/// another configured vision upstream. This is used by the TUI image mode;
-/// the synthetic `free/auto` entry is intentionally absent from the static
-/// model registry and cannot be selected via `best_vision_model_for_provider`.
-pub fn first_configured_vision_model(auth_store: &clawde_core::AuthStore) -> Option<String> {
+/// another configured vision upstream. The caller uses the full list for
+/// image-mode selection and fallback ordering; the synthetic `free/auto` entry
+/// is intentionally absent from the static model registry.
+pub fn configured_vision_models(auth_store: &clawde_core::AuthStore) -> Vec<String> {
     let effective_models = take_free_model_defaults();
-    FREE_CATALOG.iter().find_map(|upstream| {
-        if !upstream.supports_images()
-            || crate::providers::free::first_free_upstream_key(auth_store, upstream.id).is_none()
-        {
-            return None;
-        }
-        // An upstream whose default is text-only pins its vision model; one
-        // whose default takes images keeps the live-discovered default, so the
-        // pin is always a model that can actually serve the image.
-        let model = vision_model_for(upstream.id)
-            .map(str::to_string)
-            .or_else(|| {
-                effective_models
-                    .iter()
-                    .find(|(id, _, _)| id == upstream.id)
-                    .map(|(_, _, model)| model.clone())
-            })
-            .unwrap_or_else(|| upstream.default_model.to_string());
-        Some(format!("{}/{}", upstream.id, model))
-    })
+    FREE_CATALOG
+        .iter()
+        .filter_map(|upstream| {
+            if !upstream.supports_images()
+                || crate::providers::free::first_free_upstream_key(auth_store, upstream.id)
+                    .is_none()
+            {
+                return None;
+            }
+            // An upstream whose default is text-only pins its vision model; one
+            // whose default takes images keeps the live-discovered default, so
+            // the pin is always a model that can actually serve the image.
+            let model = vision_model_for(upstream.id)
+                .map(str::to_string)
+                .or_else(|| {
+                    effective_models
+                        .iter()
+                        .find(|(id, _, _)| id == upstream.id)
+                        .map(|(_, _, model)| model.clone())
+                })
+                .unwrap_or_else(|| upstream.default_model.to_string());
+            Some(format!("{}/{}", upstream.id, model))
+        })
+        .collect()
+}
+
+/// Select the first configured vision-capable free upstream in catalog order.
+pub fn first_configured_vision_model(auth_store: &clawde_core::AuthStore) -> Option<String> {
+    configured_vision_models(auth_store).into_iter().next()
 }
 
 // ---------------------------------------------------------------------------

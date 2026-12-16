@@ -3758,21 +3758,7 @@ impl App {
         // store and the canonical persisted location (see
         // `Settings::set_ollama_mode`): it wins the effective-config merge,
         // so a stale value there can no longer shadow the user's choice.
-        self.config
-            .provider_configs
-            .entry("ollama".to_string())
-            .or_default()
-            .options
-            .insert(
-                "mode".to_string(),
-                serde_json::Value::String(
-                    match mode {
-                        clawde_core::OllamaMode::Online => "online",
-                        clawde_core::OllamaMode::Isolated => "isolated",
-                    }
-                    .to_string(),
-                ),
-            );
+        self.config.set_ollama_mode(mode);
         // Persist to settings so the choice survives restarts. The nested
         // location is canonical; the setter also clears a stale top-level
         // `providers.ollama.options.mode` so the two can never disagree.
@@ -3790,7 +3776,7 @@ impl App {
         clawde_core::set_ollama_network_blocked(mode == clawde_core::OllamaMode::Isolated);
         let label = match mode {
             clawde_core::OllamaMode::Online => "online (network allowed)",
-            clawde_core::OllamaMode::Isolated => "isolated (network blocked)",
+            clawde_core::OllamaMode::Isolated => "offline (isolated, network blocked)",
         };
         self.status_message = Some(format!("Ollama mode: {}.", label));
     }
@@ -4787,65 +4773,101 @@ impl App {
         true
     }
 
-    /// The vision-capable model image mode switches to, if one is configured.
-    fn image_mode_model(&self) -> Option<String> {
-        // Free is a composite provider, so its synthetic `free/auto` entry is
-        // not present in the static model registry. Select a configured
-        // vision-capable catalog pin when possible; the query layer redirects
-        // that pin back through FreeProvider, preserving its vision gate and
-        // fallback chain. If the registry already has an aggregate
-        // vision-capable FreeProvider, keep `free/auto` so it can choose the
-        // best configured vision upstream at request time.
-        let provider = self.config.selected_provider_id().to_string();
-        if provider == "free" {
-            return clawde_api::providers::free::first_configured_vision_model(&self.auth_store)
-                .or_else(|| {
-                    self.provider_registry
-                        .as_deref()
-                        .and_then(|registry| registry.get(&clawde_core::ProviderId::new("free")))
-                        .filter(|provider| provider.capabilities().image_input)
-                        .map(|_| "free/auto".to_string())
-                });
+    fn push_unique_model(candidates: &mut Vec<String>, candidate: String) {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
-        // A `modelOverrides` entry is an explicit statement from the person
-        // running the model, and `apply_model_overrides` materialises it into
-        // the registry — so it wins over every catalog guess. Keeping the
-        // CURRENT model when it is the one marked vision-capable is deliberate:
-        // image mode must not move a user off a model they chose on purpose.
-        if self.config.vision_override(&provider, &self.model_name) == Some(true) {
-            return Some(self.model_name.clone());
-        }
-        if let Some(best) = self
-            .model_registry
-            .best_vision_model_for_provider(&provider)
-        {
-            return Some(best);
-        }
-        // The registry has no row for this provider (local runtime, custom
-        // endpoint). Live discovery is the only thing that can answer — Ollama
-        // reports `capabilities: ["vision"]` per tag in `/api/show`.
-        self.discovered_vision_model(&provider)
     }
 
-    /// The best live-discovered vision model for `provider`, if discovery
-    /// reported one.
+    /// Ordered, provider-qualified vision models for image mode.
     ///
-    /// Discovery is per-session state filled by the `/model` picker's fetch (the
-    /// only place the app talks to a provider's model endpoint), so this is
-    /// empty until the user has opened the picker once. Largest context window
-    /// wins, then the id breaks ties, so two vision tags cannot make image mode
-    /// flap between models.
-    fn discovered_vision_model(&self, provider: &str) -> Option<String> {
+    /// The current provider's vision models come first; configured free-catalog
+    /// vision pins and other configured providers follow so image mode and the
+    /// request path can fall back when the selected provider has no vision model
+    /// or the first vision model fails. A `modelOverrides` entry marked
+    /// `vision: true` for the current model stays first: an explicit statement
+    /// from the user outranks every catalog guess. Live discovery (Ollama/LM
+    /// Studio/llama.cpp tags) fills the gap for local providers models.dev has
+    /// no rows for.
+    fn image_mode_models(&self) -> Vec<String> {
+        let provider = self.config.selected_provider_id().to_string();
+        let bare = self
+            .model_name
+            .strip_prefix(&format!("{provider}/"))
+            .unwrap_or(&self.model_name)
+            .to_string();
+        let mut candidates: Vec<String> = Vec::new();
+
+        if provider == "free" {
+            let pins = clawde_api::providers::free::configured_vision_models(&self.auth_store);
+            let has_free_vision = !pins.is_empty();
+            for pin in pins {
+                Self::push_unique_model(&mut candidates, pin);
+            }
+            if !has_free_vision
+                && self
+                    .provider_registry
+                    .as_deref()
+                    .and_then(|registry| registry.get(&clawde_core::ProviderId::new("free")))
+                    .is_some_and(|provider| provider.capabilities().image_input)
+            {
+                Self::push_unique_model(&mut candidates, "free/auto".to_string());
+            }
+        } else {
+            if self.config.vision_override(&provider, &self.model_name) == Some(true) {
+                Self::push_unique_model(&mut candidates, format!("{provider}/{bare}"));
+            }
+            for model in self.model_registry.vision_models_for_provider(&provider) {
+                Self::push_unique_model(&mut candidates, format!("{provider}/{model}"));
+            }
+            for model in self.discovered_vision_models(&provider) {
+                Self::push_unique_model(&mut candidates, format!("{provider}/{model}"));
+            }
+        }
+
+        let available: Vec<String> = self
+            .provider_registry
+            .as_deref()
+            .map(|registry| {
+                registry
+                    .provider_ids()
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for candidate in clawde_api::vision_model_candidates(
+            &self.config,
+            &self.model_registry,
+            &self.auth_store,
+            &available,
+            &provider,
+            &bare,
+        ) {
+            Self::push_unique_model(&mut candidates, candidate);
+        }
+        candidates
+    }
+
+    /// The vision-capable model image mode switches to first, if one exists.
+    fn image_mode_model(&self) -> Option<String> {
+        self.image_mode_models().into_iter().next()
+    }
+
+    /// Live-discovered vision models for `provider`, largest context window
+    /// first, then by id for a stable order.
+    fn discovered_vision_models(&self, provider: &str) -> Vec<String> {
         let models = self.discovered_models.lock();
-        models
+        let mut vision: Vec<&clawde_api::ModelInfo> = models
             .iter()
             .filter(|m| m.vision && &*m.provider_id == provider)
-            .max_by(|a, b| {
-                a.context_window
-                    .cmp(&b.context_window)
-                    .then_with(|| (*b.id).cmp(&*a.id))
-            })
-            .map(|m| m.id.to_string())
+            .collect();
+        vision.sort_by(|a, b| {
+            b.context_window
+                .cmp(&a.context_window)
+                .then_with(|| (*a.id).cmp(&*b.id))
+        });
+        vision.into_iter().map(|m| m.id.to_string()).collect()
     }
 
     /// Whether the active model can accept image input, as far as this session
@@ -4931,14 +4953,23 @@ impl App {
             return;
         }
 
-        let display = vis
-            .strip_prefix(&format!(
-                "{}/",
-                self.config.provider.as_deref().unwrap_or("")
-            ))
-            .unwrap_or(&vis)
-            .to_string();
+        let old_provider = self.config.selected_provider_id().to_string();
+        let display = if vis == "free/auto" {
+            vis.clone()
+        } else {
+            vis.strip_prefix(&format!("{old_provider}/"))
+                .unwrap_or(&vis)
+                .to_string()
+        };
         self.set_model(vis.clone());
+        // `set_model` only infers providers in the static known-id list; a
+        // qualified candidate from a custom provider must still keep its
+        // explicit provider instead of staying on the previous one.
+        if let Some((provider, _)) = vis.split_once('/') {
+            if self.config.provider.as_deref() != Some(provider) {
+                self.config.provider = Some(provider.to_string());
+            }
+        }
         self.config.model = Some(display);
         self.image_model = Some(vis);
     }
@@ -5196,6 +5227,17 @@ impl App {
         };
         let cmd = cmd.as_str();
 
+        // Quick Ollama connectivity switches: /online and /offline apply and
+        // persist the mode immediately without opening a screen.
+        if cmd == "online" {
+            self.apply_ollama_mode(clawde_core::OllamaMode::Online);
+            return true;
+        }
+        if cmd == "offline" {
+            self.apply_ollama_mode(clawde_core::OllamaMode::Isolated);
+            return true;
+        }
+
         if cmd == "mcp" && !args.trim().is_empty() {
             return false;
         }
@@ -5259,7 +5301,7 @@ impl App {
                     self.open_ollama_config_screen();
                     return true;
                 }
-                "online" | "isolated" => {
+                "online" | "isolated" | "offline" => {
                     let mode = if args.trim().eq_ignore_ascii_case("online") {
                         clawde_core::OllamaMode::Online
                     } else {
@@ -5730,6 +5772,14 @@ impl App {
         self.close_secondary_views();
         self.dismiss_error_notifications();
         match cmd {
+            "online" => {
+                self.apply_ollama_mode(clawde_core::OllamaMode::Online);
+                true
+            }
+            "offline" => {
+                self.apply_ollama_mode(clawde_core::OllamaMode::Isolated);
+                true
+            }
             "config" | "settings" => {
                 // Pass the working directory so the screen can load the
                 // effective (global + project) view and tag origin per entry.
@@ -15759,6 +15809,9 @@ mod tests {
         app.auth_store
             .set_keys("google", vec!["google-test-key-12345678".to_string()]);
         let model_before = app.model_name.clone();
+        let expected = app
+            .image_mode_model()
+            .expect("configured google key resolves a vision pin");
 
         // build → plan → image. The configured Google key is the first
         // available vision-capable free upstream in this fixture.
@@ -15776,9 +15829,9 @@ mod tests {
         app.attach_image(pasted_image("clipboard.png"));
 
         assert!(!app.image_switch_pending);
-        assert_eq!(app.config.model.as_deref(), Some("google/gemini-2.5-flash"));
+        assert_eq!(app.config.model.as_deref(), Some(expected.as_str()));
         assert_eq!(app.config.provider.as_deref(), Some("google"));
-        assert_eq!(app.image_model.as_deref(), Some("google/gemini-2.5-flash"));
+        assert_eq!(app.image_model.as_deref(), Some(expected.as_str()));
         assert_eq!(app.prompt_input.pending_images.len(), 1);
     }
 
@@ -15791,6 +15844,9 @@ mod tests {
         let mut app = make_app();
         app.auth_store
             .set_keys("google", vec!["google-test-key-12345678".to_string()]);
+        let expected = app
+            .image_mode_model()
+            .expect("configured google key resolves a vision pin");
         app.cycle_agent_mode();
         app.cycle_agent_mode();
         assert!(app.image_switch_pending);
@@ -15798,7 +15854,7 @@ mod tests {
         app.apply_pending_image_switch();
 
         assert!(!app.image_switch_pending);
-        assert_eq!(app.config.model.as_deref(), Some("google/gemini-2.5-flash"));
+        assert_eq!(app.config.model.as_deref(), Some(expected.as_str()));
         assert!(app.prompt_input.pending_images.is_empty());
     }
 
@@ -15966,10 +16022,74 @@ mod tests {
         // Discovery says the active tag is text-only, so the attach-time
         // warning is now accurate rather than pessimistically silent.
         assert!(!app.model_supports_images());
-        assert_eq!(app.image_mode_model().as_deref(), Some("llava-13b"));
+        assert_eq!(
+            app.image_mode_model().as_deref(),
+            Some("llamacpp/llava-13b")
+        );
         assert!(app.enter_image_mode());
         app.apply_pending_image_switch();
-        assert_eq!(app.model_name, "llava-13b");
+        assert_eq!(app.model_name, "llamacpp/llava-13b");
+    }
+
+    /// A direct (non-free) provider must keep its own provider ID when image
+    /// mode swaps in a qualified vision model. Bare model IDs used to let
+    /// `set_model` infer an unrelated provider from the model family.
+    #[test]
+    fn image_mode_preserves_direct_provider_for_registry_vision_model() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.config.provider = Some("openai".to_string());
+        app.config.model = Some("o1-mini".to_string());
+        app.model_name = "openai/o1-mini".to_string();
+        assert!(!app.model_supports_images());
+
+        assert!(app.enter_image_mode());
+        app.apply_pending_image_switch();
+
+        assert_eq!(app.config.provider.as_deref(), Some("openai"));
+        assert!(
+            app.model_name.starts_with("openai/"),
+            "expected a provider-qualified vision model, got {}",
+            app.model_name
+        );
+        assert_ne!(app.model_name, "openai/o1-mini");
+        assert_eq!(
+            app.config.model.as_deref(),
+            Some(app.model_name.trim_start_matches("openai/"))
+        );
+    }
+
+    /// When the selected provider has no vision model, image mode falls back
+    /// to another configured vision-capable provider instead of refusing to
+    /// enter or stripping the image.
+    #[test]
+    fn image_mode_uses_another_configured_vision_provider_when_current_has_none() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.config.provider = Some("llamacpp".to_string());
+        app.config.model = Some("qwen3-coder".to_string());
+        app.model_name = "llamacpp/qwen3-coder".to_string();
+        *app.discovered_models.lock() = vec![clawde_api::ModelInfo {
+            id: clawde_core::ModelId::new("qwen3-coder"),
+            provider_id: clawde_core::ProviderId::new("llamacpp"),
+            vision: false,
+            ..Default::default()
+        }];
+        app.auth_store
+            .set_keys("google", vec!["google-test-key-12345678".to_string()]);
+
+        let fallback = app
+            .image_mode_model()
+            .expect("configured google key supplies a vision fallback");
+        assert!(
+            fallback.starts_with("google/"),
+            "expected a google vision pin, got {fallback}"
+        );
+        assert!(app.enter_image_mode());
+        app.apply_pending_image_switch();
+
+        assert_eq!(app.config.provider.as_deref(), Some("google"));
+        assert_eq!(app.model_name, fallback);
     }
 
     /// Attaching an image outside IMAGE mode to a model that cannot read it has
@@ -19766,6 +19886,43 @@ mod tests {
             .get("ollama")
             .and_then(|c| c.options.get("mode"));
         assert!(top_level.is_none());
+        clawde_core::set_ollama_network_blocked(was_blocked);
+    }
+
+    #[test]
+    fn online_and_offline_quick_commands_apply_and_persist_immediately() {
+        let _home = TestHome::acquire();
+        let was_blocked = clawde_core::is_ollama_network_blocked();
+        let mut app = make_app();
+
+        assert!(app.intercept_slash_command_with_args("offline", ""));
+        assert_eq!(
+            app.config.resolve_ollama_mode(),
+            clawde_core::OllamaMode::Isolated
+        );
+        assert!(clawde_core::is_ollama_network_blocked());
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .config
+                .resolve_ollama_mode(),
+            clawde_core::OllamaMode::Isolated
+        );
+
+        assert!(app.intercept_slash_command_with_args("online", ""));
+        assert_eq!(
+            app.config.resolve_ollama_mode(),
+            clawde_core::OllamaMode::Online
+        );
+        assert!(!clawde_core::is_ollama_network_blocked());
+
+        // `/ollama offline` shares the isolated/offline path.
+        assert!(app.intercept_slash_command_with_args("ollama", "offline"));
+        assert_eq!(
+            app.config.resolve_ollama_mode(),
+            clawde_core::OllamaMode::Isolated
+        );
+        assert!(clawde_core::is_ollama_network_blocked());
         clawde_core::set_ollama_network_blocked(was_blocked);
     }
 

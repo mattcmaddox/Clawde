@@ -3179,6 +3179,10 @@ async fn run_headless(
                 let result = cmd.execute(cmd_args, &mut cmd_ctx).await;
                 let text = match result {
                     clawde_commands::CommandResult::Message(text) => text,
+                    clawde_commands::CommandResult::ConfigChangeMessage(_, text) => text,
+                    clawde_commands::CommandResult::ConfigChange(_) => {
+                        "Configuration updated.".to_string()
+                    }
                     clawde_commands::CommandResult::Error(text) => {
                         eprintln!("Error: {text}");
                         std::process::exit(1);

@@ -112,8 +112,8 @@ pub use providers::OpenAiProvider;
 // Phase 3 re-exports — model registry.
 pub use effort_support::{model_is_reasoning, supported_efforts, variant_ladder};
 pub use model_registry::{
-    effective_model_for_config, free_mode_effective_model, CostBreakdown, CostTier,
-    CostTierCondition, ExperimentalMode, InterleavedReasoning, Modality, ModelCapability,
+    effective_model_for_config, free_mode_effective_model, vision_model_candidates, CostBreakdown,
+    CostTier, CostTierCondition, ExperimentalMode, InterleavedReasoning, Modality, ModelCapability,
     ModelEntry, ModelRegistry, ModelStatus, ProviderEntry, ProviderOverride,
 };
 pub use variants::{

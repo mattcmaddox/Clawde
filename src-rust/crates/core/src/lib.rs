@@ -3253,6 +3253,27 @@ pub mod config {
 
         /// Automatic VRAM eviction is opt-in because an Ollama endpoint may
         /// be shared by multiple Clawde instances or other applications.
+        /// Set the Ollama connectivity mode in the live config.
+        ///
+        /// The nested `provider_configs.ollama.options.mode` is the canonical
+        /// location. [`Settings::set_ollama_mode`] also clears any stale
+        /// top-level `providers.ollama.options.mode`; all persisting callers
+        /// use that setter.
+        pub fn set_ollama_mode(&mut self, mode: OllamaMode) {
+            let mode_val = match mode {
+                OllamaMode::Online => "online",
+                OllamaMode::Isolated => "isolated",
+            };
+            self.provider_configs
+                .entry("ollama".to_string())
+                .or_default()
+                .options
+                .insert(
+                    "mode".to_string(),
+                    serde_json::Value::String(mode_val.to_string()),
+                );
+        }
+
         pub fn ollama_auto_unload_enabled(&self) -> bool {
             self.provider_configs
                 .get("ollama")
@@ -4250,22 +4271,7 @@ pub mod config {
         /// this setter also removes any stale top-level key to keep the two
         /// locations from drifting.
         pub fn set_ollama_mode(&mut self, mode: OllamaMode) {
-            let mode_val = match mode {
-                OllamaMode::Online => "online",
-                OllamaMode::Isolated => "isolated",
-            };
-            self.config
-                .provider_configs
-                .entry("ollama".to_string())
-                .or_default()
-                .options
-                .insert(
-                    "mode".to_string(),
-                    serde_json::Value::String(mode_val.to_string()),
-                );
-            if let Some(top_level) = self.providers.get_mut("ollama") {
-                top_level.options.remove("mode");
-            }
+            self.config.set_ollama_mode(mode);
         }
 
         /// Load settings from all config levels and merge them.

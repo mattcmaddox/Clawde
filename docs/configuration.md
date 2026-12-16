@@ -165,8 +165,10 @@ controls tool access only:
   the same process.
 
 The mode is persisted at the canonical nested location
-`config.provider_configs.ollama.options.mode` (written by the `/ollama` screen
-and `/ollama online|isolated`). A legacy top-level
+`config.provider_configs.ollama.options.mode`. Quick switches are `/online`
+(online) and `/offline` (isolated); `/ollama online`, `/ollama isolated`, and
+`/ollama offline` apply the same setting, and the `/ollama` screen toggles it
+in place. A legacy top-level
 `providers.ollama.options.mode` is still honored when the nested key is
 absent, but the nested value wins when both are set, so a stale top-level
 `mode` cannot override the TUI's choice.

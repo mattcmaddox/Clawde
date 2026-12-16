@@ -9,7 +9,7 @@ This document is the complete reference for every slash command available in Cla
 1. [Command System Overview](#command-system-overview)
 2. [Session & Navigation](#session--navigation)
 3. [Streaming & Interrupts](#streaming--interrupts)
-4. [Model & Provider](#model--provider) — `/model`, `/models`, `/keys`, `/providers`, `/connect`, `/thinking`, `/effort`, `/advisor`, `/fast`, `/routing`, `/compare`
+4. [Model & Provider](#model--provider) — `/model`, `/models`, `/online`, `/offline`, `/keys`, `/providers`, `/connect`, `/thinking`, `/effort`, `/advisor`, `/fast`, `/routing`, `/compare`
 5. [Configuration & Settings](#configuration--settings) — `/config`, `/keybindings`, `/permissions`, `/autopilot`, `/hooks`, `/privacy-settings`, `/mcp`, `/output-style`, `/theme`, `/statusline`, `/vim`, `/voice`, `/terminal-setup`, `/mode`
 6. [Code & Git](#code--git) — `/commit`, `/diff`, `/undo`, `/review`, `/spec`, `/spec-mode`, `/spec-review`, `/security-review`, `/init`, `/search`
 7. [Search & Files](#search--files) — `/files`, `/context`
@@ -395,6 +395,26 @@ Switch to a model with a specific capability (defaults to vision). After switchi
 ```
 
 Available capabilities are the same as [/model --capability](#capability-filtering---capability).
+
+---
+
+### /online
+
+Quick-switch Ollama to online mode: network tools (including web search) are allowed, and the mode applies immediately and persists to `settings.json`. Equivalent to `/ollama online`.
+
+```
+/online
+```
+
+---
+
+### /offline
+
+Quick-switch Ollama to offline/isolated mode: network-capable tools are blocked immediately for the process, and the mode persists to `settings.json`. Equivalent to `/ollama isolated` and `/ollama offline`.
+
+```
+/offline
+```
 
 ---
 

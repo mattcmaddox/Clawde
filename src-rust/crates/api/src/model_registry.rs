@@ -1126,10 +1126,9 @@ impl ModelRegistry {
         models.first().map(|e| e.info.id.to_string())
     }
 
-    /// Pick the best vision-capable model for a provider.
-    /// Filters to models with `vision() == true`, then applies flagship
-    /// priority ordering (most capable first).
-    pub fn best_vision_model_for_provider(&self, provider_id: &str) -> Option<String> {
+    /// Vision-capable model ids for a provider in flagship priority order
+    /// (most capable first). Empty when the provider has no vision rows.
+    pub fn vision_models_for_provider(&self, provider_id: &str) -> Vec<String> {
         let provider_id = canonical_snapshot_key(provider_id);
         let mut models: Vec<&ModelEntry> = self
             .list_visible_by_provider(provider_id)
@@ -1144,7 +1143,7 @@ impl ModelRegistry {
                 .collect();
         }
         if models.is_empty() {
-            return None;
+            return Vec::new();
         }
 
         let priority_patterns = flagship_patterns_for(provider_id);
@@ -1167,7 +1166,16 @@ impl ModelRegistry {
                 .then_with(|| cmp_ids_newest_first(id_a, id_b))
         });
 
-        models.first().map(|e| e.info.id.to_string())
+        models.into_iter().map(|e| e.info.id.to_string()).collect()
+    }
+
+    /// Pick the best vision-capable model for a provider.
+    /// Filters to models with `vision() == true`, then applies flagship
+    /// priority ordering (most capable first).
+    pub fn best_vision_model_for_provider(&self, provider_id: &str) -> Option<String> {
+        self.vision_models_for_provider(provider_id)
+            .into_iter()
+            .next()
     }
 
     /// Pick the best tool-capable model for a provider.
@@ -1295,6 +1303,16 @@ impl ModelRegistry {
     /// Get provider metadata by id.
     pub fn provider(&self, provider_id: &str) -> Option<&ProviderEntry> {
         self.providers.get(provider_id)
+    }
+
+    /// Every provider id that has model entries or provider metadata, sorted
+    /// for deterministic candidate ordering.
+    pub fn provider_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> = self.providers.keys().cloned().collect();
+        for entry in self.entries.values() {
+            ids.insert(entry.info.provider_id.to_string());
+        }
+        ids.into_iter().collect()
     }
 
     /// List all known providers (sorted by id for stable output).
@@ -1574,6 +1592,114 @@ impl ModelRegistry {
             self.entries.insert(key, entry);
         }
     }
+}
+
+fn push_candidate(candidates: &mut Vec<String>, provider: &str, model: &str) {
+    let id = format!("{provider}/{model}");
+    if !candidates.contains(&id) {
+        candidates.push(id);
+    }
+}
+
+/// Ordered `provider/model` candidates that can accept image input.
+///
+/// The current provider's vision models come first (the current model first
+/// only when its vision capability is known), then configured free-catalog
+/// vision pins in catalog order, then vision models for other configured
+/// providers in sorted provider-id order. The list is de-duplicated so it can
+/// drive both image-mode selection and request-time fallback after the first
+/// vision model fails.
+pub fn vision_model_candidates(
+    config: &clawde_core::config::Config,
+    registry: &ModelRegistry,
+    auth_store: &clawde_core::AuthStore,
+    available_providers: &[String],
+    current_provider: &str,
+    current_model: &str,
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let current_bare = current_model
+        .strip_prefix(&format!("{current_provider}/"))
+        .unwrap_or(current_model);
+
+    if current_provider != ProviderId::FREE {
+        if config.vision_override(current_provider, current_bare) == Some(true) {
+            push_candidate(&mut candidates, current_provider, current_bare);
+        }
+        for model in registry.vision_models_for_provider(current_provider) {
+            push_candidate(&mut candidates, current_provider, &model);
+        }
+    }
+
+    // Free pins are only reachable when the caller's runtime has the free
+    // composite (or did not supply a provider list at all, as the TUI's
+    // in-memory candidate selection does). An explicit list without `free`
+    // means this run has no free provider to route those pins through.
+    let include_free = available_providers.is_empty()
+        || available_providers.iter().any(|id| id == ProviderId::FREE);
+    if include_free {
+        for pin in crate::providers::free::configured_vision_models(auth_store) {
+            if let Some((provider, model)) = pin.split_once('/') {
+                push_candidate(&mut candidates, provider, model);
+            }
+        }
+    }
+
+    let local_runtimes = [
+        ProviderId::OLLAMA,
+        "lmstudio",
+        "lm-studio",
+        "llamacpp",
+        "llama-cpp",
+        "llama-server",
+    ];
+    let mut provider_ids: std::collections::BTreeSet<String> =
+        registry.provider_ids().into_iter().collect();
+    provider_ids.extend(config.provider_configs.keys().cloned());
+    provider_ids.extend(available_providers.iter().cloned());
+    for provider_id in provider_ids {
+        if provider_id == current_provider || provider_id == ProviderId::FREE {
+            continue;
+        }
+        if config
+            .provider_configs
+            .get(&provider_id)
+            .is_some_and(|provider| !provider.enabled)
+        {
+            continue;
+        }
+        let is_local = local_runtimes.contains(&provider_id.as_str());
+        let configured_local = is_local
+            && ((provider_id == ProviderId::OLLAMA
+                && available_providers.iter().any(|id| id == &provider_id))
+                || config.provider_configs.contains_key(&provider_id)
+                || config
+                    .model_overrides
+                    .keys()
+                    .any(|key| key.starts_with(&format!("{provider_id}/"))));
+        let has_config_key = config
+            .provider_configs
+            .get(&provider_id)
+            .and_then(|provider| provider.api_key.as_deref())
+            .is_some_and(|key| !key.trim().is_empty());
+        let has_key = has_config_key
+            || auth_store.api_key_for(&provider_id).is_some()
+            || (available_providers.is_empty()
+                && config.resolve_provider_api_key(&provider_id).is_some());
+        // Anthropic is always registered by ProviderRegistry even without a
+        // key; require an actual credential so image fallback cannot route to
+        // an unauthenticated paid provider.
+        let available_remote = provider_id != ProviderId::ANTHROPIC
+            && !is_local
+            && available_providers.iter().any(|id| id == &provider_id);
+        if !(configured_local || has_key || available_remote) {
+            continue;
+        }
+        for model in registry.vision_models_for_provider(&provider_id) {
+            push_candidate(&mut candidates, &provider_id, &model);
+        }
+    }
+    candidates
 }
 
 /// Layer `overrides` onto `entries`: patch existing catalog rows in place and
@@ -2030,6 +2156,49 @@ mod tests {
         assert!(
             best.unwrap().contains("claude"),
             "anthropic default must be a claude variant"
+        );
+    }
+
+    #[test]
+    fn vision_model_candidates_orders_current_provider_then_fallbacks() {
+        let _home = crate::test_support::TestHome::new();
+        let registry = ModelRegistry::new();
+        let mut config = clawde_core::config::Config {
+            provider: Some("custom-a".to_string()),
+            model: Some("vision-a".to_string()),
+            ..Default::default()
+        };
+        for key in [
+            "custom-a/vision-a",
+            "custom-a/vision-b",
+            "custom-b/vision-c",
+        ] {
+            config.model_overrides.insert(
+                key.to_string(),
+                clawde_core::config::ModelOverride {
+                    vision: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut registry = registry;
+        registry.apply_model_overrides(&config.model_overrides);
+        let auth = clawde_core::AuthStore::default();
+        let candidates = vision_model_candidates(
+            &config,
+            &registry,
+            &auth,
+            &["custom-b".to_string()],
+            "custom-a",
+            "vision-a",
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                "custom-a/vision-a".to_string(),
+                "custom-a/vision-b".to_string(),
+                "custom-b/vision-c".to_string(),
+            ]
         );
     }
 

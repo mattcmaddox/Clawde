@@ -10,6 +10,74 @@ pub struct FastCommand;
 pub struct ImageCommand;
 pub struct ColorSetCommand;
 pub struct OllamaModeCommand;
+pub struct OnlineCommand;
+pub struct OfflineCommand;
+
+fn apply_ollama_mode_command(
+    ctx: &mut CommandContext,
+    mode: clawde_core::OllamaMode,
+) -> CommandResult {
+    let mut settings = match Settings::load_sync() {
+        Ok(settings) => settings,
+        Err(error) => {
+            return CommandResult::Error(format!(
+                "Failed to load settings before changing Ollama mode: {error}"
+            ))
+        }
+    };
+    settings.set_ollama_mode(mode);
+    if let Err(error) = settings.save_sync() {
+        return CommandResult::Error(format!("Failed to persist Ollama mode: {error}"));
+    }
+    ctx.config.set_ollama_mode(mode);
+    clawde_core::set_ollama_network_blocked(mode == clawde_core::OllamaMode::Isolated);
+    let label = match mode {
+        clawde_core::OllamaMode::Online => "online (network allowed)",
+        clawde_core::OllamaMode::Isolated => "offline (isolated, network blocked)",
+    };
+    CommandResult::ConfigChangeMessage(ctx.config.clone(), format!("Ollama mode: {label}."))
+}
+
+// ---- /online and /offline ------------------------------------------------
+
+#[async_trait]
+impl SlashCommand for OnlineCommand {
+    fn name(&self) -> &str {
+        "online"
+    }
+    fn description(&self) -> &str {
+        "Switch Ollama to online mode (network tools allowed)"
+    }
+    fn help(&self) -> &str {
+        "Usage: /online\n\n\
+         Sets Ollama to online mode and persists the choice. Network-capable tools\n\
+         stay available. Equivalent to /ollama online."
+    }
+
+    async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
+        apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Online)
+    }
+}
+
+#[async_trait]
+impl SlashCommand for OfflineCommand {
+    fn name(&self) -> &str {
+        "offline"
+    }
+    fn description(&self) -> &str {
+        "Switch Ollama to offline/isolated mode (network tools blocked)"
+    }
+    fn help(&self) -> &str {
+        "Usage: /offline\n\n\
+         Sets Ollama to isolated (offline) mode and persists the choice.\n\
+         Network-capable and indirect-process tools are removed immediately.\n\
+         Equivalent to /ollama isolated (or /ollama offline)."
+    }
+
+    async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
+        apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Isolated)
+    }
+}
 
 // ---- /advisor ------------------------------------------------------------
 
@@ -353,7 +421,13 @@ impl SlashCommand for OllamaModeCommand {
             },
             ArgCompletion {
                 value: "isolated".into(),
-                description: "Apply and persist Isolated mode (network tools blocked)".into(),
+                description: "Apply and persist Isolated/offline mode (network tools blocked)"
+                    .into(),
+                available: true,
+            },
+            ArgCompletion {
+                value: "offline".into(),
+                description: "Alias for isolated mode (network tools blocked)".into(),
                 available: true,
             },
             ArgCompletion {
@@ -411,12 +485,94 @@ impl SlashCommand for OllamaModeCommand {
         }
 
         match arg.to_ascii_lowercase().as_str() {
-            "online" | "isolated" => CommandResult::Message(format!(
-                "Ollama mode is applied from the TUI with /ollama {arg} (or Alt+O, then switch mode inside the screen)."
-            )),
+            "online" => apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Online),
+            "isolated" | "offline" => {
+                apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Isolated)
+            }
             _ => CommandResult::Message(
-                "Usage: /ollama [config|status|online|isolated]. The TUI configuration screen is the centralized place for Ollama host, installed-model selection, and inference options.".to_string(),
+                "Usage: /ollama [config|status|online|isolated|offline]. Online permits network tools; isolated/offline blocks them immediately. The TUI configuration screen is the centralized place for Ollama host, installed-model selection, and inference options.".to_string(),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx() -> CommandContext {
+        CommandContext {
+            config: Config::default(),
+            cost_tracker: CostTracker::new(),
+            messages: vec![],
+            working_dir: std::path::PathBuf::from("."),
+            session_id: "test-session".to_string(),
+            session_title: None,
+            remote_session_url: None,
+            mcp_manager: None,
+            mcp_auth_runner: None,
+            provider_registry: None,
+            test_provider: None,
+            effort: None,
+            tool_use_tracker: None,
+            autonomy: None,
+            transient_prev_config: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn online_and_offline_apply_and_persist_ollama_mode() {
+        let _home = crate::keys::tests::TestHome::new();
+        let was_blocked = clawde_core::is_ollama_network_blocked();
+        let mut ctx = test_ctx();
+
+        assert!(crate::find_command("online").is_some());
+        assert!(crate::find_command("offline").is_some());
+
+        let result = OfflineCommand.execute("", &mut ctx).await;
+        let CommandResult::ConfigChangeMessage(cfg, message) = result else {
+            panic!("expected ConfigChangeMessage, got {result:?}");
+        };
+        assert_eq!(cfg.resolve_ollama_mode(), clawde_core::OllamaMode::Isolated);
+        assert_eq!(
+            ctx.config.resolve_ollama_mode(),
+            clawde_core::OllamaMode::Isolated
+        );
+        assert!(clawde_core::is_ollama_network_blocked());
+        assert!(message.contains("offline"));
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .config
+                .resolve_ollama_mode(),
+            clawde_core::OllamaMode::Isolated
+        );
+
+        // `/ollama offline` is accepted as the same quick switch.
+        let result = OllamaModeCommand.execute("offline", &mut ctx).await;
+        assert!(matches!(result, CommandResult::ConfigChangeMessage(..)));
+        assert_eq!(
+            ctx.config.resolve_ollama_mode(),
+            clawde_core::OllamaMode::Isolated
+        );
+
+        let result = OnlineCommand.execute("", &mut ctx).await;
+        let CommandResult::ConfigChangeMessage(cfg, message) = result else {
+            panic!("expected ConfigChangeMessage, got {result:?}");
+        };
+        assert_eq!(cfg.resolve_ollama_mode(), clawde_core::OllamaMode::Online);
+        assert!(!clawde_core::is_ollama_network_blocked());
+        assert!(message.contains("online"));
+        let settings = Settings::load_sync().expect("settings load");
+        assert_eq!(
+            settings.config.resolve_ollama_mode(),
+            clawde_core::OllamaMode::Online
+        );
+        assert!(settings
+            .providers
+            .get("ollama")
+            .and_then(|c| c.options.get("mode"))
+            .is_none());
+        clawde_core::set_ollama_network_blocked(was_blocked);
     }
 }

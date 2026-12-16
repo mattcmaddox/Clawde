@@ -755,8 +755,10 @@ clawde --provider ollama --model llama3.2 "explain this code"
   common request options.
 - `/ollama status` reports loaded models and the VRAM sizes reported by
   Ollama (headless-safe text output).
-- `/ollama online` / `/ollama isolated` apply and persist the connectivity
-  mode immediately.
+- `/online` and `/offline` are top-level quick switches for Ollama's online
+  and isolated/offline modes. `/ollama online`, `/ollama isolated`, and
+  `/ollama offline` apply and persist the same mode immediately, in both the
+  TUI and headless slash-command execution.
 - `/ollama refresh` re-probes the configured host and reopens the model
   list.
 - `/ollama discover` runs a bounded LAN scan for Ollama servers (never
@@ -861,10 +863,10 @@ tool access only:
 
 - `online` (default) keeps Clawde's tools enabled, including `WebSearch` and
   `WebFetch`.
-- `isolated` removes network-capable tools (web search/fetch, remote triggers,
-  MCP tools) and blocks them at dispatch, including with
-  `--dangerously-skip-permissions`. Toggle with `/ollama isolated` or the
-  Mode row in the Ollama screen.
+- `isolated` (also called `offline`) removes network-capable tools (web
+  search/fetch, remote triggers, MCP tools) and blocks them at dispatch,
+  including with `--dangerously-skip-permissions`. Toggle with `/offline`,
+  `/ollama isolated`, `/ollama offline`, or the Mode row in the Ollama screen.
 Ollama inference itself remains available through the configured endpoint in
 both modes. Isolated mode also removes shell/interpreter execution, sub-agents,
 LSP/MCP resources, test/lint commands, and configured formatter subprocesses;

@@ -3033,6 +3033,8 @@ pub fn all_commands() -> Vec<Box<dyn SlashCommand>> {
         Box::new(ImageCommand),
         Box::new(FastCommand),
         Box::new(OllamaModeCommand),
+        Box::new(OnlineCommand),
+        Box::new(OfflineCommand),
         Box::new(ThinkBackCommand),
         Box::new(ThinkBackPlayCommand),
         Box::new(ColorSetCommand),

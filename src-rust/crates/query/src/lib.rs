@@ -463,6 +463,92 @@ fn free_catalog_pin_redirect(provider_id: &str, auth_store: &clawde_core::AuthSt
     clawde_api::providers::free::first_free_upstream_key(auth_store, provider_id).is_some()
 }
 
+fn content_block_has_image(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Image { .. } => true,
+        ContentBlock::ToolResult {
+            content: clawde_core::types::ToolResultContent::Blocks(blocks),
+            ..
+        } => blocks.iter().any(content_block_has_image),
+        _ => false,
+    }
+}
+
+fn messages_have_images(messages: &[Message]) -> bool {
+    messages.iter().any(|message| match &message.content {
+        clawde_core::types::MessageContent::Blocks(blocks) => {
+            blocks.iter().any(content_block_has_image)
+        }
+        clawde_core::types::MessageContent::Text(_) => false,
+    })
+}
+
+/// Pick the next untried vision-capable `provider/model` candidate after an
+/// image request fails. Returns `None` when the candidate list is exhausted.
+fn next_image_fallback(
+    config: &QueryConfig,
+    tool_ctx: &ToolContext,
+    provider_id: &str,
+    model_id: &str,
+    tried: &mut Vec<String>,
+) -> Option<String> {
+    let current_canonical = format!("{provider_id}/{model_id}");
+    if !tried.contains(&current_canonical) {
+        tried.push(current_canonical.clone());
+    }
+
+    let temp_registry;
+    let registry: &clawde_api::ModelRegistry = match config.model_registry.as_deref() {
+        Some(registry) => registry,
+        None => {
+            temp_registry = clawde_api::ModelRegistry::new();
+            &temp_registry
+        }
+    };
+    let auth_store = clawde_core::AuthStore::load();
+    let available: Vec<String> = config
+        .provider_registry
+        .as_ref()
+        .map(|registry| {
+            registry
+                .provider_ids()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let candidates = clawde_api::vision_model_candidates(
+        &tool_ctx.config,
+        registry,
+        &auth_store,
+        &available,
+        provider_id,
+        model_id,
+    );
+    for candidate in candidates {
+        if tried.contains(&candidate) {
+            continue;
+        }
+        let candidate_provider = candidate
+            .split_once('/')
+            .map(|(provider, _)| provider)
+            .unwrap_or("");
+        // FreeProvider already walks every configured vision upstream and
+        // substitutes its vision arm internally. When the active dispatch is
+        // the composite, retry outside it rather than repeating the same pins.
+        if provider_id == clawde_core::provider_id::ProviderId::FREE
+            && clawde_api::providers::free::FREE_CATALOG
+                .iter()
+                .any(|upstream| upstream.id == candidate_provider)
+        {
+            continue;
+        }
+        tried.push(candidate.clone());
+        return Some(candidate);
+    }
+    None
+}
+
 /// Pick where a turn cut by a provider's tool-call cap should resume.
 ///
 /// The transcript already carries the task — messages, tool results, files
@@ -3096,6 +3182,11 @@ async fn run_query_loop_inner(
     }
 
     let mut used_fallback = false;
+    // Image-capable fallback state: candidates are discovered lazily after an
+    // image request fails, each is tried once per run, and a cross-provider
+    // switch overrides the original explicit config.provider for later turns.
+    let mut image_fallback_tried: Vec<String> = Vec::new();
+    let mut runtime_provider_override: Option<String> = None;
     // How many automatic retries remain when a stream stalls (no data for 45s).
     let mut retries_left: u32 = 2;
     // Max-steps recovery: allow bounded continuation windows with tools before
@@ -4469,12 +4560,14 @@ async fn run_query_loop_inner(
         //   4. Default to free mode ("free") — never anthropic, which is a
         //      paid-only provider and must be chosen explicitly.
         if let Some(ref registry) = config.provider_registry {
-            let (mut provider_id_str, mut model_id_str) = if let Some(p) = tool_ctx
-                .config
-                .provider
-                .as_deref()
-                .filter(|p| *p != "anthropic")
-            {
+            let explicit_provider = runtime_provider_override.as_deref().or_else(|| {
+                tool_ctx
+                    .config
+                    .provider
+                    .as_deref()
+                    .filter(|p| *p != "anthropic")
+            });
+            let (mut provider_id_str, mut model_id_str) = if let Some(p) = explicit_provider {
                 // Explicit non-Anthropic provider in config — use it.
                 // If the stored model is in canonical "provider/model" form,
                 // strip the top-level provider prefix before sending it to the
@@ -5037,6 +5130,7 @@ async fn run_query_loop_inner(
 
                     // Use create_message_stream so the TUI receives real-time
                     // text deltas instead of waiting for the full response.
+                    let request_has_images = messages_have_images(messages);
                     let mut stream = match provider.create_message_stream(provider_request).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -5091,32 +5185,76 @@ async fn run_query_loop_inner(
                             // Visible partial streams and content-filtered
                             // requests stay terminal: replay could duplicate
                             // user-visible output or evade moderation.
-                            if !used_fallback && e.may_fallback() {
-                                if let Some(fallback) = config
-                                    .fallback_model
-                                    .as_deref()
-                                    .filter(|fallback| *fallback != effective_model)
-                                {
-                                    warn!(
-                                        provider = %provider_id_str,
-                                        previous_model = %effective_model,
-                                        fallback_model = %fallback,
-                                        "Provider request failed — switching to fallback model"
-                                    );
-                                    if let Some(ref tx) = event_tx {
-                                        let _ = tx.send(QueryEvent::Status(format!(
-                                            "Provider unavailable — continuing on fallback model {}…",
-                                            fallback
-                                        )));
-                                    }
-                                    effective_model = fallback.to_string();
-                                    used_fallback = true;
-                                    persist_active_model(config, &tool_ctx.session_id, fallback)
+                            if e.may_fallback() {
+                                if !used_fallback {
+                                    if let Some(fallback) = config
+                                        .fallback_model
+                                        .as_deref()
+                                        .filter(|fallback| *fallback != effective_model)
+                                    {
+                                        warn!(
+                                            provider = %provider_id_str,
+                                            previous_model = %effective_model,
+                                            fallback_model = %fallback,
+                                            "Provider request failed — switching to fallback model"
+                                        );
+                                        if let Some(ref tx) = event_tx {
+                                            let _ = tx.send(QueryEvent::Status(format!(
+                                                "Provider unavailable — continuing on fallback model {}…",
+                                                fallback
+                                            )));
+                                        }
+                                        effective_model = fallback.to_string();
+                                        runtime_provider_override = None;
+                                        used_fallback = true;
+                                        persist_active_model(
+                                            config,
+                                            &tool_ctx.session_id,
+                                            fallback,
+                                        )
                                         .await;
-                                    sanitize_thinking_from_trajectory(messages);
-                                    request_retries += 1;
-                                    turn -= 1;
-                                    continue;
+                                        sanitize_thinking_from_trajectory(messages);
+                                        request_retries += 1;
+                                        turn -= 1;
+                                        continue;
+                                    }
+                                }
+                                if request_has_images {
+                                    if let Some(candidate) = next_image_fallback(
+                                        config,
+                                        tool_ctx,
+                                        &provider_id_str,
+                                        &model_id_str,
+                                        &mut image_fallback_tried,
+                                    ) {
+                                        let candidate_provider = candidate
+                                            .split_once('/')
+                                            .map(|(provider, _)| provider.to_string());
+                                        warn!(
+                                            provider = %provider_id_str,
+                                            model = %model_id_str,
+                                            fallback = %candidate,
+                                            "Image-capable model failed — switching to vision fallback"
+                                        );
+                                        if let Some(ref tx) = event_tx {
+                                            let _ = tx.send(QueryEvent::Status(format!(
+                                                "Image model unavailable — switching to vision fallback {}…",
+                                                candidate
+                                            )));
+                                        }
+                                        effective_model = candidate.clone();
+                                        runtime_provider_override = candidate_provider;
+                                        persist_active_model(
+                                            config,
+                                            &tool_ctx.session_id,
+                                            &candidate,
+                                        )
+                                        .await;
+                                        sanitize_thinking_from_trajectory(messages);
+                                        request_retries += 1;
+                                        turn -= 1;
+                                        continue;
+                                    }
                                 }
                             }
                             error!(provider = %provider_id_str, error = %e, "Provider stream failed");
@@ -6226,6 +6364,7 @@ async fn run_query_loop_inner(
                             )));
                         }
                         effective_model = fb.clone();
+                        runtime_provider_override = None;
                         used_fallback = true;
                         persist_active_model(config, &tool_ctx.session_id, fb).await;
                         request_retries += 1;
@@ -6237,6 +6376,40 @@ async fn run_query_loop_inner(
                         // the new provider from anchoring on stale reasoning.
                         sanitize_thinking_from_trajectory(messages);
                         turn -= 1; // don't count this attempt against max_turns
+                        continue;
+                    }
+                }
+                if messages_have_images(messages)
+                    && !err_str.contains("content_filter")
+                    && !err_str.contains("content filter")
+                {
+                    if let Some(candidate) = next_image_fallback(
+                        config,
+                        tool_ctx,
+                        clawde_core::provider_id::ProviderId::ANTHROPIC,
+                        &effective_model,
+                        &mut image_fallback_tried,
+                    ) {
+                        let candidate_provider = candidate
+                            .split_once('/')
+                            .map(|(provider, _)| provider.to_string());
+                        warn!(
+                            primary = %effective_model,
+                            fallback = %candidate,
+                            "Image-capable model unavailable — switching to vision fallback"
+                        );
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(QueryEvent::Status(format!(
+                                "Image model unavailable — switching to vision fallback {}…",
+                                candidate
+                            )));
+                        }
+                        effective_model = candidate.clone();
+                        runtime_provider_override = candidate_provider;
+                        persist_active_model(config, &tool_ctx.session_id, &candidate).await;
+                        sanitize_thinking_from_trajectory(messages);
+                        request_retries += 1;
+                        turn -= 1;
                         continue;
                     }
                 }
@@ -9587,6 +9760,189 @@ mod tests {
                 structured_output: false,
                 system_prompt_style: clawde_api::SystemPromptStyle::TopLevel,
             }
+        }
+    }
+
+    struct ImageFallbackProvider {
+        id: clawde_core::provider_id::ProviderId,
+        fail: bool,
+        calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl clawde_api::LlmProvider for ImageFallbackProvider {
+        fn id(&self) -> &clawde_core::provider_id::ProviderId {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "image-fallback-mock"
+        }
+
+        async fn create_message(
+            &self,
+            _request: clawde_api::ProviderRequest,
+        ) -> Result<clawde_api::ProviderResponse, clawde_api::ProviderError> {
+            Err(clawde_api::ProviderError::ServerError {
+                provider: self.id.clone(),
+                status: Some(503),
+                message: "image backend unavailable".to_string(),
+                is_retryable: true,
+            })
+        }
+
+        async fn create_message_stream(
+            &self,
+            _request: clawde_api::ProviderRequest,
+        ) -> Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = Result<clawde_api::StreamEvent, clawde_api::ProviderError>,
+                        > + Send,
+                >,
+            >,
+            clawde_api::ProviderError,
+        > {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.fail {
+                return Err(clawde_api::ProviderError::ServerError {
+                    provider: self.id.clone(),
+                    status: Some(503),
+                    message: "image backend unavailable".to_string(),
+                    is_retryable: true,
+                });
+            }
+            use clawde_api::provider_types::StopReason;
+            use clawde_api::StreamEvent;
+            let events: Vec<Result<StreamEvent, clawde_api::ProviderError>> = vec![
+                Ok(StreamEvent::MessageStart {
+                    id: "m1".to_string(),
+                    model: "vision-b-model".to_string(),
+                    usage: UsageInfo::default(),
+                }),
+                Ok(StreamEvent::TextDelta {
+                    index: 0,
+                    text: "fallback answer".to_string(),
+                }),
+                Ok(StreamEvent::MessageDelta {
+                    stop_reason: Some(StopReason::EndTurn),
+                    usage: None,
+                }),
+                Ok(StreamEvent::MessageStop),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        async fn health_check(
+            &self,
+        ) -> Result<clawde_api::ProviderStatus, clawde_api::ProviderError> {
+            Ok(clawde_api::ProviderStatus::Healthy)
+        }
+
+        fn capabilities(&self) -> clawde_api::ProviderCapabilities {
+            clawde_api::ProviderCapabilities {
+                streaming: true,
+                tool_calling: false,
+                thinking: false,
+                image_input: true,
+                pdf_input: false,
+                audio_input: false,
+                video_input: false,
+                caching: false,
+                structured_output: false,
+                system_prompt_style: clawde_api::SystemPromptStyle::TopLevel,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn image_request_falls_back_to_next_vision_model_after_failure() {
+        let _env = ENV_LOCK.lock().await;
+        let old_home = std::env::var_os("CLAWDE_HOME");
+        let scratch_home = tempfile::tempdir().unwrap();
+        std::env::set_var("CLAWDE_HOME", scratch_home.path());
+        let first_calls = Arc::new(AtomicU32::new(0));
+        let second_calls = Arc::new(AtomicU32::new(0));
+        let mut provider_registry = clawde_api::ProviderRegistry::new();
+        provider_registry.register(Arc::new(ImageFallbackProvider {
+            id: clawde_core::provider_id::ProviderId::new("vision-a"),
+            fail: true,
+            calls: first_calls.clone(),
+        }));
+        provider_registry.register(Arc::new(ImageFallbackProvider {
+            id: clawde_core::provider_id::ProviderId::new("vision-b"),
+            fail: false,
+            calls: second_calls.clone(),
+        }));
+        let provider_registry = Arc::new(provider_registry);
+
+        let client = clawde_api::AnthropicClient::new(clawde_api::client::ClientConfig {
+            api_key: "test-key".to_string(),
+            ..Default::default()
+        })
+        .expect("build test client");
+        let mut ctx = deny_all_context();
+        ctx.session_id = "image-fallback-test".to_string();
+        ctx.config.provider = Some("vision-a".to_string());
+        ctx.config.model = Some("model-a".to_string());
+
+        let mut config = make_config(None, None);
+        config.model = "model-a".to_string();
+        config.provider_registry = Some(provider_registry);
+        let mut model_registry = clawde_api::ModelRegistry::new();
+        let mut overrides = std::collections::HashMap::new();
+        for key in ["vision-a/model-a", "vision-b/model-b"] {
+            overrides.insert(
+                key.to_string(),
+                clawde_core::config::ModelOverride {
+                    vision: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        model_registry.apply_model_overrides(&overrides);
+        config.model_registry = Some(Arc::new(model_registry));
+
+        let mut messages = vec![Message::user_blocks(vec![ContentBlock::Image {
+            source: clawde_core::types::ImageSource {
+                source_type: "base64".to_string(),
+                media_type: Some("image/png".to_string()),
+                data: Some("iVBORw0KGgo=".to_string()),
+                url: None,
+            },
+        }])];
+        let tools: Vec<Box<dyn Tool>> = Vec::new();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_query_loop(
+                &client,
+                &mut messages,
+                &tools,
+                &ctx,
+                &config,
+                clawde_core::cost::CostTracker::new(),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            ),
+        )
+        .await
+        .expect("loop must not hang");
+
+        assert!(
+            matches!(outcome, QueryOutcome::EndTurn { .. }),
+            "expected EndTurn, got {outcome:?}"
+        );
+        assert_eq!(first_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(second_calls.load(AtomicOrdering::SeqCst), 1);
+        let text = messages.last().expect("assistant message").get_all_text();
+        assert!(
+            text.contains("fallback answer"),
+            "expected fallback reply, got: {text}"
+        );
+        match old_home {
+            Some(value) => std::env::set_var("CLAWDE_HOME", value),
+            None => std::env::remove_var("CLAWDE_HOME"),
         }
     }
 
