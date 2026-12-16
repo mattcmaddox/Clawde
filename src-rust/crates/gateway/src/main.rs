@@ -10,6 +10,7 @@ fn main() -> anyhow::Result<()> {
     let mut allow_non_loopback = false;
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
+    let mut routing_events: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -47,10 +48,18 @@ fn main() -> anyhow::Result<()> {
                         .clone(),
                 );
             }
+            "--routing-events" => {
+                i += 1;
+                routing_events = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--routing-events needs a value"))?
+                        .clone(),
+                );
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: clawde-gateway [--port N] [--key K] [--allow-non-loopback] \
-                     [--tls-cert PATH] [--tls-key PATH]"
+                     [--tls-cert PATH] [--tls-key PATH] [--routing-events PATH]"
                 );
                 return Ok(());
             }
@@ -76,6 +85,9 @@ fn main() -> anyhow::Result<()> {
         }
         if let Some(key) = tls_key {
             base.tls_key_path = Some(key);
+        }
+        if let Some(path) = routing_events {
+            base.routing_events_path = Some(path);
         }
         let config = EffectiveGatewayConfig::from_settings(&base, cli_key)
             .map_err(|e| anyhow::anyhow!(e))?;

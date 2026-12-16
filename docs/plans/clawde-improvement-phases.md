@@ -1,0 +1,237 @@
+# Clawde improvement phases
+
+Source: `docs/plans/router-and-donor-steal-notes.md` (free-router research,
+2026-12-15) and `docs/plans/merge-opencode-rust-and-ironcode.md` (donor plan).
+This file turns those notes into an ordered build plan. Each phase has a
+small first slice that lands on its own and later items that build on it.
+
+## Phase 1 — Catalog truth and free-chain hygiene
+
+Goal: `FREE_CATALOG` lists only dated, currently free options with current
+model ids, context windows and honest notes. Paid/trial factories stay, but
+do not sit in the free chain.
+
+First slice (landed):
+
+- Remove Cerebras from `FREE_CATALOG` (card-gated trial; provider factory
+  stays as paid/trial).
+- Google default -> `gemini-3.5-flash-lite`, 1M context, training note.
+- Cloudflare default and probe model -> `@cf/google/gemma-4-26b-a4b-it`,
+  Gemma family, vision flag and 256K context.
+- OpenRouter note/usage -> free tier (20 RPM, 50 req/day); vision arm ->
+  `nvidia/nemotron-3.5-super-vl:free`.
+- NVIDIA fallback -> `nvidia/nemotron-3-ultra-550b-a55b`, 256K context.
+- Z.AI note loses paid GLM-5, 200K context, training warning.
+- Groq note loses retired Llama 3.3 70B.
+- Catalog regression test locks these rows and retired ids.
+
+Next items:
+
+1. Re-probe GitHub Copilot `/models` and Poolside Preview before changing or
+   removing them.
+2. Add dated free rows in order: Requesty (keyed), keyless Kilo and OVHcloud
+   (opt-in keyless chain path), then LLM7 if its tools check passes.
+3. Add paid/trial factories only through the normal provider steps, never
+   `FREE_CATALOG`.
+
+## Phase 2 — Free routing that keeps sessions stable and quotas spread
+
+Goal: stop `free/auto` from switching models mid-session and give users
+explicit routing choices without editing settings.
+
+First slice (landed):
+
+- Sticky `free/auto` affinity: hash the first user message's text (in-memory
+  only, capped LRU) and prefer the `(upstream, model)` pair that last succeeded
+  for that session. Pinned/family/preset/strict routes ignore it; capability,
+  liveness, capacity and tool-cap gates still override it.
+- Routing presets accepted as model aliases: `free/fast` (TTFT/latency order),
+  `free/quality` (catalog order, ignores task auto-pick) and `free/spread`
+  (fewest dispatches first). Presets override the configured strategy for one
+  request but keep every safety gate. Gateway already accepts `free/*` aliases.
+
+Second slice (landed):
+
+- Routing presets are selectable without typing: `FreeProvider::discover_models`
+  lists `free/fast`, `free/quality` and `free/spread` after `free/auto` at 200K
+  context, the `/model` free picker adds a `Routing presets` section (pinned
+  ahead of task-sorted families), and the Alt+J/K free-model popup adds a
+  `Routing presets` header with the three rows in both its discovered-list and
+  family-fallback builders.
+- `LatencyState` reliability counters decay in memory with the existing
+  seven-day telemetry half-life. Counters are fractional, decay before each
+  record, and evaluate decayed values on reads and snapshots, so old failures
+  fade in long-lived processes; disk snapshots still write integer counts and
+  stale values below one rounded sample read as no history.
+
+Third slice (landed):
+
+- Capability conformance audit: `/health audit` (and
+  `health_poller::run_conformance_audit`) probes each configured upstream
+  model for its catalog-claimed surfaces (chat, streaming, tools, vision),
+  including fallback models and separate vision-arm models. Verdicts split
+  pass, model-level fail, unsupported capability (request accepted but no
+  expected capability, e.g. no tool call), and inconclusive (auth, quota,
+  rate-limit, transport, timeout).
+- Broken-model quarantine: the liveness store now keeps model-scoped
+  `Quarantined` records with a 10-minute TTL. Two consecutive malformed/400
+  dispatches or a failed chat/streaming conformance canary quarantine only that
+  `(upstream, model)` row; sibling fallback models stay in the plan, and a
+  success or expiry clears the quarantine.
+
+Next items:
+
+1. Difficulty-matched routing and wise mode after dated capability/quota data.
+
+## Phase 3 — Router correctness, diagnostics and readiness
+
+Goal: make cooldowns bounded, exhaustion errors useful, and operator state
+visible without reading Rust source.
+
+First slice (landed):
+
+- Central `Retry-After` clamp (1 second to 10 minutes) in `time_extract`,
+  applied to cooldown estimates and key-rotation cooldowns.
+- Gateway `/status` now includes `key_health`, `cooldowns`, `capacity`,
+  `success_rates` and `last_failures` alongside `providers` and
+  `active_streams`.
+
+Second slice (landed):
+
+- Free-chain exhaustion now returns `ProviderError::Exhausted` instead of a
+  generic `ServerError`. It carries distinct tried upstream ids, the soonest
+  recovery wait, a deterministic suggested model (`free/auto` for non-auto
+  routes; the soonest-recovering upstream pin for auto; otherwise the first
+  untried or first chain pin), the last real 4xx rejection, and whether every
+  failure was rate-limit/quota. The message keeps the historical
+  `free-mode upstreams exhausted` prefix plus tried/wait/suggestion details.
+- The gateway maps `Exhausted` to a structured error body: a preserved real
+  4xx status/type/message when one occurred, else 429 `rate_limit_error` when
+  all failures were rate limits, else 503 `service_unavailable`. Error bodies
+  include `tried` and `suggested_model`, 429/503 responses include `Retry-After`
+  when a wait is known, and direct `map_provider_error` mappings keep the
+  upstream's rejection detail.
+
+Third slice (landed):
+
+- `/keys doctor` now runs live per-key probes in parallel (bounded to eight
+  blocking probes) through `health_poller::probe_doctor_live`, without
+  mutating key rings or the last-sweep cache, and prints a per-key fix hint
+  for unhealthy or inconclusive results (key replacement URL, Cloudflare
+  `ACCOUNT_ID:API_TOKEN` shape, placeholder removal, or retry-later advice).
+
+Fourth slice (landed):
+
+- `ErrorCause` splits failures into actionable causes on top of
+  `RecoveryClass`: bad key, bad model, bad request, quota, plus the operational
+  retry classes. Untyped `Other` client errors and typed `InvalidRequest`
+  messages are refined by status/body (404/410 and model-not-found bodies ->
+  `BadModel`, quota/credit bodies -> `Quota`, other 4xx -> `BadRequest`), and
+  an `Exhausted` error inherits the cause of its last real rejection.
+
+Fifth slice (landed):
+
+- `GET /metrics` (bearer-gated) serves Prometheus text exposition v0.0.4 with
+  readiness/drain state, active-stream gauge, endpoint-normalized HTTP request
+  counts and duration summaries, routing-event counter, lifetime free-usage
+  rows per upstream, and composite-provider success-rate/latency gauges. Raw
+  paths, prompts and keys are never used as labels or values.
+- Optional append-only JSONL routing events via `gateway.routingEventsPath`
+  (`routing_events_path`, empty value disables) or `--routing-events PATH` on
+  `clawde serve` / `clawde-gateway`. Each resolved chat-completions or Responses
+  route appends one event with timestamp, endpoint, requested model, provider,
+  wire model, stream/agent-mode flags, `session_hint`, `strict` and optional
+  `workload`. Prompts, messages, tool arguments, session ids, headers and keys
+  are excluded.
+
+All Phase 3 items from this plan are landed.
+
+## Phase 4 — Free-mode economy and caller control
+
+Goal: show what free mode saved, let callers steer it, and let users share
+access safely.
+
+First slice (landed):
+
+- Persistent free usage ledger under `state_dir()/free-usage.json`: lifetime
+  requests and input/output/cache/reasoning tokens per upstream, atomic private
+  writes, and a corrupt or missing file reads as zero. Each successful free
+  dispatch records through `store_free_last_route`.
+- Estimated savings use the named baseline `anthropic/claude-sonnet-4-6` list
+  price from `ModelPricing::SONNET`. Exposed in TUI `/stats`, slash `/stats`,
+  `clawde stats summary`, and gateway `/status` (`free_usage`).
+
+Second slice (landed):
+
+- Gateway routing hints on `POST /v1/chat/completions` and `POST /v1/responses`,
+  read from three optional headers: `X-Clawde-Session-Id` (opaque session id,
+  hashed with a domain tag in the free router's in-memory sticky table; it wins
+  over the first-user-message hash so a session stays on its last successful
+  `(upstream, model)` pair across different prompts), `X-Clawde-Workload`
+  (`planning`, `coding`, `review`, `debug`, `vision`, `general`; `planning`
+  maps to `TaskType::Planning`, `coding` to `CodeGeneration`, `review` and
+  `debug` to `Reasoning`, `vision` and `general` keep keyword classification),
+  and `X-Clawde-Strict` (boolean; requires a pinned free model such as
+  `free/<upstream>/<model>`, uses only that upstream and canonical wire model,
+  and disables cross-upstream rate-limit recovery; same-upstream retries stay).
+  Invalid values return 400 before dispatch. `ProviderRequest` carries a typed
+  `routing_hints` field. Strict routing now also works on the non-streaming
+  free path. The `free/fast`, `free/quality` and `free/spread` model aliases
+  were already reachable over HTTP.
+
+Third slice (landed):
+
+- `clawde stats --json` and slash `/stats --json` include a top-level
+  `free_usage` snapshot (baseline, lifetime totals, estimated savings and
+  per-upstream rows). Bare `/stats` still opens the interactive dialog.
+- The TUI footer shows a compact `free saved $X` pill in free mode once the
+  ledger has positive savings. The snapshot is cached on `App` and refreshed at
+  startup, on provider rebuilds, after completed turns, and when `/stats`
+  opens, so the render path never reads `free-usage.json` per frame.
+
+Next items:
+
+1. Privacy/training-policy metadata with verified dates and an opt-in filter.
+2. Scoped virtual keys with rolling request/token caps and model allowlists.
+
+## Phase 5 — Donor merges from OpenCodeRust and IronCode
+
+Goal: port the useful editor/tooling pieces without their runtimes.
+
+First slice (landed):
+
+- `apply_patch` now accepts the `*** Begin Patch` header format with Add File,
+  Update File, Move to and Delete File operations, plus unified-diff add/delete
+  via `/dev/null`. `dry_run` validates all operations without writing. Add and
+  move create missing parent directories, deletion records rollback history,
+  and CRLF preservation and atomic writes remain intact.
+- `FileEditTool` now matches exact text first, then tries fallback strategies
+  (indentation-flexible, line-trimmed, block-anchor, whitespace-normalized,
+  escape-normalized, trimmed-boundary, context-aware). More than one candidate
+  without `replace_all` fails and names the candidate lines; `replace_all`
+  replaces every fuzzy candidate and reports `multi-occurrence`. The strategy
+  is reported in the success message and metadata, and writes keep the existing
+  line-ending preservation and formatter hook.
+- `clawde_core::watcher` adds a debounced `notify` watcher with ignore globs
+  and broadcast batches. `ContextRefreshTracker` starts it lazily on the first
+  tracked file, drains matching batches before each turn, and keeps mtime
+  polling as the fallback when the watcher cannot start.
+
+Remaining ordered items from `docs/plans/merge-opencode-rust-and-ironcode.md`:
+
+1. LSP extra methods and IronCode server table.
+2. `web_fetch` Markdown extraction with size cap and image attachment.
+3. `ignore`/`globset` grep and glob walkers.
+4. BM25 code index behind a feature gate.
+5. Prompt templates, per-model sampling and caching boundary handling.
+
+Every direct donor port keeps the MIT notice and rewrites donor `unwrap`/`expect`
+paths to `Result`. The `apply_patch` header support was written from the format
+spec and copies no donor code.
+
+## Verification policy
+
+- No live Groq checks.
+- Unit tests stay on scratch state and loopback mocks.
+- Each slice runs the smallest crate check/test and clippy for touched crates;
+  workspace checks run before handoff.

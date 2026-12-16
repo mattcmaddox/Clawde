@@ -71,6 +71,7 @@ print(resp.choices[0].message.content)
 | `GET /v1/models/{id}` | Bearer | Get a single model |
 | `GET /healthz` | none | Liveness (503 while draining) |
 | `GET /status` | Bearer | Key-ring/cooldown status |
+| `GET /metrics` | Bearer | Prometheus text metrics |
 
 ## Model routing
 
@@ -87,7 +88,8 @@ Model strings map onto Clawde's existing routing:
 
 ## Authentication
 
-Every endpoint except `/healthz` requires `Authorization: Bearer <key>`.
+Every endpoint except `/healthz` (including `/metrics` and `/status`) requires
+`Authorization: Bearer <key>`.
 Accepted keys come from:
 
 1. `CLAWDE_GATEWAY_KEY` env var
@@ -245,6 +247,50 @@ working directory.
 | `allow` | Every built-in executes (bypasses permission checks) |
 | `deny` | Nothing executes; every call short-circuits to a permission-denied tool error (relay-only posture) |
 
+## Observability
+
+### Prometheus metrics
+
+`GET /metrics` requires the bearer key and returns Prometheus text exposition
+format (0.0.4, `text/plain; version=0.0.4`). It exposes:
+
+- `clawde_gateway_up` and `clawde_gateway_draining` readiness gauges.
+- `clawde_gateway_active_streams` active SSE stream gauge.
+- `clawde_gateway_http_requests_total{endpoint,status}` and
+  `clawde_gateway_http_request_duration_seconds_{sum,count}{endpoint}` for
+  completed HTTP requests. Endpoint labels are normalized to a fixed set
+  (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/models/{id}`,
+  `/healthz`, `/status`, `/metrics`, `other`); raw paths never become labels.
+- `clawde_gateway_routing_events_total` for events written to the JSONL log.
+- Lifetime free-mode usage per upstream: `clawde_free_usage_requests_total`,
+  `clawde_free_usage_tokens_total{upstream,kind}` and
+  `clawde_free_usage_estimated_savings_usd`.
+- Composite-provider registry telemetry:
+  `clawde_free_upstream_success_rate{provider,upstream}` and
+  `clawde_free_upstream_latency_seconds{provider,upstream}` when a sample exists.
+
+Prompts and bearer keys never appear in metrics.
+
+### JSONL routing events
+
+Routing events are off by default. Enable them with
+`gateway.routingEventsPath` in `settings.json` or
+`--routing-events <PATH>` on `clawde serve` / `clawde-gateway`. With a path
+configured, each resolved chat-completions or Responses route appends one JSON
+object per line to the file (parent directories are created):
+
+```json
+{"ts_unix_ms":1760000000000,"endpoint":"chat.completions","requested_model":"free/auto","provider":"free","wire_model":"free/auto","stream":false,"agent_mode":true,"session_hint":true,"strict":false,"workload":"coding"}
+```
+
+Fields are limited to route metadata: timestamp in Unix milliseconds, endpoint
+(`chat.completions` or `responses`), requested model, resolved provider id and
+wire model, stream/agent-mode flags, whether routing hints were present
+(`session_hint`, `strict`, optional `workload`). Prompt text, messages, tool
+arguments, session ids, authorization headers, and API/bearer keys are never
+written. Requests rejected before routing (for example auth, JSON, rate-limit,
+or unknown-model failures) produce no event.
+
 ## Security posture
 
 - **Loopback-only by default** — bind elsewhere only with
@@ -287,7 +333,8 @@ All knobs live under `"gateway"` in `~/.clawde/settings.json`:
     "workspacePaths": [],
     "builtinTools": [],
     "sessionCapacity": 256,
-    "sessionTtlSecs": 3600
+    "sessionTtlSecs": 3600,
+    "routingEventsPath": null
   }
 }
 ```
@@ -301,6 +348,7 @@ All knobs live under `"gateway"` in `~/.clawde/settings.json`:
 | `builtinTools` | `[]` | Replacement list for the curated built-in surface |
 | `sessionCapacity` | `256` | Max retained response sessions (in-memory LRU) |
 | `sessionTtlSecs` | `3600` | Session TTL (seconds) |
+| `routingEventsPath` | `null` | Optional JSONL routing event log path (no prompts or keys) |
 
 An invalid `permissionMode` fails at startup rather than silently defaulting.
 
@@ -348,7 +396,7 @@ cd src-rust && cargo build -p clawde-gateway
 ```
 
 The same server runs through the CLI: `clawde serve [--port N] [--key K]
-[--allow-non-loopback] [--tls-cert P] [--tls-key P]`.
+[--allow-non-loopback] [--tls-cert P] [--tls-key P] [--routing-events P]`.
 
 ## End-to-end smoke test
 

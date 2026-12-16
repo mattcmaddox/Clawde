@@ -230,6 +230,8 @@ fn state_with(config: EffectiveGatewayConfig, registry: ProviderRegistry) -> Gat
         force_cancel: tokio_util::sync::CancellationToken::new(),
         sessions: Arc::new(clawde_gateway::session::SessionStore::new(16, 3600)),
         config,
+        metrics: Arc::new(clawde_gateway::GatewayMetrics::new()),
+        routing_events: Arc::new(clawde_gateway::RoutingEventLog::new(None)),
     }
 }
 

@@ -3067,6 +3067,16 @@ pub mod config {
             alias = "session_ttl_secs"
         )]
         pub session_ttl_secs: u64,
+        /// Optional path for append-only JSONL routing events. Each line
+        /// records a route decision (endpoint, requested model, provider and
+        /// wire model, mode flags) with no prompt text or credentials.
+        #[serde(
+            default,
+            rename = "routingEventsPath",
+            alias = "routing_events_path",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub routing_events_path: Option<String>,
     }
 
     fn default_gateway_listen() -> String {
@@ -3135,6 +3145,7 @@ pub mod config {
                 builtin_tools: Vec::new(),
                 session_capacity: default_gateway_session_capacity(),
                 session_ttl_secs: default_gateway_session_ttl_secs(),
+                routing_events_path: None,
             }
         }
     }

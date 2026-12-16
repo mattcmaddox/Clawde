@@ -220,6 +220,8 @@ fn state_with_capacity(
         force_cancel: tokio_util::sync::CancellationToken::new(),
         sessions: Arc::new(SessionStore::new(capacity, 3600)),
         config,
+        metrics: Arc::new(clawde_gateway::GatewayMetrics::new()),
+        routing_events: Arc::new(clawde_gateway::RoutingEventLog::new(None)),
     }
 }
 
@@ -233,6 +235,8 @@ fn state_with(config: EffectiveGatewayConfig, registry: ProviderRegistry) -> Gat
         force_cancel: tokio_util::sync::CancellationToken::new(),
         sessions: Arc::new(SessionStore::new(16, 3600)),
         config,
+        metrics: Arc::new(clawde_gateway::GatewayMetrics::new()),
+        routing_events: Arc::new(clawde_gateway::RoutingEventLog::new(None)),
     }
 }
 
@@ -686,6 +690,48 @@ async fn responses_evicted_session_returns_not_found() {
     let json: Value = serde_json::from_str(&body).expect("JSON body");
     assert_eq!(json["error"]["code"], "previous_response_not_found");
     assert_eq!(json["error"]["param"], "previous_response_id");
+}
+
+#[tokio::test]
+async fn responses_appends_routing_event_without_prompt_or_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log_path = dir.path().join("routing.jsonl");
+    let prov = provider(vec![ScriptedTurn::text("ok")]);
+    let mut config = default_config();
+    config.routing_events_path = Some(log_path.clone());
+    let mut state = state_with(config, register(prov));
+    let metrics = Arc::new(clawde_gateway::GatewayMetrics::new());
+    state.metrics = metrics;
+    state.routing_events = Arc::new(clawde_gateway::RoutingEventLog::new(Some(log_path.clone())));
+
+    let prompt = "RESPONSES_ROUTING_PROMPT_SECRET_7c2d";
+    let body = json!({
+        "model": "scripted/model",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+    });
+    let (status, response_body) = post(state, body).await;
+    assert_eq!(status, StatusCode::OK, "body: {response_body}");
+
+    let text = std::fs::read_to_string(&log_path).expect("routing log reads");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid JSON event"))
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["endpoint"], "responses");
+    assert_eq!(lines[0]["requested_model"], "scripted/model");
+    assert_eq!(lines[0]["provider"], "scripted");
+    assert_eq!(lines[0]["wire_model"], "model");
+    assert_eq!(lines[0]["stream"], false);
+    assert_eq!(lines[0]["agent_mode"], true);
+    assert!(
+        !text.contains(prompt),
+        "prompt must not reach the log: {text}"
+    );
+    assert!(
+        !text.contains("gateway-test-key"),
+        "key must not reach the log: {text}"
+    );
 }
 
 #[tokio::test]

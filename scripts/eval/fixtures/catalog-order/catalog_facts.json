@@ -1,6 +1,6 @@
 {
   "source": "src-rust/crates/api/src/providers/free/catalog.rs",
-  "source_sha256": "ff8066df2971d66a5903922d8ce808f9977efd64e5a29e23bbe5b276f52d327b",
+  "source_sha256": "6fc4d2262749d07a489c32134e65118f020b5f99ab90136ed86773200d3e49d8",
   "upstreams": [
     {
       "id": "github-copilot",
@@ -18,19 +18,14 @@
       "default_model": "nvidia/nemotron-3.5-lightning-30b-a3b"
     },
     {
-      "id": "cerebras",
-      "title": "Cerebras",
-      "default_model": "gpt-oss-120b"
-    },
-    {
       "id": "google",
       "title": "Google Gemini",
-      "default_model": "gemini-2.5-flash"
+      "default_model": "gemini-3.5-flash-lite"
     },
     {
       "id": "cloudflare",
       "title": "Cloudflare Workers AI",
-      "default_model": "@cf/qwen/qwen3-30b-a3b-fp8"
+      "default_model": "@cf/google/gemma-4-26b-a4b-it"
     },
     {
       "id": "groq",
@@ -57,7 +52,6 @@
     "github-copilot",
     "poolside",
     "nvidia",
-    "cerebras",
     "google",
     "cloudflare",
     "groq",

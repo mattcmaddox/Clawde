@@ -2,15 +2,16 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request as AxumRequest, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::{get, post};
 use axum::Router;
-use clawde_api::provider_types::{ProviderRequest, StreamEvent};
+use clawde_api::provider_types::{ProviderRequest, RoutingHints, StreamEvent, WorkloadHint};
 use clawde_api::{LlmProvider, ProviderRegistry};
 use serde_json::{json, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -21,6 +22,7 @@ use crate::auth::{validate_bearer, RateLimiter};
 use crate::config::EffectiveGatewayConfig;
 use crate::context::OverflowCompactor;
 use crate::error::{map_agent_failure, map_provider_error, GatewayError};
+use crate::metrics::{GatewayMetrics, RoutingEvent, RoutingEventLog};
 use crate::responses::{
     new_response_id, outcome_status, parse_responses_request, response_skeleton, responses_object,
     ParsedResponsesRequest, ResponsesItemBuilder,
@@ -31,6 +33,158 @@ use crate::translate::{
     agent_outcome_to_response, agent_stream_chunks, parse_chat_completion_request,
     to_openai_response, ParsedRequest, StreamTranslator,
 };
+
+/// Headers that let an HTTP caller steer free-mode routing without naming an
+/// upstream. They are read on both `/v1/chat/completions` and `/v1/responses`.
+const HEADER_SESSION_ID: &str = "x-clawde-session-id";
+const HEADER_WORKLOAD: &str = "x-clawde-workload";
+const HEADER_STRICT: &str = "x-clawde-strict";
+/// Longest accepted session id. Bounds both the request memory and the
+/// hashing work one header can cause.
+const MAX_SESSION_ID_CHARS: usize = 128;
+
+/// Routing controls parsed from the request headers.
+#[derive(Debug, Default)]
+struct RoutingControls {
+    session_id: Option<String>,
+    workload: Option<WorkloadHint>,
+    strict: bool,
+}
+
+/// Read one optional header value as text. A non-UTF-8 value is a request error,
+/// not a silently ignored hint.
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, GatewayError> {
+    match headers.get(name) {
+        None => Ok(None),
+        Some(value) => value.to_str().map(Some).map_err(|_| {
+            GatewayError::invalid_request(format!("header {name} is not valid UTF-8"))
+        }),
+    }
+}
+
+/// Parse the routing hint headers. Unknown workload values and non-boolean
+/// strict values are rejected with 400 so a caller never thinks a hint applied
+/// when it was ignored.
+fn parse_routing_headers(headers: &HeaderMap) -> Result<RoutingControls, GatewayError> {
+    let mut controls = RoutingControls::default();
+
+    if let Some(raw) = header_value(headers, HEADER_SESSION_ID)? {
+        let session = raw.trim();
+        if !session.is_empty() {
+            if session.chars().count() > MAX_SESSION_ID_CHARS {
+                return Err(GatewayError::invalid_request(format!(
+                    "header {HEADER_SESSION_ID} must be at most {MAX_SESSION_ID_CHARS} characters"
+                )));
+            }
+            controls.session_id = Some(session.to_string());
+        }
+    }
+
+    if let Some(raw) = header_value(headers, HEADER_WORKLOAD)? {
+        let value = raw.trim();
+        if !value.is_empty() {
+            controls.workload = Some(
+                value
+                    .parse::<WorkloadHint>()
+                    .map_err(GatewayError::invalid_request)?,
+            );
+        }
+    }
+
+    if let Some(raw) = header_value(headers, HEADER_STRICT)? {
+        let value = raw.trim().to_ascii_lowercase();
+        controls.strict = match value.as_str() {
+            "" | "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            other => {
+                return Err(GatewayError::invalid_request(format!(
+                    "header {HEADER_STRICT} must be a boolean (1/0, true/false), got '{other}'"
+                )))
+            }
+        };
+    }
+
+    Ok(controls)
+}
+
+/// Whether `model` resolves to the free composite provider.
+fn is_free_model(model: &str) -> bool {
+    model == "free"
+        || model == "auto"
+        || model == "free/auto"
+        || model.starts_with("free/")
+        || clawde_api::FREE_CATALOG
+            .iter()
+            .any(|u| model.starts_with(&format!("{}/", u.id)))
+}
+
+/// Whether `model` pins one exact free upstream and model
+/// (`free/<upstream>/<model>` or `<upstream>/<model>`).
+fn is_pinned_free_model(model: &str) -> bool {
+    let body = model.strip_prefix("free/").unwrap_or(model);
+    match body.split_once('/') {
+        Some((upstream, tail)) => {
+            !tail.is_empty() && clawde_api::FREE_CATALOG.iter().any(|u| u.id == upstream)
+        }
+        None => false,
+    }
+}
+
+/// Apply parsed headers to a request before dispatch. Strict mode on a free
+/// model requires a pinned model; a direct provider already has one route, so
+/// strict is a no-op there.
+fn apply_routing_controls(
+    controls: &RoutingControls,
+    model: &str,
+    request: &mut ProviderRequest,
+) -> Result<(), GatewayError> {
+    request.routing_hints = RoutingHints {
+        session_id: controls.session_id.clone(),
+        workload: controls.workload,
+    };
+    if controls.strict && is_free_model(model) {
+        if !is_pinned_free_model(model) {
+            return Err(GatewayError::invalid_request(format!(
+                "header {HEADER_STRICT} requires a pinned free model (for example free/groq/<model>); '{model}' is not pinned"
+            )));
+        }
+        request.strict_route = true;
+    }
+    Ok(())
+}
+
+/// Log one resolved route when the JSONL event log is enabled. Only route
+/// metadata is recorded: never prompts, tool arguments, headers or keys.
+#[allow(clippy::too_many_arguments)]
+fn emit_routing_event(
+    state: &GatewayState,
+    endpoint: &'static str,
+    requested_model: &str,
+    provider: &clawde_core::ProviderId,
+    wire_model: &str,
+    stream: bool,
+    agent_mode: bool,
+    routing: &RoutingControls,
+) {
+    if !state.routing_events.enabled() {
+        return;
+    }
+    let provider = provider.to_string();
+    let event = RoutingEvent::new(
+        endpoint,
+        requested_model,
+        &provider,
+        wire_model,
+        stream,
+        agent_mode,
+        routing.workload.map(WorkloadHint::as_str),
+        routing.strict,
+        routing.session_id.is_some(),
+    );
+    if state.routing_events.record(&event) {
+        state.metrics.record_routing_event();
+    }
+}
 
 /// Shared gateway state.
 #[derive(Clone)]
@@ -48,6 +202,10 @@ pub struct GatewayState {
     pub force_cancel: tokio_util::sync::CancellationToken,
     /// Ephemeral response sessions for `previous_response_id` continuation (D5).
     pub sessions: Arc<SessionStore>,
+    /// In-process Prometheus counters served by `GET /metrics`.
+    pub metrics: Arc<GatewayMetrics>,
+    /// Optional append-only JSONL routing event log.
+    pub routing_events: Arc<RoutingEventLog>,
 }
 
 /// Per-request agent-loop machinery. Present (agent mode) only when the
@@ -189,7 +347,27 @@ pub fn build_router(state: GatewayState) -> Router {
         .route("/v1/models/{id}", get(get_model))
         .route("/healthz", get(healthz))
         .route("/status", get(status))
+        .route("/metrics", get(metrics))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            record_request_metrics,
+        ))
         .with_state(state)
+}
+
+/// Middleware that records endpoint-normalized request counters and duration.
+async fn record_request_metrics(
+    State(state): State<GatewayState>,
+    request: AxumRequest,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    state
+        .metrics
+        .record_http(&path, response.status().as_u16(), started.elapsed());
+    response
 }
 
 /// Build the provider registry for the gateway.
@@ -343,6 +521,10 @@ async fn chat_completions(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    let routing = match parse_routing_headers(&headers) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
 
     // Rate limit (RPM + TPM estimate).
     let tokens_estimate = estimate_tokens(&body);
@@ -365,10 +547,23 @@ async fn chat_completions(
             Err(e) => return e.into_response(),
         };
     let mut req = parsed.provider_request.clone();
+    if let Err(e) = apply_routing_controls(&routing, &parsed.provider_request.model, &mut req) {
+        return e.into_response();
+    }
     req.model = wire_model.clone();
 
     // Agent-mode machinery (None keeps the request in relay mode).
     let agent = AgentRuntime::build(&state.config, &parsed, CancellationToken::new());
+    emit_routing_event(
+        &state,
+        "chat.completions",
+        &parsed.provider_request.model,
+        provider.id(),
+        &wire_model,
+        parsed.stream,
+        agent.is_some(),
+        &routing,
+    );
 
     if parsed.stream {
         handle_stream(state, provider, req, &parsed, key, tokens_estimate, agent).await
@@ -471,6 +666,10 @@ async fn responses(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    let routing = match parse_routing_headers(&headers) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
 
     let tokens_estimate = estimate_tokens(&body);
     match state.limiter.check(&key, tokens_estimate) {
@@ -491,6 +690,9 @@ async fn responses(
             Err(e) => return e.into_response(),
         };
     let mut req = parsed.provider_request.clone();
+    if let Err(e) = apply_routing_controls(&routing, &parsed.provider_request.model, &mut req) {
+        return e.into_response();
+    }
     req.model = wire_model.clone();
 
     // Session continuation (D5/D11): sample over prev.input + prev.output +
@@ -516,6 +718,16 @@ async fn responses(
 
     let cancel = CancellationToken::new();
     let rt = AgentRuntime::build_responses(&state.config, &parsed, cancel.clone());
+    emit_routing_event(
+        &state,
+        "responses",
+        &parsed.provider_request.model,
+        provider.id(),
+        &wire_model,
+        parsed.stream,
+        true,
+        &routing,
+    );
     let response_id = new_response_id();
 
     if parsed.stream {
@@ -1089,17 +1301,78 @@ async fn healthz(State(state): State<GatewayState>) -> Response {
     axum::Json(json!({"status": "ok"})).into_response()
 }
 
-/// `GET /status` — key-ring/cooldown surface (auth-gated).
+/// `GET /status` — key-ring/cooldown/readiness surface (auth-gated).
 async fn status(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     if auth_key(&headers, &state.config.allowed_keys).is_err() {
         return GatewayError::unauthorized("Missing or invalid bearer key").into_response();
     }
-    let summaries = state.registry.key_ring_summaries();
-    axum::Json(json!({
-        "providers": summaries,
-        "active_streams": state.active_streams.load(Ordering::SeqCst),
-    }))
+    axum::Json(status_payload(
+        &state.registry,
+        state.active_streams.load(Ordering::SeqCst),
+    ))
     .into_response()
+}
+
+/// `GET /metrics` — Prometheus text exposition (auth-gated).
+async fn metrics(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    if auth_key(&headers, &state.config.allowed_keys).is_err() {
+        return GatewayError::unauthorized("Missing or invalid bearer key").into_response();
+    }
+    let body = state.metrics.render_prometheus(
+        &state.registry,
+        state.active_streams.load(Ordering::SeqCst),
+        state.draining.load(Ordering::Relaxed),
+    );
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Build the `/status` JSON body. Kept pure so the readiness sections can be
+/// checked without binding a socket. `providers` stays the existing key-ring
+/// summary; the per-upstream lists are the readiness snapshot the TUI and
+/// `/keys health` already read from ProviderRegistry.
+fn status_payload(registry: &ProviderRegistry, active_streams: usize) -> Value {
+    // Capacity rows are API telemetry structs without Serialize; shape them
+    // explicitly here so the field names stay stable and the API crate does
+    // not gain a serde dependency for a gateway response.
+    let capacity: Vec<Value> = registry
+        .upstream_capacity_summaries()
+        .into_iter()
+        .map(|(provider, entries)| {
+            let upstreams: Vec<Value> = entries
+                .iter()
+                .map(|status| {
+                    json!({
+                        "upstream_id": status.upstream_id,
+                        "source": status.source.label(),
+                        "utilization_pct": status.utilization_pct,
+                        "tokens_pct_used": status.tokens_pct_used,
+                        "requests_pct_used": status.requests_pct_used,
+                        "retry_after_secs": status.retry_after_secs,
+                        "reset_at_unix": status.reset_at_unix,
+                    })
+                })
+                .collect();
+            json!({"provider": provider, "upstreams": upstreams})
+        })
+        .collect();
+    json!({
+        "providers": registry.key_ring_summaries(),
+        "key_health": registry.upstream_key_health_summaries(),
+        "cooldowns": registry.upstream_cooldown_summaries(),
+        "capacity": capacity,
+        "success_rates": registry.upstream_success_rate_summaries(),
+        "last_failures": registry.upstream_last_failure_summaries(),
+        "free_usage": clawde_api::providers::free::free_usage_snapshot(),
+        "active_streams": active_streams,
+    })
 }
 
 /// Drop guard that decrements the active-stream counter.
@@ -1152,7 +1425,12 @@ pub async fn run_gateway(config: &EffectiveGatewayConfig) -> anyhow::Result<()> 
             config.session_capacity,
             config.session_ttl_secs,
         )),
+        metrics: Arc::new(GatewayMetrics::new()),
+        routing_events: Arc::new(RoutingEventLog::new(config.routing_events_path.clone())),
     };
+    if let Some(path) = state.routing_events.path() {
+        tracing::info!("gateway routing events -> {}", path.display());
+    }
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
@@ -1165,4 +1443,28 @@ pub async fn run_gateway(config: &EffectiveGatewayConfig) -> anyhow::Result<()> 
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_payload_includes_readiness_sections() {
+        let registry = ProviderRegistry::new();
+        let payload = status_payload(&registry, 3);
+        assert!(payload["providers"].is_array());
+        assert!(payload["key_health"].is_array());
+        assert!(payload["cooldowns"].is_array());
+        assert!(payload["capacity"].is_array());
+        assert!(payload["success_rates"].is_array());
+        assert!(payload["last_failures"].is_array());
+        assert_eq!(
+            payload["free_usage"]["baseline"]["model"],
+            clawde_api::providers::free::FREE_USAGE_BASELINE_MODEL
+        );
+        assert!(payload["free_usage"]["totals"]["requests"].is_u64());
+        assert!(payload["free_usage"]["upstreams"].is_object());
+        assert_eq!(payload["active_streams"], 3);
+    }
 }

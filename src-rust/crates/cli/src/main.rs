@@ -562,6 +562,7 @@ Options:
   --allow-non-loopback       Explicitly allow a non-loopback bind
   --tls-cert <PATH>          PEM certificate for TLS
   --tls-key <PATH>           PEM private key for TLS (use with --tls-cert)
+  --routing-events <PATH>    Append routing events as JSONL (no prompts or keys)
   -h, --help                 Show this help
 
 Endpoints:
@@ -571,6 +572,7 @@ Endpoints:
   GET /v1/models/{id}        Get a model
   GET /healthz               Liveness
   GET /status                Key-ring/cooldown status (auth-gated)
+  GET /metrics               Prometheus metrics (auth-gated)
 
 Security:
   Non-loopback binds are rejected by default. Use --allow-non-loopback to
@@ -590,6 +592,7 @@ async fn run_gateway_command(args: &[String]) -> anyhow::Result<()> {
     let mut allow_non_loopback = false;
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
+    let mut routing_events: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -626,6 +629,14 @@ async fn run_gateway_command(args: &[String]) -> anyhow::Result<()> {
                         .clone(),
                 );
             }
+            "--routing-events" => {
+                i += 1;
+                routing_events = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--routing-events needs a value"))?
+                        .clone(),
+                );
+            }
             other => anyhow::bail!("unknown gateway argument: {other}\n\n{GATEWAY_USAGE}"),
         }
         i += 1;
@@ -646,6 +657,9 @@ async fn run_gateway_command(args: &[String]) -> anyhow::Result<()> {
     }
     if let Some(key) = tls_key {
         gateway_config.tls_key_path = Some(key);
+    }
+    if let Some(path) = routing_events {
+        gateway_config.routing_events_path = Some(path);
     }
 
     let config = EffectiveGatewayConfig::from_settings(&gateway_config, cli_key)

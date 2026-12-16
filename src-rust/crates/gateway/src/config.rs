@@ -38,6 +38,8 @@ pub struct EffectiveGatewayConfig {
     pub session_capacity: usize,
     /// TTL for retained response sessions, in seconds.
     pub session_ttl_secs: u64,
+    /// Optional append-only JSONL routing event log path.
+    pub routing_events_path: Option<PathBuf>,
 }
 
 impl EffectiveGatewayConfig {
@@ -57,6 +59,12 @@ impl EffectiveGatewayConfig {
             }
         }
         let permission_mode = parse_permission_mode(&base.permission_mode)?;
+        let routing_events_path = base
+            .routing_events_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
         Ok(Self {
             listen: base.listen.clone(),
             allow_non_loopback: base.allow_non_loopback,
@@ -76,6 +84,7 @@ impl EffectiveGatewayConfig {
             builtin_tools: base.builtin_tools.clone(),
             session_capacity: base.session_capacity.max(1),
             session_ttl_secs: base.session_ttl_secs,
+            routing_events_path,
         })
     }
 }
@@ -147,5 +156,40 @@ mod tests {
         let eff = EffectiveGatewayConfig::from_settings(&cfg, None).unwrap();
         assert_eq!(eff.max_tool_calls, 5);
         assert!(eff.agent_mode);
+    }
+
+    #[test]
+    fn routing_events_path_uses_camel_case_and_is_optional() {
+        let cfg: GatewayConfig =
+            serde_json::from_str(r#"{"routingEventsPath":"/tmp/routing.jsonl"}"#).unwrap();
+        assert_eq!(
+            cfg.routing_events_path.as_deref(),
+            Some("/tmp/routing.jsonl")
+        );
+        let eff = EffectiveGatewayConfig::from_settings(&cfg, None).unwrap();
+        assert_eq!(
+            eff.routing_events_path,
+            Some(PathBuf::from("/tmp/routing.jsonl"))
+        );
+
+        let default = serde_json::to_value(GatewayConfig::default()).unwrap();
+        assert!(default.get("routingEventsPath").is_none());
+        assert_eq!(
+            EffectiveGatewayConfig::from_settings(&GatewayConfig::default(), None)
+                .unwrap()
+                .routing_events_path,
+            None
+        );
+
+        let blank = GatewayConfig {
+            routing_events_path: Some("   ".to_string()),
+            ..GatewayConfig::default()
+        };
+        assert_eq!(
+            EffectiveGatewayConfig::from_settings(&blank, None)
+                .unwrap()
+                .routing_events_path,
+            None
+        );
     }
 }

@@ -13,6 +13,7 @@ pub mod auth;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod metrics;
 pub mod responses;
 pub mod router;
 pub mod session;
@@ -28,4 +29,5 @@ pub use tool_exec::{GatewayPermissionMode, GatewayToolExecutor};
 
 pub use config::EffectiveGatewayConfig;
 pub use error::GatewayError;
+pub use metrics::{GatewayMetrics, RoutingEvent, RoutingEventLog};
 pub use router::{build_registry, build_router, resolve_model, run_gateway, GatewayState};
