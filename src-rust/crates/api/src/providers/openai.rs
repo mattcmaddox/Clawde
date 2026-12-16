@@ -121,14 +121,7 @@ impl OpenAiProvider {
 
         // System prompt goes first as a `system` role message.
         if let Some(sys) = system_prompt {
-            let sys_text = match sys {
-                SystemPrompt::Text(t) => t.clone(),
-                SystemPrompt::Blocks(blocks) => blocks
-                    .iter()
-                    .map(|b| b.text.clone())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
+            let sys_text = crate::prompt_cache::system_prompt_text(sys);
             result.push(json!({ "role": "system", "content": sys_text }));
         }
 

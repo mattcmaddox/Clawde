@@ -30,7 +30,7 @@ Clawde runs a multi-turn loop: it streams a response from the model, executes an
 ### 40+ built-in tools
 - **File operations** — read, write, edit, patch, batch-edit
 - **Shell** — bash with persistent working directory and environment
-- **Search** — glob file patterns, grep contents, web search, web fetch
+- **Search** — glob file patterns, grep contents, optional BM25 code-symbol search (`code_index` feature), web search, web fetch
 - **Git** — commit, branch, worktree
 - **Notebooks** — read and edit Jupyter notebooks
 - **Desktop automation** — screenshot, click, type (optional feature)

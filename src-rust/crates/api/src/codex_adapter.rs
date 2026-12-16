@@ -4,7 +4,7 @@
 //! CreateMessageRequest format to OpenAI's ChatCompletion API format, and responses
 //! are translated back to Anthropic's CreateMessageResponse format.
 
-use super::types::{CreateMessageRequest, CreateMessageResponse, SystemPrompt};
+use super::types::{CreateMessageRequest, CreateMessageResponse};
 use clawde_core::types::UsageInfo;
 use serde_json::{json, Value};
 
@@ -29,14 +29,7 @@ pub fn anthropic_to_openai_request(request: &CreateMessageRequest) -> Value {
     let mut openai_messages = vec![];
 
     if let Some(system) = &request.system {
-        let system_text = match system {
-            SystemPrompt::Text(text) => text.clone(),
-            SystemPrompt::Blocks(blocks) => blocks
-                .iter()
-                .map(|b| b.text.clone())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
+        let system_text = crate::prompt_cache::system_prompt_text(system);
 
         openai_messages.push(json!({
             "role": "system",

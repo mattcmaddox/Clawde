@@ -13,11 +13,21 @@ pub async fn run_single_query(
 ) -> Result<Message, ClaudeError> {
     let api_messages: Vec<ApiMessage> = messages.iter().map(ApiMessage::from).collect();
     let system = build_system_prompt(config);
+    let sampling = clawde_api::sampling_for_model(&config.model);
 
-    let request = CreateMessageRequest::builder(&config.model, config.max_tokens)
+    let mut builder = CreateMessageRequest::builder(&config.model, config.max_tokens)
         .messages(api_messages)
-        .system(system)
-        .build();
+        .system(clawde_api::anthropic_system_prompt_for(&system));
+    if let Some(t) = sampling.temperature {
+        builder = builder.temperature(t as f32);
+    }
+    if let Some(p) = sampling.top_p {
+        builder = builder.top_p(p as f32);
+    }
+    if let Some(k) = sampling.top_k {
+        builder = builder.top_k(k);
+    }
+    let request = builder.build();
 
     let handler: Arc<dyn StreamHandler> = Arc::new(clawde_api::streaming::NullStreamHandler);
 

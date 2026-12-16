@@ -4194,6 +4194,9 @@ async fn run_query_loop_inner(
             // Build a (possibly patched) config for system-prompt assembly.
             // Agent prompt prefix and todo nudge are both applied here.
             let mut patched = config.clone();
+            // Select the model-family prompt template from the turn's
+            // effective model (agent override, managed model, or configured).
+            patched.model = effective_model.clone();
             // The turn's *effective* effort drives the reasoning-guidance
             // strength, so the prompt and the thinking budget can never
             // disagree about how hard this turn is thinking.
@@ -4383,12 +4386,15 @@ async fn run_query_loop_inner(
         let mut system_for_provider = system.clone(); // used by non-Anthropic dispatch below
                                                       // A budget-eaten retry (§6.6) grants extra output budget; the Anthropic
                                                       // request honors it the same way the provider path does.
+                                                      // Per-model sampling defaults (explicit config/agent/effort values
+                                                      // still win below) and the Anthropic cache boundary split.
+        let model_sampling = clawde_api::sampling_for_model(&effective_model);
         let mut req_builder = CreateMessageRequest::builder(
             &effective_model,
             config.max_tokens.saturating_add(max_tokens_boost),
         )
         .messages(api_messages)
-        .system(system)
+        .system(clawde_api::anthropic_system_prompt_for(&system))
         .tools(api_tools);
 
         // Resolve effective thinking budget:
@@ -4413,9 +4419,16 @@ async fn run_query_loop_inner(
                     .and_then(|a| a.temperature)
                     .map(|t| t as f32)
             })
-            .or_else(|| effective_effort_level.and_then(|el| el.temperature()));
+            .or_else(|| effective_effort_level.and_then(|el| el.temperature()))
+            .or_else(|| model_sampling.temperature.map(|t| t as f32));
         if let Some(t) = effective_temperature {
             req_builder = req_builder.temperature(t);
+        }
+        if let Some(p) = model_sampling.top_p {
+            req_builder = req_builder.top_p(p as f32);
+        }
+        if let Some(k) = model_sampling.top_k {
+            req_builder = req_builder.top_k(k);
         }
 
         let request = req_builder.build();
@@ -4866,6 +4879,7 @@ async fn run_query_loop_inner(
                         && !degradation_turn
                     {
                         let mut patched_sys = assembled_prompt_config.clone();
+                        patched_sys.model = format!("{}/{}", provider_id_str, model_id_str);
                         patched_sys.enabled_tools = Some(vec![]);
                         if !config.disable_task_context {
                             patched_sys.task_context = Some(task_state.render());
@@ -4969,8 +4983,8 @@ async fn run_query_loop_inner(
                         tools: provider_tools,
                         max_tokens: effective_max_tokens,
                         temperature: effective_temperature.map(|t| t as f64),
-                        top_p: None,
-                        top_k: None,
+                        top_p: model_sampling.top_p,
+                        top_k: model_sampling.top_k,
                         stop_sequences: vec![],
                         thinking: if caps.thinking {
                             effective_thinking_budget.map(clawde_api::ThinkingConfig::enabled)

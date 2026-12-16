@@ -284,7 +284,7 @@ Useful for iterative data exploration or multi-step computations where re-runnin
 
 **Permission level:** ReadOnly
 
-Find files matching a glob pattern. Searches from a specified directory (defaults to the current working directory). Returns matching file paths sorted by modification time.
+Find files matching a glob pattern. Searches from a specified directory (defaults to the current working directory). Uses the `ignore` walker (`globset` matching), so hidden files and directories, plus paths excluded by `.gitignore`, `.ignore`, `.git/info/exclude` and the global gitignore, are skipped. Returns matching file paths sorted by modification time.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -297,7 +297,7 @@ Find files matching a glob pattern. Searches from a specified directory (default
 
 **Permission level:** ReadOnly
 
-Search file contents using regular expressions, powered by ripgrep. Supports multiple output modes: matching lines with context, file paths only, or match counts.
+Search file contents using regular expressions. Uses the `ignore` walker (`globset` for the optional glob filter), skipping hidden files and git/exclude-ignored paths. Supports multiple output modes: matching lines with context, file paths only, or match counts.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -311,6 +311,25 @@ Search file contents using regular expressions, powered by ripgrep. Supports mul
 | `context` | integer | no | Lines of context around each match |
 | `multiline` | boolean | no | Enable multiline matching |
 | `head_limit` | integer | no | Limit output lines (default 250) |
+
+---
+
+### CodeSearchTool
+
+**Tool name:** `CodeSearch`
+
+**Permission level:** ReadOnly
+
+**Feature gate:** `code_index` (off by default)
+
+Search project code symbols using a local BM25 index built from tree-sitter symbol extraction (TypeScript, JavaScript, Python, Rust, Go, Java, C#, Ruby, C, C++, PHP, Scala). Returns ranked symbols with file, line range and a content snippet. The index is cached in memory per process and keyed by root directory; files over 512 KB and ignored/hidden paths are skipped. Use `Grep` for exact text matches.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `query` | string | yes | Symbol search query (identifier words, camelCase or snake_case) |
+| `path` | string | no | Directory to index and search (defaults to the working directory) |
+| `top_k` | integer | no | Number of results (default 10, max 50) |
+| `refresh` | boolean | no | Rebuild the cached index before searching (default false) |
 
 ---
 
@@ -333,14 +352,14 @@ Search available tools by name or keyword to retrieve their full parameter schem
 
 **Permission level:** ReadOnly
 
-Fetch the content of a URL. Returns the page content, typically converted to Markdown for readability. Supports HTML pages, plain text, JSON, and PDF documents.
+Fetch the content of a URL. HTML pages are converted to Markdown (with `<script>` and `<style>` contents removed); plain text and JSON are returned as text. Responses over 5 MB are rejected, returned text is capped at 100,000 characters with a truncation note, and image responses are attached as image blocks instead of base64 text. Fetched text that matches a small prompt-injection phrase list gets a warning note appended to the result. The `prompt` parameter is accepted for compatibility but does not run model-side extraction.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `url` | string | yes | URL to fetch |
-| `prompt` | string | no | Optional extraction prompt to focus content |
+| `prompt` | string | no | Accepted for compatibility; content is returned without extraction |
 
-Network requests are subject to the host's firewall and proxy settings.
+Network requests are subject to the host's firewall and proxy settings. A fetch that hits a Cloudflare challenge retries with the browser headers.
 
 ---
 

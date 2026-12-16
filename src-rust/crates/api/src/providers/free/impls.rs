@@ -2650,6 +2650,7 @@ impl RetryingFreeStream {
         let provider = self.chain[hedge_idx].provider.clone();
         let mut req = self.request.clone();
         req.model = hedge_model.clone();
+        crate::sampling::apply_default_sampling(&mut req);
         // Same per-entry shaping as every other dispatch site: clamp the
         // raw (unclamped) stored request to the hedge target's cap first so
         // a large user max_tokens can't let a capped upstream (e.g. poolside's
@@ -3035,6 +3036,7 @@ impl RetryingFreeStream {
         let entry = &self.chain[idx];
         let mut req = self.request.clone();
         req.model = model.clone();
+        crate::sampling::apply_default_sampling(&mut req);
         clamp_max_tokens_for(&mut req, entry);
         shape_thinking_for_upstream(&mut req, entry);
         let input_tokens = FreeProvider::estimate_request_tokens(&self.request);
@@ -3334,6 +3336,7 @@ impl RetryingFreeStream {
             let entry = &self.chain[idx];
             let mut req = self.request.clone();
             req.model = model.clone();
+            crate::sampling::apply_default_sampling(&mut req);
             clamp_max_tokens_for(&mut req, entry);
             shape_thinking_for_upstream(&mut req, entry);
             let input_tokens = FreeProvider::estimate_request_tokens(&self.request);
@@ -3609,6 +3612,7 @@ impl Stream for RetryingFreeStream {
                             let entry = &self.chain[idx];
                             let mut req = self.request.clone();
                             req.model = model.clone();
+                            crate::sampling::apply_default_sampling(&mut req);
                             clamp_max_tokens_for(&mut req, entry);
                             shape_thinking_for_upstream(&mut req, entry);
                             let timeout = self.adaptive_timeout(idx);
@@ -4254,6 +4258,7 @@ impl LlmProvider for FreeProvider {
             let entry = &self.chain[idx];
             let mut req = request.clone();
             req.model = upstream_model.clone();
+            crate::sampling::apply_default_sampling(&mut req);
             self.clamp_max_tokens(&mut req, idx);
             shape_thinking_for_upstream(&mut req, entry);
 
@@ -4511,6 +4516,7 @@ impl LlmProvider for FreeProvider {
             let entry = &self.chain[idx];
             let mut req = request.clone();
             req.model = upstream_model.clone();
+            crate::sampling::apply_default_sampling(&mut req);
             self.clamp_max_tokens(&mut req, idx);
             shape_thinking_for_upstream(&mut req, entry);
 

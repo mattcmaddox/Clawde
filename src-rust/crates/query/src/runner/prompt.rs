@@ -38,6 +38,7 @@ pub(crate) fn build_system_prompt(config: &QueryConfig) -> SystemPrompt {
         .unwrap_or_default();
 
     let opts = SystemPromptOptions {
+        model: Some(config.model.clone()),
         custom_system_prompt: config.system_prompt.clone(),
         append_system_prompt: config.append_system_prompt.clone(),
         task_context: config.task_context.clone(),

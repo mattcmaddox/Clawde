@@ -57,18 +57,11 @@ impl MessageTransformer for AnthropicTransformer {
             "max_tokens": request.max_tokens,
         });
 
-        // System prompt — Anthropic uses a top-level `system` field.
+        // System prompt — Anthropic uses a top-level `system` field, with
+        // cache_control on the cacheable prefix from the boundary marker.
         if let Some(sys) = &request.system_prompt {
-            use crate::provider_types::SystemPrompt;
-            let sys_text = match sys {
-                SystemPrompt::Text(t) => t.clone(),
-                SystemPrompt::Blocks(blocks) => blocks
-                    .iter()
-                    .map(|b| b.text.clone())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
-            body["system"] = serde_json::Value::String(sys_text);
+            let sys_prompt = crate::prompt_cache::anthropic_system_prompt_for(sys);
+            body["system"] = serde_json::to_value(&sys_prompt).unwrap_or_default();
         }
 
         // Tools.

@@ -20,6 +20,9 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 regex = { workspace = true }
 glob = { workspace = true }
+globset = { workspace = true }
+html2md = { workspace = true }
+ignore = { workspace = true }
 walkdir = { workspace = true }
 similar = { workspace = true }
 tempfile = { workspace = true }
@@ -37,6 +40,19 @@ open = { workspace = true }
 enigo = { workspace = true, optional = true }
 xcap = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+tree-sitter = { version = "0.24", optional = true }
+tree-sitter-c = { version = "0.23", optional = true }
+tree-sitter-c-sharp = { version = "0.23", optional = true }
+tree-sitter-cpp = { version = "0.23", optional = true }
+tree-sitter-go = { version = "0.23", optional = true }
+tree-sitter-java = { version = "0.23", optional = true }
+tree-sitter-javascript = { version = "0.23", optional = true }
+tree-sitter-php = { version = "0.23", optional = true }
+tree-sitter-python = { version = "0.23", optional = true }
+tree-sitter-ruby = { version = "0.23", optional = true }
+tree-sitter-rust = { version = "0.23", optional = true }
+tree-sitter-scala = { version = "0.24", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
 
 # PTY support — used by PtyBashTool on Unix
 portable-pty = "0.9"
@@ -49,6 +65,21 @@ libc = "0.2"
 
 [features]
 computer-use = ["dep:enigo", "dep:xcap", "dep:image"]
+code_index = [
+    "dep:tree-sitter",
+    "dep:tree-sitter-c",
+    "dep:tree-sitter-c-sharp",
+    "dep:tree-sitter-cpp",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-java",
+    "dep:tree-sitter-javascript",
+    "dep:tree-sitter-php",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-ruby",
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-scala",
+    "dep:tree-sitter-typescript",
+]
 
 [lints]
 workspace = true

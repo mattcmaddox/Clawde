@@ -240,15 +240,11 @@ impl CodexProvider {
     }
 
     fn system_prompt_to_text(request: &ProviderRequest) -> String {
-        match request.system_prompt.as_ref() {
-            Some(crate::provider_types::SystemPrompt::Text(text)) => text.clone(),
-            Some(crate::provider_types::SystemPrompt::Blocks(blocks)) => blocks
-                .iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            None => String::new(),
-        }
+        request
+            .system_prompt
+            .as_ref()
+            .map(crate::prompt_cache::system_prompt_text)
+            .unwrap_or_default()
     }
 
     /// Build the Responses-API request body for Codex.

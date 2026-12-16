@@ -74,7 +74,7 @@ impl AnthropicProvider {
             .messages(api_messages);
 
         if let Some(sys) = system {
-            builder = builder.system(sys);
+            builder = builder.system(crate::prompt_cache::anthropic_system_prompt_for(&sys));
         }
         if let Some(tools) = api_tools {
             builder = builder.tools(tools);

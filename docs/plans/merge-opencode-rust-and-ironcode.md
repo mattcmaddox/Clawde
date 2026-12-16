@@ -282,7 +282,7 @@ no temperature for every model.
 
 ### Good ideas marked to take
 
-- [ ] **Model-family prompt templates** (OpenCodeRust `opencode-session/src/
+- [x] **Model-family prompt templates** (OpenCodeRust `opencode-session/src/
   prompt_templates/`, IronCode `session/prompt/`): six buckets selected by
   model id. Rewrite the text for Clawde and drop donor branding. Fixes the
   one-prompt-for-all-models gap.
@@ -290,10 +290,10 @@ no temperature for every model.
   prompt and let the query loop own it, or pass `replace_system_prompt`; do
   not wrap one generic prompt inside another. Keep AGENTS.md and git context
   in one place.
-- [ ] **Boundary marker handling**: split on the marker only to attach
+- [x] **Boundary marker handling**: split on the marker only to attach
   Anthropic `cache_control` blocks (OpenCodeRust `apply_caching`), and strip
   the marker for OpenAI-compatible, Google, Bedrock and Ollama providers.
-- [ ] **Per-model sampling table** (OpenCodeRust `transform.rs`,
+- [x] **Per-model sampling table** (OpenCodeRust `transform.rs`,
   IronCode `transform.ts`): temperature, top_p, top_k and model options. Port
   as a pure function with tests.
 - [ ] **Core tool set by default**: send a small base set per agent (the

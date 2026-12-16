@@ -26,6 +26,8 @@ pub mod batch_edit;
 pub mod brief;
 pub mod bundled_skills;
 pub mod check_summary;
+#[cfg(feature = "code_index")]
+mod code_search_tool;
 pub mod computer_use;
 pub mod config_tool;
 pub mod cron;
@@ -77,6 +79,8 @@ pub use ask_user::AskUserQuestionTool;
 pub use batch_edit::BatchEditTool;
 pub use brief::BriefTool;
 pub use check_summary::{CheckKind, CheckSummary, CHECK_SUMMARY_METADATA_KEY};
+#[cfg(feature = "code_index")]
+pub use code_search_tool::CodeSearchTool;
 pub use computer_use::ComputerUseTool;
 pub use config_tool::ConfigTool;
 pub use cron::{CronCreateTool, CronDeleteTool, CronListTool};
@@ -1219,6 +1223,9 @@ pub fn all_tools() -> Vec<Box<dyn Tool>> {
         // Computer Use is only available when compiled with the feature flag.
         #[cfg(feature = "computer-use")]
         Box::new(computer_use::ComputerUseTool),
+        // Local BM25 code index is opt-in via its feature flag.
+        #[cfg(feature = "code_index")]
+        Box::new(CodeSearchTool),
     ]
 }
 

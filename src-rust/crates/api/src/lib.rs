@@ -28,8 +28,10 @@ pub mod codex_adapter;
 pub mod compare;
 
 // Provider-agnostic unified types (Phase 1A).
+pub mod prompt_cache;
 pub mod provider_error;
 pub mod provider_types;
+pub mod sampling;
 
 // Provider abstraction traits (Phase 1B).
 pub mod auth;
@@ -194,8 +196,10 @@ pub fn stream_idle_timeout() -> Duration {
 
 // Composite "Free" provider — stacks many free-tier upstreams behind one
 // `free/auto` model id.
+pub use prompt_cache::{anthropic_system_prompt, anthropic_system_prompt_for, system_prompt_text};
 pub use providers::free::resolve_free_model;
 pub use providers::{FreeEntry, FreeProvider, FreeUpstream, FREE_CATALOG};
+pub use sampling::{apply_default_sampling, sampling_for_model, ModelSampling};
 
 // Phase 4 re-exports — concrete message transformers.
 pub use transformers::{AnthropicTransformer, OpenAiChatTransformer};

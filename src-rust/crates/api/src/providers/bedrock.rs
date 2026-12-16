@@ -27,7 +27,7 @@ use crate::provider::LlmProvider;
 use crate::provider_error::ProviderError;
 use crate::provider_types::{
     ProviderCapabilities, ProviderRequest, ProviderResponse, ProviderStatus, StopReason,
-    StreamEvent, SystemPrompt, SystemPromptStyle,
+    StreamEvent, SystemPromptStyle,
 };
 
 use super::message_normalization::remove_empty_messages;
@@ -264,14 +264,7 @@ impl BedrockProvider {
 
         // System prompt.
         if let Some(sys) = &request.system_prompt {
-            let sys_text = match sys {
-                SystemPrompt::Text(t) => t.clone(),
-                SystemPrompt::Blocks(blocks) => blocks
-                    .iter()
-                    .map(|b| b.text.clone())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
+            let sys_text = crate::prompt_cache::system_prompt_text(sys);
             body["system"] = json!([{ "text": sys_text }]);
         }
 

@@ -260,6 +260,9 @@ pub struct SystemPromptOptions {
     pub working_directory: Option<PathBuf>,
     /// Pre-built memory content from memdir (injected as dynamic section).
     pub memory_content: String,
+    /// Model id used to select the model-family prompt template. `None` uses
+    /// the general fallback bucket.
+    pub model: Option<String>,
     /// Custom system prompt (--system-prompt flag or settings).
     pub custom_system_prompt: Option<String>,
     /// Additional text appended after everything else (--append-system-prompt).
@@ -333,6 +336,11 @@ pub fn build_system_prompt(opts: &SystemPromptOptions) -> String {
         // 2. Core capabilities
         CORE_CAPABILITIES.to_string(),
     ];
+
+    // 2b. Model-family guidance (cacheable; selected by model id)
+    let template =
+        crate::prompt_templates::PromptTemplate::for_model(opts.model.as_deref().unwrap_or(""));
+    parts.push(format!("\n## Model-family guidance\n{}", template.text()));
 
     // 3. Reasoning guidance (cacheable: fixed for the task's effort level)
     parts.extend(
@@ -467,6 +475,36 @@ pub fn build_system_prompt(opts: &SystemPromptOptions) -> String {
     );
 
     parts.join("\n")
+}
+
+/// Split a system prompt at the dynamic-boundary marker.
+///
+/// Returns `Some((cacheable_prefix, dynamic_suffix))` when the marker is
+/// present, with surrounding whitespace trimmed; `None` for prompts without a
+/// marker (for example, fixtures that pass a plain string).
+///
+/// Providers that support prompt caching split on this marker to attach
+/// `cache_control` to the cacheable prefix. Other providers must call
+/// [`strip_system_prompt_boundary`] so the marker never reaches the wire.
+pub fn split_system_prompt(prompt: &str) -> Option<(&str, &str)> {
+    let (cached, dynamic) = prompt.split_once(SYSTEM_PROMPT_DYNAMIC_BOUNDARY)?;
+    Some((
+        cached.trim_end(),
+        dynamic.trim_start_matches('\n').trim_end(),
+    ))
+}
+
+/// Remove the internal dynamic-boundary marker for providers that do not use
+/// cache blocks.
+pub fn strip_system_prompt_boundary(prompt: &str) -> String {
+    match split_system_prompt(prompt) {
+        Some((cached, dynamic)) => match (cached.is_empty(), dynamic.is_empty()) {
+            (true, _) => dynamic.to_string(),
+            (_, true) => cached.to_string(),
+            _ => format!("{}\n\n{}", cached, dynamic),
+        },
+        None => prompt.to_string(),
+    }
 }
 
 /// Build the dynamic environment-info section injected after the boundary.
@@ -1059,6 +1097,43 @@ mod tests {
         assert!(prompt.contains("Parallelize independent tool calls"));
         assert!(!prompt.contains("Bash commands time out"));
         assert!(!prompt.contains("Read a file with the Read tool"));
+    }
+
+    #[test]
+    fn split_and_strip_boundary_handle_marker() {
+        let prompt = "cached part\n\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\ndynamic part";
+        let (cached, dynamic) = split_system_prompt(prompt).expect("marker present");
+        assert_eq!(cached, "cached part");
+        assert_eq!(dynamic, "dynamic part");
+        assert_eq!(
+            strip_system_prompt_boundary(prompt),
+            "cached part\n\ndynamic part"
+        );
+        assert!(!strip_system_prompt_boundary(prompt).contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+        assert_eq!(strip_system_prompt_boundary("plain prompt"), "plain prompt");
+        assert!(split_system_prompt("plain prompt").is_none());
+    }
+
+    #[test]
+    fn model_family_template_lands_before_dynamic_boundary() {
+        let opts = SystemPromptOptions {
+            model: Some("claude-sonnet-4-6".to_string()),
+            skip_env_info: true,
+            ..Default::default()
+        };
+        let prompt = build_system_prompt(&opts);
+        let boundary = prompt.find(SYSTEM_PROMPT_DYNAMIC_BOUNDARY).unwrap();
+        let guidance = prompt.find("## Model-family guidance").unwrap();
+        assert!(guidance < boundary, "family guidance must be cacheable");
+        assert!(prompt.contains("Read a file before editing it"));
+
+        let gemini = build_system_prompt(&SystemPromptOptions {
+            model: Some("gemini-2.5-flash".to_string()),
+            skip_env_info: true,
+            ..Default::default()
+        });
+        assert!(gemini.contains("Use short headings"));
+        assert!(!gemini.contains("Read a file before editing it"));
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
+use globset::{GlobBuilder, GlobSetBuilder};
+use ignore::WalkBuilder;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -82,44 +84,55 @@ impl Tool for GlobTool {
             return ToolResult::error(format!("Directory not found: {}", base_dir.display()));
         }
 
-        // Build the full glob pattern
-        let full_pattern = base_dir.join(&params.pattern);
-        let pattern_str = full_pattern.to_string_lossy().to_string();
-
-        // Resolve git repo root so we can filter out ignored paths.
-        let repo_root = clawde_core::git_utils::get_repo_root(&base_dir);
-
-        // On Windows, normalize backslashes to forward slashes for the glob crate
-        let pattern_str = pattern_str.replace('\\', "/");
-
-        let entries: Vec<PathBuf> = match glob::glob(&pattern_str) {
-            Ok(paths) => {
-                let mut out = Vec::new();
-                for path in paths.filter_map(|p| p.ok()) {
-                    // Skip git-ignored paths (same pattern as grep_tool).
-                    if let Some(ref root) = repo_root {
-                        if clawde_core::git_utils::is_ignored(root, &path) {
-                            continue;
-                        }
-                    }
-                    if !ctx.path_is_within_workspace(&path) {
-                        if let Err(e) = ctx.check_permission_for_tool_path(
-                            self,
-                            &format!("Glob result {}", path.display()),
-                            path.clone(),
-                            true,
-                        ) {
-                            return ToolResult::error(e.to_string());
-                        }
-                    }
-                    out.push(path);
-                }
-                out
-            }
-            Err(e) => {
-                return ToolResult::error(format!("Invalid glob pattern: {}", e));
-            }
+        let glob = match GlobBuilder::new(&params.pattern)
+            .literal_separator(true)
+            .build()
+        {
+            Ok(glob) => glob,
+            Err(e) => return ToolResult::error(format!("Invalid glob pattern: {}", e)),
         };
+        let mut set_builder = GlobSetBuilder::new();
+        set_builder.add(glob);
+        let matcher = match set_builder.build() {
+            Ok(matcher) => matcher,
+            Err(e) => return ToolResult::error(format!("Invalid glob pattern: {}", e)),
+        };
+
+        let mut entries: Vec<PathBuf> = Vec::new();
+        let mut walker = WalkBuilder::new(&base_dir);
+        walker
+            .follow_links(true)
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .parents(true);
+        for entry in walker.build() {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let rel = path.strip_prefix(&base_dir).unwrap_or(path);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !matcher.is_match(rel_str.as_str()) {
+                continue;
+            }
+            if !ctx.path_is_within_workspace(path) {
+                if let Err(e) = ctx.check_permission_for_tool_path(
+                    self,
+                    &format!("Glob result {}", path.display()),
+                    path.to_path_buf(),
+                    true,
+                ) {
+                    return ToolResult::error(e.to_string());
+                }
+            }
+            entries.push(path.to_path_buf());
+        }
 
         if entries.is_empty() {
             return ToolResult::success(format!(
@@ -411,6 +424,22 @@ mod tests {
             !res.content.contains("cart.rs"),
             "should NOT match cart (4 chars)"
         );
+    }
+
+    #[tokio::test]
+    async fn glob_skips_gitignored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::write(dir.path().join("ignored.rs"), "").unwrap();
+        std::fs::write(dir.path().join("keep.rs"), "").unwrap();
+
+        let ctx = allow_all_context(dir.path().to_path_buf());
+        let res = GlobTool.execute(json!({"pattern": "*.rs"}), &ctx).await;
+
+        assert!(!res.is_error, "glob failed: {}", res.content);
+        assert!(res.content.contains("keep.rs"), "{}", res.content);
+        assert!(!res.content.contains("ignored.rs"), "{}", res.content);
     }
 
     #[tokio::test]

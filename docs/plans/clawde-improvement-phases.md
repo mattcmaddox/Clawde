@@ -265,16 +265,36 @@ Second slice (landed):
   MIT attribution for OpenCodeRust and IronCode is in the repository `NOTICE`
   and the `core::lsp` / `lsp_tool` headers.
 
-Remaining ordered items from `docs/plans/merge-opencode-rust-and-ironcode.md`:
+Third slice (landed):
 
-1. `web_fetch` Markdown extraction with size cap and image attachment.
-2. `ignore`/`globset` grep and glob walkers.
-3. BM25 code index behind a feature gate.
-4. Prompt templates, per-model sampling and caching boundary handling.
+- `web_fetch` converts HTML to Markdown with `html2md`, strips
+  `<script>`/`<style>` text, caps responses at 5 MB and returned text at
+  100,000 characters, attaches image responses as image blocks, retries a
+  Cloudflare challenge once, and appends a warning note when fetched text
+  matches the injection phrase list. The old config-dir cache and model-side
+  extraction are gone.
+- `Grep` and `Glob` walk with `ignore::WalkBuilder` and filter globs with
+  `globset`, skipping hidden files and `.gitignore`/`.ignore`/git-exclude paths
+  instead of shelling out to `git check-ignore`.
+- `CodeSearch` is a read-only tool behind the off-by-default `code_index`
+  feature: IronCode tree-sitter symbol extraction (12 languages) plus a BM25
+  index cached per process and keyed by root, with `top_k` and `refresh`
+  inputs. `Grep` stays available for exact matches.
+- `core::prompt_templates` adds six model-family buckets (Claude, GPT-5,
+  OpenAI, Gemini, Trinity, General) selected from the turn's model id, with
+  donor branding removed. `api::sampling` ports the per-model temperature /
+  `top_p` / `top_k` table as a pure function used by the query loop and by
+  every free-upstream dispatch; explicit request values win.
+- `api::prompt_cache` splits the system prompt at
+  `SYSTEM_PROMPT_DYNAMIC_BOUNDARY`: Anthropic-style providers send the
+  cacheable prefix as a block with ephemeral `cache_control`, while OpenAI,
+  Google, Bedrock, Copilot, Codex and the OpenAI-compatible paths strip the
+  marker so it never reaches the wire.
 
-Every direct donor port keeps the MIT notice and rewrites donor `unwrap`/`expect`
-paths to `Result`. The `apply_patch` header support was written from the format
-spec and copies no donor code.
+All four ordered items from `docs/plans/merge-opencode-rust-and-ironcode.md`
+landed in the third slice. Every direct donor port keeps the MIT notice and
+rewrites donor `unwrap`/`expect` paths to `Result`. The `apply_patch` header
+support was written from the format spec and copies no donor code.
 
 ## Verification policy
 

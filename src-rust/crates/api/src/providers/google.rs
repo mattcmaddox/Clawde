@@ -28,7 +28,7 @@ use crate::provider::LlmProvider;
 use crate::provider_error::ProviderError;
 use crate::provider_types::{
     ProviderCapabilities, ProviderRequest, ProviderResponse, ProviderStatus, RateLimitObservation,
-    StopReason, StreamEvent, SystemPrompt, SystemPromptStyle,
+    StopReason, StreamEvent, SystemPromptStyle,
 };
 
 use super::effort_shaping::shape_provider_thinking;
@@ -466,14 +466,7 @@ impl GoogleProvider {
 
         // ---- System instruction ----
         let system_instruction: Option<Value> = request.system_prompt.as_ref().map(|sp| {
-            let text = match sp {
-                SystemPrompt::Text(t) => t.clone(),
-                SystemPrompt::Blocks(blocks) => blocks
-                    .iter()
-                    .map(|b| b.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
+            let text = crate::prompt_cache::system_prompt_text(sp);
             json!({ "parts": [{ "text": text }] })
         });
 

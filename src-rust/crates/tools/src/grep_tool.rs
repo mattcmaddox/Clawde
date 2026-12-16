@@ -2,12 +2,13 @@
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
+use globset::Glob;
+use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use tracing::debug;
-use walkdir::WalkDir;
 
 pub struct GrepTool;
 
@@ -183,7 +184,13 @@ impl Tool for GrepTool {
             .unwrap_or_default();
 
         // Build glob matcher for filtering
-        let glob_pattern = params.glob.as_deref();
+        let glob_matcher = match params.glob.as_deref() {
+            Some(pattern) => match Glob::new(pattern) {
+                Ok(glob) => Some(glob.compile_matcher()),
+                Err(e) => return ToolResult::error(format!("Invalid glob: {}", e)),
+            },
+            None => None,
+        };
 
         // If the search path is a single file, just search it.
         if search_path.is_file() {
@@ -200,41 +207,29 @@ impl Tool for GrepTool {
         let mut results: Vec<String> = Vec::new();
         let mut match_count = 0usize;
 
-        // Resolve the git repo root so we can skip ignored directories.
-        // Only consulted when inside a git worktree — avoids wasted process
-        // spawns in non-git workspaces.
-        let repo_root = clawde_core::git_utils::get_repo_root(&search_path);
-
-        for entry in WalkDir::new(&search_path)
+        let mut walker = WalkBuilder::new(&search_path);
+        walker
             .follow_links(true)
-            .into_iter()
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .parents(true)
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                if name.starts_with('.')
-                    || name == "node_modules"
-                    || name == "target"
-                    || name == "__pycache__"
-                    || name == ".git"
-                {
-                    return false;
-                }
-                // Skip git-ignored directories so we don't descend into
-                // e.g. dist/, build/, etc.
-                if let Some(ref root) = repo_root {
-                    if e.file_type().is_dir() && clawde_core::git_utils::is_ignored(root, e.path())
-                    {
-                        return false;
-                    }
-                }
-                true
-            })
-        {
+                name != "node_modules"
+                    && name != "target"
+                    && name != "__pycache__"
+                    && name != ".git"
+            });
+
+        for entry in walker.build() {
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) => continue,
             };
 
-            if !entry.file_type().is_file() {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
 
@@ -260,12 +255,10 @@ impl Tool for GrepTool {
             }
 
             // Glob filter
-            if let Some(pattern) = glob_pattern {
+            if let Some(matcher) = &glob_matcher {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if let Ok(m) = glob::Pattern::new(pattern) {
-                    if !m.matches(name) {
-                        continue;
-                    }
+                if !matcher.is_match(name) {
+                    continue;
                 }
             }
 
@@ -703,6 +696,32 @@ mod tests {
             !res.content.contains("fooXbar"),
             "should not match with dot as literal"
         );
+    }
+
+    #[tokio::test]
+    async fn grep_skips_gitignored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+        let ignored = dir.path().join("ignored");
+        std::fs::create_dir_all(&ignored).unwrap();
+        std::fs::write(ignored.join("skip.txt"), "needle\n").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "needle\n").unwrap();
+
+        let ctx = allow_all_context(dir.path().to_path_buf());
+        let res = GrepTool
+            .execute(
+                json!({
+                    "pattern": "needle",
+                    "path": dir.path().to_string_lossy(),
+                }),
+                &ctx,
+            )
+            .await;
+
+        assert!(!res.is_error, "grep failed: {}", res.content);
+        assert!(res.content.contains("keep.txt"));
+        assert!(!res.content.contains("skip.txt"), "{}", res.content);
     }
 
     #[tokio::test]

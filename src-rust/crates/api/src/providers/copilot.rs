@@ -232,14 +232,10 @@ impl CopilotProvider {
     }
 
     fn system_prompt_to_text(request: &ProviderRequest) -> Option<String> {
-        request.system_prompt.as_ref().map(|prompt| match prompt {
-            crate::provider_types::SystemPrompt::Text(text) => text.clone(),
-            crate::provider_types::SystemPrompt::Blocks(blocks) => blocks
-                .iter()
-                .map(|block| block.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        })
+        request
+            .system_prompt
+            .as_ref()
+            .map(crate::prompt_cache::system_prompt_text)
     }
 
     fn tool_result_to_response_output(content: &ToolResultContent) -> String {
