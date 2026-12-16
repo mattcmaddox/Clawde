@@ -3472,6 +3472,10 @@ fn render_input(
                             badge_spans
                                 .push(Span::styled(strategy_name, Style::default().fg(p.routing)));
                         }
+                        if let Some(filter_name) = provider.privacy_filter_name() {
+                            badge_spans
+                                .push(Span::styled(filter_name, Style::default().fg(p.routing)));
+                        }
                     }
                 }
             }
@@ -4107,6 +4111,15 @@ fn vram_pill_label(sample: clawde_core::config::OllamaVramSample) -> (String, Co
     (format!("VRAM: {used_gib:.1}/{total_label} GB"), color)
 }
 
+/// Compact footer dollar amount: four decimals below $0.50, else two.
+fn format_usd_compact(usd: f64) -> String {
+    if usd < 0.5 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
 /// Single footer line matching the TS contract more closely:
 /// - `? for shortcuts` is suppressed once the prompt becomes non-empty
 /// - the right side shows comprehensive status info and notifications
@@ -4702,12 +4715,26 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             if !parts.is_empty() {
                 parts.push(Span::raw("  "));
             }
-            let cost_str = if app.cost_usd < 0.5 {
-                format!("${:.4}", app.cost_usd)
-            } else {
-                format!("${:.2}", app.cost_usd)
-            };
+            let cost_str = format_usd_compact(app.cost_usd);
             parts.push(Span::styled(cost_str, Style::default().fg(Color::DarkGray)));
+        }
+
+        // 3a. Free-mode lifetime savings — compact pill so a free session shows
+        // what the ledger avoided paying instead of a $0.0000 cost readout.
+        // The snapshot is cached on `App`, so this render path never reads the
+        // ledger file.
+        if app.config.selected_provider_id() == "free" && app.free_usage.estimated_savings_usd > 0.0
+        {
+            if !parts.is_empty() {
+                parts.push(Span::raw("  "));
+            }
+            parts.push(Span::styled(
+                format!(
+                    "free saved {}",
+                    format_usd_compact(app.free_usage.estimated_savings_usd)
+                ),
+                Style::default().fg(Color::Green),
+            ));
         }
 
         // 3b. Token budget (feature-gated)

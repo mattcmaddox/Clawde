@@ -4,6 +4,7 @@
 // These types form a provider-agnostic layer that every concrete provider
 // adapter (Anthropic, OpenAI, Google, …) maps to/from.
 
+use crate::providers::free::PrivacyFilter;
 use clawde_core::types::{ContentBlock, Message, ToolDefinition, UsageInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +35,100 @@ pub enum StopReason {
     ContentFiltered,
     /// The provider returned an unknown or unrecognised stop reason.
     Other(String),
+}
+
+// ---------------------------------------------------------------------------
+// Routing hints
+// ---------------------------------------------------------------------------
+
+/// Caller-supplied routing hints.
+///
+/// The HTTP gateway fills these from `X-Clawde-*` headers so an outside
+/// caller can steer the free chain without naming an upstream or editing
+/// settings. Local callers leave the defaults. Direct providers ignore them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingHints {
+    /// Opaque session id for sticky `free/auto` affinity. The router stores
+    /// only a hash of it in memory; the string is never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Declared workload. When set, it replaces keyword task classification;
+    /// `vision` and `general` keep the normal classifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<WorkloadHint>,
+    /// Optional privacy filter for this request. It can only tighten the
+    /// configured filter; an absent or `off` value never loosens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<PrivacyFilter>,
+}
+
+impl RoutingHints {
+    /// Whether no hint is set (used to omit the field from serialized JSON).
+    pub fn is_empty(&self) -> bool {
+        self.session_id.is_none() && self.workload.is_none() && self.privacy.is_none()
+    }
+}
+
+/// Coarse workload hint for free-mode task routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadHint {
+    /// Design and planning work.
+    Planning,
+    /// Writing new code.
+    Coding,
+    /// Reading or reviewing code for defects.
+    Review,
+    /// Diagnosing a failure.
+    Debug,
+    /// Image-driven work; the image capability gate handles routing.
+    Vision,
+    /// No task override; keep keyword classification.
+    General,
+}
+
+impl WorkloadHint {
+    /// Every accepted hint, in documentation order.
+    pub const ALL: [WorkloadHint; 6] = [
+        WorkloadHint::Planning,
+        WorkloadHint::Coding,
+        WorkloadHint::Review,
+        WorkloadHint::Debug,
+        WorkloadHint::Vision,
+        WorkloadHint::General,
+    ];
+
+    /// Canonical header and JSON string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkloadHint::Planning => "planning",
+            WorkloadHint::Coding => "coding",
+            WorkloadHint::Review => "review",
+            WorkloadHint::Debug => "debug",
+            WorkloadHint::Vision => "vision",
+            WorkloadHint::General => "general",
+        }
+    }
+}
+
+impl std::str::FromStr for WorkloadHint {
+    type Err = String;
+
+    /// Parse a case-insensitive header value.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let normalized = value.trim().to_ascii_lowercase();
+        WorkloadHint::ALL
+            .iter()
+            .copied()
+            .find(|hint| hint.as_str() == normalized)
+            .ok_or_else(|| {
+                let allowed: Vec<&str> = WorkloadHint::ALL.iter().map(|h| h.as_str()).collect();
+                format!(
+                    "invalid workload hint '{value}' (expected one of: {})",
+                    allowed.join(", ")
+                )
+            })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -103,6 +198,12 @@ pub struct ProviderRequest {
     /// specifies a provider/model pair.
     #[serde(default)]
     pub strict_route: bool,
+
+    /// Caller-supplied routing hints (gateway `X-Clawde-*` headers). The
+    /// FreeProvider uses them for explicit session affinity and task
+    /// classification; other providers ignore them.
+    #[serde(default, skip_serializing_if = "RoutingHints::is_empty")]
+    pub routing_hints: RoutingHints,
 }
 
 // ---------------------------------------------------------------------------
@@ -773,5 +874,52 @@ mod tests {
             ContentBlock::Thinking { thinking, .. } => assert_eq!(thinking, "scratch pad"),
             other => panic!("expected Thinking block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn workload_and_routing_hints_serde_contract() {
+        assert_eq!(
+            "planning".parse::<WorkloadHint>(),
+            Ok(WorkloadHint::Planning)
+        );
+        assert_eq!(
+            "  CODING ".parse::<WorkloadHint>(),
+            Ok(WorkloadHint::Coding)
+        );
+        let err = "bogus".parse::<WorkloadHint>().expect_err("unknown hint");
+        assert!(
+            err.contains("planning"),
+            "error lists accepted values: {err}"
+        );
+
+        assert_eq!(
+            "no-training".parse::<PrivacyFilter>(),
+            Ok(PrivacyFilter::NoTraining)
+        );
+        assert_eq!(
+            "  NO-TRAINING ".parse::<PrivacyFilter>(),
+            Ok(PrivacyFilter::NoTraining)
+        );
+        let err = "bogus"
+            .parse::<PrivacyFilter>()
+            .expect_err("unknown filter");
+        assert!(
+            err.contains("no-training"),
+            "error names accepted value: {err}"
+        );
+
+        let hints = RoutingHints {
+            session_id: Some("session-1".to_string()),
+            workload: Some(WorkloadHint::Debug),
+            privacy: Some(PrivacyFilter::NoTraining),
+        };
+        let value = serde_json::to_value(&hints).expect("hints serialize");
+        assert_eq!(value["session_id"], "session-1");
+        assert_eq!(value["workload"], "debug");
+        assert_eq!(value["privacy"], "no-training");
+        let back: RoutingHints = serde_json::from_value(value).expect("hints deserialize");
+        assert_eq!(back, hints);
+        assert!(RoutingHints::default().is_empty());
+        assert!(!hints.is_empty());
     }
 }

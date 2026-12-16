@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::provider::LlmProvider;
-use crate::providers::free::{probe_upstream_key, UpstreamKeyProbe};
+use crate::providers::free::{probe_upstream_key, ConformanceAudit, UpstreamKeyProbe};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -215,6 +215,98 @@ pub fn probe_sync() -> ProbeOutcome {
     std::thread::spawn(|| probe_sync_body(None))
         .join()
         .unwrap_or_default()
+}
+
+/// Run a live per-key probe for `/keys doctor`.
+///
+/// Checks every usable stored free-mode key in parallel (bounded to eight
+/// blocking probes) and returns the per-key verdicts. Unlike [`probe_sync`]
+/// this does not mutate the running key rings or the shared last-sweep cache:
+/// doctor is a diagnostic, not a health-sweep replacement.
+pub async fn probe_doctor_live() -> ProbeOutcome {
+    let auth_store = clawde_core::AuthStore::load();
+    let mut targets = Vec::new();
+    for upstream in crate::providers::free::FREE_CATALOG {
+        let Some(keys) = resolve_keys(&auth_store, upstream.id) else {
+            continue;
+        };
+        for (key_idx, key) in keys.into_iter().enumerate() {
+            targets.push((upstream.id.to_string(), key_idx, key));
+        }
+    }
+    if targets.is_empty() {
+        return ProbeOutcome::default();
+    }
+
+    const MAX_CONCURRENT_PROBES: usize = 8;
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+    let mut jobs = JoinSet::new();
+    let mut outcome = ProbeOutcome::default();
+    for (upstream_id, key_idx, key) in targets {
+        outcome.checked += 1;
+        let permit = match semaphore.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _ = record_probe_verdict(
+                    &mut outcome,
+                    &upstream_id,
+                    key_idx,
+                    UpstreamKeyProbe::Transient("probe scheduler closed".to_string()),
+                );
+                continue;
+            }
+        };
+        let probe_upstream = upstream_id.clone();
+        jobs.spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || probe_upstream_key(&probe_upstream, &key))
+                    .await;
+            drop(permit);
+            (upstream_id, key_idx, result)
+        });
+    }
+
+    while let Some(job) = jobs.join_next().await {
+        match job {
+            Ok((upstream_id, key_idx, Ok(verdict))) => {
+                let _ = record_probe_verdict(&mut outcome, &upstream_id, key_idx, verdict);
+            }
+            Ok((upstream_id, key_idx, Err(join_error))) => {
+                let _ = record_probe_verdict(
+                    &mut outcome,
+                    &upstream_id,
+                    key_idx,
+                    UpstreamKeyProbe::Transient(format!("probe task panicked: {}", join_error)),
+                );
+            }
+            Err(join_error) => warn!(err = %join_error, "doctor probe task panicked"),
+        }
+    }
+
+    outcome.results.sort_by(|a, b| {
+        let upstream_order = |id: &str| {
+            crate::providers::free::FREE_CATALOG
+                .iter()
+                .position(|entry| entry.id == id)
+                .unwrap_or(usize::MAX)
+        };
+        upstream_order(&a.upstream)
+            .cmp(&upstream_order(&b.upstream))
+            .then(a.key_idx.cmp(&b.key_idx))
+    });
+    outcome
+}
+
+/// Run the capability conformance audit against the live free provider.
+///
+/// Returns `None` when no free provider is configured. The audit probes each
+/// configured upstream model for its catalog-claimed capabilities (chat,
+/// streaming, tools, vision) and quarantines a broken model row in the liveness
+/// store when a model/request rejection proves the capability is gone.
+pub async fn run_conformance_audit() -> Option<ConformanceAudit> {
+    let provider = current_free_provider()?;
+    let results = provider.audit_capabilities().await;
+    Some(ConformanceAudit { results })
 }
 
 /// Run a synchronous probe sweep limited to a single upstream id.

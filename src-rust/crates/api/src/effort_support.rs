@@ -421,22 +421,22 @@ mod tests {
         use EffortLevel::*;
         let reg = ModelRegistry::new();
 
-        // gpt-oss-120b family is hosted by cerebras (low/med/high). The family
-        // slug must surface the same ladder, both in the full picker form and
-        // the /effort bare form.
+        // gpt-oss-120b family is hosted by groq (none/low/medium/high). The
+        // family slug must surface the same ladder, both in the full picker
+        // form and the /effort bare form.
         assert_eq!(
             variant_ladder("free", "free/family/gpt-oss-120b", Some(&reg)),
-            vec![Low, Medium, High]
+            vec![None, Low, Medium, High]
         );
         assert_eq!(
             variant_ladder("free", "family/gpt-oss-120b", Some(&reg)),
-            vec![Low, Medium, High]
+            vec![None, Low, Medium, High]
         );
 
-        // gemini-2.5-flash family → google's high/max ladder.
+        // gemini-3.5-flash-lite family → google's gemini-3 flash ladder.
         assert_eq!(
-            variant_ladder("free", "free/family/gemini-2.5-flash", Some(&reg)),
-            vec![High, Max]
+            variant_ladder("free", "free/family/gemini-3.5-flash-lite", Some(&reg)),
+            vec![Minimal, Low, Medium, High]
         );
 
         // Non-reasoning family (gpt-4o) stays empty — no effort selector.

@@ -150,6 +150,7 @@ pub fn parse_chat_completion_request(body: &Value) -> Result<ParsedRequest, Gate
             effort_level,
             provider_options,
             strict_route: false,
+            routing_hints: Default::default(),
         },
         stream,
         include_usage,
@@ -841,6 +842,7 @@ pub fn invalid_body_error(detail: &str) -> GatewayError {
         param: None,
         code: None,
         retry_after_secs: None,
+        exhaustion: None,
     }
 }
 

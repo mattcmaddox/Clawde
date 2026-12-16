@@ -154,6 +154,9 @@ pub use plan::{
     PlanStep, PlanStepPhase, PlanStepStatus, PlanTransition, PLAN_FAILURE_REPLAN_THRESHOLD,
     PLAN_MAX_REPLANS, PLAN_PROGRESS_SCHEMA_VERSION,
 };
+// Debounced filesystem watcher for project files.
+pub mod watcher;
+
 // Shared hierarchical slash-command metadata. Kept in core so the TUI can
 // discover nested routes without introducing a commands↔TUI dependency cycle.
 pub mod slash_commands;
@@ -8356,7 +8359,6 @@ pub mod cost {
         "github-copilot",
         "poolside",
         "nvidia",
-        "cerebras",
         "google",
         "cloudflare",
         "groq",

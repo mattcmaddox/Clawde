@@ -687,6 +687,7 @@ async fn generate_checkpoint_descriptions(
         effort_level: ctx.effort,
         provider_options: serde_json::json!({}),
         strict_route: false,
+        routing_hints: Default::default(),
     };
     let response = provider.create_message(request).await.ok()?;
     let text = text_from_content_blocks(&response.content);

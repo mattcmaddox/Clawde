@@ -753,6 +753,16 @@ mod tests {
     }
 
     #[test]
+    fn test_stats_json_slash_command_bypasses_dialog() {
+        let mut app = make_app();
+        assert!(!app.intercept_slash_command_with_args("stats", "--json"));
+        assert!(
+            !app.stats_dialog.visible,
+            "/stats --json must reach the commands layer instead of opening the dialog"
+        );
+    }
+
+    #[test]
     fn test_compare_nested_routes_open_shared_dialog() {
         let mut app = make_app();
 
@@ -1471,6 +1481,69 @@ mod tests {
             .join("");
         assert!(rendered.contains(EffortLevel::Medium.label()));
         assert!(!rendered.contains("auto·"));
+    }
+
+    #[test]
+    fn footer_shows_free_saved_amount_in_free_mode_and_hides_it_otherwise() {
+        let backend = TestBackend::new(140, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = make_app();
+        app.free_usage.totals.requests = 2;
+        app.free_usage.totals.total_tokens = 1_500;
+        app.free_usage.estimated_savings_usd = 1.25;
+
+        terminal
+            .draw(|frame| crate::render::render_app(frame, &app))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            rendered.contains("free saved $1.25"),
+            "free-mode footer must show lifetime savings: {rendered}"
+        );
+
+        // Not free mode: hide the free-mode savings pill.
+        app.config.provider = Some("anthropic".to_string());
+        terminal
+            .draw(|frame| crate::render::render_app(frame, &app))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            !rendered.contains("free saved"),
+            "paid-provider sessions must not show the free-mode pill: {rendered}"
+        );
+
+        // Free mode with zero savings: no pill either.
+        app.config.provider = Some("free".to_string());
+        app.free_usage = clawde_api::providers::free::FreeUsageSnapshot::default();
+        terminal
+            .draw(|frame| crate::render::render_app(frame, &app))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            !rendered.contains("free saved"),
+            "zero-savings free sessions must not show the pill: {rendered}"
+        );
     }
 
     #[test]

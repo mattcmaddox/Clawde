@@ -140,6 +140,10 @@ pub(crate) fn gather_provider_status(config: &clawde_core::config::Config) -> St
         }
     ));
     lines.push(format!(
+        "  Privacy filter: {}",
+        routing.privacy_filter.as_str()
+    ));
+    lines.push(format!(
         "  Parallel attempts: {} (hedging {}), hedge delay {}ms",
         profiles.parallel.strategy,
         if profiles.parallel.hedging.enabled {
@@ -157,6 +161,16 @@ pub(crate) fn gather_provider_status(config: &clawde_core::config::Config) -> St
             format!("{}s per dispatch", routing.turn_walk_budget_secs)
         }
     ));
+
+    lines.push("\nFree upstream privacy:".to_string());
+    for upstream in clawde_api::FREE_CATALOG {
+        lines.push(format!(
+            "  {}: {} (verified {})",
+            upstream.id,
+            upstream.training_policy.as_str(),
+            upstream.privacy_verified
+        ));
+    }
 
     lines.join("\n")
 }
@@ -200,6 +214,15 @@ mod tests {
         );
         assert!(out.contains("Same-upstream retries: 3"), "{out}");
         assert!(out.contains("Disabled upstreams: groq"), "{out}");
+        assert!(out.contains("Privacy filter: off"), "{out}");
+        assert!(
+            out.contains("groq: no-training (verified 2026-12-15)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("nvidia: free-tier-trains (verified 2026-12-15)"),
+            "{out}"
+        );
         assert!(out.contains("Walk budget: 90s per dispatch"), "{out}");
     }
 
@@ -214,12 +237,21 @@ mod tests {
         assert!(out.contains("Routing strategy: auto (task-based)"), "{out}");
         assert!(out.contains("Same-upstream retries: 1"), "{out}");
         assert!(out.contains("Disabled upstreams: none"), "{out}");
+        assert!(out.contains("Privacy filter: off"), "{out}");
         assert!(out.contains("hedging off"), "{out}");
         assert!(out.contains("Walk budget: 240s per dispatch"), "{out}");
         assert!(
             !out.contains("50K tokens"),
             "the token-counted parallel-attempt claim was never true: {out}"
         );
+    }
+
+    #[test]
+    fn privacy_filter_setting_is_reported() {
+        let out = gather_provider_status(&config_with_routing(serde_json::json!({
+            "privacy_filter": "no-training"
+        })));
+        assert!(out.contains("Privacy filter: no-training"), "{out}");
     }
 
     #[test]

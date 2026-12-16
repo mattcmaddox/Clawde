@@ -724,6 +724,23 @@ impl ProviderRegistry {
         summaries
     }
 
+    /// Collect active privacy-filter names from all registered providers
+    /// that enforce one. Each entry is `(provider_name, filter_name)`, sorted
+    /// by provider name.
+    pub fn privacy_filter_summaries(&self) -> Vec<(String, String)> {
+        let mut summaries: Vec<(String, String)> = self
+            .providers
+            .iter()
+            .filter_map(|(id, provider)| {
+                provider
+                    .privacy_filter_name()
+                    .map(|name| (id.to_string(), name.to_string()))
+            })
+            .collect();
+        summaries.sort_by(|a, b| a.0.cmp(&b.0));
+        summaries
+    }
+
     /// Collect empty-completion cooldown summaries from all registered
     /// providers that multiplex upstreams. Each entry is
     /// `(provider_name, Vec<(upstream_id, consecutive_empties, retry_secs)>)`
@@ -1526,6 +1543,7 @@ mod tests {
             effort_level: None,
             provider_options: serde_json::Value::Null,
             strict_route: false,
+            routing_hints: Default::default(),
         };
         let err = provider.create_message(req).await.unwrap_err();
         let msg = format!("{:?}", err);
@@ -1576,6 +1594,7 @@ mod tests {
             effort_level: None,
             provider_options: serde_json::Value::Null,
             strict_route: false,
+            routing_hints: Default::default(),
         };
         let err = provider.create_message(req).await.unwrap_err();
         let msg = format!("{:?}", err);

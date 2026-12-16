@@ -793,14 +793,16 @@ Code intelligence tools query language servers for semantic information about so
 
 **Permission level:** ReadOnly
 
-Query a language server for code intelligence actions. Supports hover documentation, go-to-definition, find-references, document symbols, and diagnostics. Language servers must be configured in `settings.json` under the `lsp_servers` key.
+Query a language server for code intelligence actions. Supports hover documentation, go-to-definition, type definitions, implementations, find-references, document and workspace symbols, completion, rename previews, call hierarchy, and diagnostics. Language servers come from `settings.json` under `lsp_servers`, or from the built-in defaults seeded for extensions that have no configured server.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `action` | string | yes | `hover`, `definition`, `references`, `symbols`, or `diagnostics` |
+| `action` | string | yes | Action name from the table below |
 | `file` | string | yes | Absolute or working-directory-relative path to the source file |
-| `line` | integer | no | 1-based line number (required for `hover`, `definition`, `references`) |
-| `column` | integer | no | 1-based column number (required for `hover`, `definition`, `references`) |
+| `line` | integer | no | 1-based line number (required for position-based actions) |
+| `column` | integer | no | 1-based column number (required for position-based actions) |
+| `new_name` | string | no | New symbol name (required for `rename`) |
+| `query` | string | no | Symbol search query for `workspace_symbol` (empty lists all) |
 
 **Actions:**
 
@@ -808,9 +810,19 @@ Query a language server for code intelligence actions. Supports hover documentat
 |--------|-------------|
 | `hover` | Returns documentation/type info for the symbol at `line`:`column` |
 | `definition` | Returns the file and position where the symbol is defined |
+| `type_definition` | Returns the type definition location for the symbol |
+| `implementation` | Returns implementation locations for the symbol or interface |
 | `references` | Lists all references to the symbol at `line`:`column` |
 | `symbols` | Returns all symbols (functions, classes, variables) in the file |
+| `workspace_symbol` | Searches workspace symbols matching `query` |
+| `completion` | Lists completion items at `line`:`column` (capped at 50 rows) |
+| `rename` | Returns a workspace-edit preview as JSON without writing files |
+| `prepare_call_hierarchy` | Lists call-hierarchy items at `line`:`column` |
+| `incoming_calls` | Lists functions that call the symbol at `line`:`column` |
+| `outgoing_calls` | Lists functions called by the symbol at `line`:`column` |
 | `diagnostics` | Returns LSP diagnostics (errors, warnings) for the file |
+
+Position-based actions are `hover`, `definition`, `type_definition`, `implementation`, `references`, `completion`, `rename`, `prepare_call_hierarchy`, `incoming_calls`, and `outgoing_calls`. The edit tools notify an already-running server with `didChange` after a successful write; `diagnostics` refreshes the file and waits briefly for diagnostics before reading them.
 
 **Configuration** (`settings.json`):
 
@@ -818,20 +830,18 @@ Query a language server for code intelligence actions. Supports hover documentat
 {
   "lsp_servers": [
     {
-      "language": "rust",
+      "name": "rust-analyzer",
       "command": "rust-analyzer",
-      "args": []
-    },
-    {
-      "language": "typescript",
-      "command": "typescript-language-server",
-      "args": ["--stdio"]
+      "args": [],
+      "file_patterns": ["*.rs"],
+      "extension_to_language": { ".rs": "rust" },
+      "root_markers": ["Cargo.toml", "Cargo.lock"]
     }
   ]
 }
 ```
 
-If no LSP server is configured for a file's language, the tool returns an informative error. The tool resolves relative paths against the current working directory.
+A configured server overrides a built-in default that handles the same extension. The built-in table covers common language servers such as `rust-analyzer`, `typescript-language-server`, `pylsp`, `gopls`, `clangd`, `jdtls`, `lua-language-server`, and `yaml-language-server`, including their extensions, args and root markers; duplicates for an already-claimed extension are skipped. If no server is available for a file type, the tool returns an informative message. The tool resolves relative paths against the current working directory.
 
 ---
 

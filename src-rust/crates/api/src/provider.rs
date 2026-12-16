@@ -182,6 +182,14 @@ pub trait LlmProvider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Run a capability conformance audit for this provider.
+    ///
+    /// Composite providers that can probe individual upstream models (the
+    /// free chain) override this; ordinary adapters return an empty list.
+    async fn audit_capabilities(&self) -> Vec<crate::providers::free::CapabilityConformance> {
+        Vec::new()
+    }
+
     /// Check whether the provider is authenticated and reachable.
     ///
     /// Typically involves a lightweight API call (e.g. listing models or
@@ -242,6 +250,12 @@ pub trait LlmProvider: Send + Sync {
     /// supports multiple routing strategies (e.g. sequential, random,
     /// latency-based). The default implementation returns `None`.
     fn routing_strategy_name(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Return the active privacy filter name, if this provider enforces one.
+    /// The default implementation returns `None`.
+    fn privacy_filter_name(&self) -> Option<&'static str> {
         None
     }
 

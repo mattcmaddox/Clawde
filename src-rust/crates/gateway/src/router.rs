@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::{get, post};
 use axum::Router;
 use clawde_api::provider_types::{ProviderRequest, RoutingHints, StreamEvent, WorkloadHint};
+use clawde_api::providers::free::PrivacyFilter;
 use clawde_api::{LlmProvider, ProviderRegistry};
 use serde_json::{json, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -39,6 +40,7 @@ use crate::translate::{
 const HEADER_SESSION_ID: &str = "x-clawde-session-id";
 const HEADER_WORKLOAD: &str = "x-clawde-workload";
 const HEADER_STRICT: &str = "x-clawde-strict";
+const HEADER_PRIVACY: &str = "x-clawde-privacy";
 /// Longest accepted session id. Bounds both the request memory and the
 /// hashing work one header can cause.
 const MAX_SESSION_ID_CHARS: usize = 128;
@@ -49,6 +51,7 @@ struct RoutingControls {
     session_id: Option<String>,
     workload: Option<WorkloadHint>,
     strict: bool,
+    privacy: Option<PrivacyFilter>,
 }
 
 /// Read one optional header value as text. A non-UTF-8 value is a request error,
@@ -104,6 +107,17 @@ fn parse_routing_headers(headers: &HeaderMap) -> Result<RoutingControls, Gateway
         };
     }
 
+    if let Some(raw) = header_value(headers, HEADER_PRIVACY)? {
+        let value = raw.trim();
+        if !value.is_empty() {
+            controls.privacy = Some(
+                value
+                    .parse::<PrivacyFilter>()
+                    .map_err(GatewayError::invalid_request)?,
+            );
+        }
+    }
+
     Ok(controls)
 }
 
@@ -141,6 +155,7 @@ fn apply_routing_controls(
     request.routing_hints = RoutingHints {
         session_id: controls.session_id.clone(),
         workload: controls.workload,
+        privacy: controls.privacy,
     };
     if controls.strict && is_free_model(model) {
         if !is_pinned_free_model(model) {
@@ -1363,8 +1378,27 @@ fn status_payload(registry: &ProviderRegistry, active_streams: usize) -> Value {
             json!({"provider": provider, "upstreams": upstreams})
         })
         .collect();
+    let privacy_filters: Vec<Value> = registry
+        .privacy_filter_summaries()
+        .into_iter()
+        .map(|(provider, filter)| json!({"provider": provider, "filter": filter}))
+        .collect();
+    let free_upstreams: Vec<Value> = clawde_api::FREE_CATALOG
+        .iter()
+        .map(|upstream| {
+            json!({
+                "id": upstream.id,
+                "title": upstream.title,
+                "training_policy": upstream.training_policy.as_str(),
+                "source": upstream.privacy_source,
+                "verified": upstream.privacy_verified,
+            })
+        })
+        .collect();
     json!({
         "providers": registry.key_ring_summaries(),
+        "privacy_filters": privacy_filters,
+        "free_upstreams": free_upstreams,
         "key_health": registry.upstream_key_health_summaries(),
         "cooldowns": registry.upstream_cooldown_summaries(),
         "capacity": capacity,
@@ -1465,6 +1499,43 @@ mod status_tests {
         );
         assert!(payload["free_usage"]["totals"]["requests"].is_u64());
         assert!(payload["free_usage"]["upstreams"].is_object());
+        assert!(payload["privacy_filters"].is_array());
+        let upstreams = payload["free_upstreams"]
+            .as_array()
+            .expect("free_upstreams is an array");
+        assert_eq!(upstreams.len(), clawde_api::FREE_CATALOG.len());
+        let groq = upstreams
+            .iter()
+            .find(|row| row["id"] == "groq")
+            .expect("groq row");
+        assert_eq!(groq["training_policy"], "no-training");
+        assert_eq!(groq["verified"], "2026-12-15");
+        assert!(groq["source"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("https://"));
+        let nvidia = upstreams
+            .iter()
+            .find(|row| row["id"] == "nvidia")
+            .expect("nvidia row");
+        assert_eq!(nvidia["training_policy"], "free-tier-trains");
         assert_eq!(payload["active_streams"], 3);
+    }
+
+    #[test]
+    fn status_payload_reports_active_privacy_filter() {
+        let free = clawde_api::FreeProvider::with_routing(
+            Vec::new(),
+            clawde_api::providers::free::RoutingConfig {
+                privacy_filter: PrivacyFilter::NoTraining,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(free));
+        let payload = status_payload(&registry, 0);
+        assert_eq!(payload["privacy_filters"][0]["provider"], "free");
+        assert_eq!(payload["privacy_filters"][0]["filter"], "no-training");
     }
 }

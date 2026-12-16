@@ -839,8 +839,16 @@ The `LspTool` provides code intelligence by communicating with a Language Server
 |---|---|
 | `hover` | Get type information and documentation for the symbol at a position |
 | `definition` | Find where a symbol is defined |
+| `type_definition` | Find the type definition of a symbol |
+| `implementation` | Find implementations of a symbol or interface |
 | `references` | Find all references to a symbol |
 | `symbols` | List all symbols (functions, classes, variables) in the file |
+| `workspace_symbol` | Search workspace symbols by query |
+| `completion` | List completion items at a position (capped at 50 rows) |
+| `rename` | Return a rename workspace-edit preview without writing files |
+| `prepare_call_hierarchy` | List prepared call-hierarchy items at a position |
+| `incoming_calls` | List callers of the symbol at a position |
+| `outgoing_calls` | List callees of the symbol at a position |
 | `diagnostics` | Get errors and warnings reported by the language server |
 
 ### Input schema
@@ -850,36 +858,38 @@ The `LspTool` provides code intelligence by communicating with a Language Server
   "action": "hover",
   "file": "src/main.rs",
   "line": 42,
-  "column": 15
+  "column": 15,
+  "new_name": "optional for rename",
+  "query": "optional for workspace_symbol"
 }
 ```
 
 - `action` — required, one of the operations above
 - `file` — required, absolute or working-directory-relative path
-- `line` — 1-based line number (required for `hover`, `definition`, `references`)
-- `column` — 1-based column number (required for `hover`, `definition`, `references`)
+- `line` — 1-based line number (required for position-based actions)
+- `column` — 1-based column number (required for position-based actions)
+- `new_name` — new symbol name, required for `rename`
+- `query` — workspace symbol query for `workspace_symbol` (empty lists all)
 
-The `symbols` and `diagnostics` actions only require `action` and `file`.
+The `symbols`, `workspace_symbol` and `diagnostics` actions only require `action` and `file` (plus `query` for `workspace_symbol`). Edit tools refresh an already-running server after writes; `rename` is a preview only.
 
 ### Configuration
 
-LSP servers must be configured in `settings.json`:
+LSP servers can be configured in `settings.json`. Built-in defaults are seeded for extensions that have no configured server:
 
 ```json
 {
   "lsp_servers": [
     {
-      "language": "rust",
+      "name": "rust-analyzer",
       "command": "rust-analyzer",
-      "args": []
-    },
-    {
-      "language": "typescript",
-      "command": "typescript-language-server",
-      "args": ["--stdio"]
+      "args": [],
+      "file_patterns": ["*.rs"],
+      "extension_to_language": { ".rs": "rust" },
+      "root_markers": ["Cargo.toml", "Cargo.lock"]
     }
   ]
 }
 ```
 
-If no LSP server is configured for the file's language, the tool returns an informative error. Path resolution is relative to the current working directory.
+A configured server overrides a default for the same extension. If no server is available for the file type, the tool returns an informative message. Path resolution is relative to the current working directory.

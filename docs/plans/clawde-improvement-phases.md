@@ -189,10 +189,40 @@ Third slice (landed):
   startup, on provider rebuilds, after completed turns, and when `/stats`
   opens, so the render path never reads `free-usage.json` per frame.
 
+Fourth slice (landed):
+
+- `FreeUpstream` carries `training_policy` (`no-training`,
+  `free-tier-trains`, `configurable`, `local`), `privacy_source` (official
+  terms URL) and `privacy_verified` (ISO date) for all 9 catalog rows, with a
+  catalog test that requires an HTTPS source and a dated check and locks the
+  current policy assignment (checked 2026-12-15).
+- Opt-in `providers.free.options.routing.privacy_filter` (`off` default,
+  `no-training`) is a hard filter in every free route plan, including strict,
+  pinned, presets and task preferences, and runs before dispatch and the
+  capability gate. Gateway requests can add `X-Clawde-Privacy: no-training`;
+  the hint can tighten a configured filter but cannot turn it off. Invalid
+  header values return 400 before dispatch.
+- An all-excluded plan returns a reason naming each excluded upstream and its
+  policy, and exhaustion suggestions pick only from allowed upstreams. The
+  policy is shown in the TUI `/model` picker, Alt+J/K free-model popup,
+  `/ctx-viz`, CLI `/status`, and gateway `/status` (`free_upstreams`,
+  `privacy_filters`, with source and verified date).
+
+Audit fixes (landed):
+
+- Gateway overflow compaction now carries the active request's `strict_route`
+  and `routing_hints` into the summariser request, so `X-Clawde-Strict` and
+  `X-Clawde-Privacy: no-training` survive compaction.
+- Streaming hedging selects only upstreams that pass the same hard gates as
+  the plan (disabled list, effective privacy filter, request capabilities and
+  context budget) and sends the hedge target's planned model; when the hedge
+  wins, attribution and usage switch to the hedge upstream.
+- Free usage ledger recording now holds the cross-process file lock across the
+  read-modify-write, so concurrent processes cannot lose an update.
+
 Next items:
 
-1. Privacy/training-policy metadata with verified dates and an opt-in filter.
-2. Scoped virtual keys with rolling request/token caps and model allowlists.
+1. Scoped virtual keys with rolling request/token caps and model allowlists.
 
 ## Phase 5 — Donor merges from OpenCodeRust and IronCode
 
@@ -217,13 +247,30 @@ First slice (landed):
   tracked file, drains matching batches before each turn, and keeps mtime
   polling as the fallback when the watcher cannot start.
 
+Second slice (landed):
+
+- `core::lsp` adds `type_definition`, `implementation`, `completion`,
+  `workspace_symbol`, `rename`, `prepare_call_hierarchy`, `incoming_calls` and
+  `outgoing_calls`, with LocationLink, CompletionList and call-hierarchy
+  response shaping and 1-based positions at the public API edge.
+- `LspManager::touch_file(path, wait)` re-reads an edited file and sends
+  `didOpen`/`didChange` to an already-running server (tracking document
+  versions) without spawning one. `FileEditTool` and `ApplyPatchTool` touch
+  successful writes; `diagnostics` waits briefly for `publishDiagnostics`.
+- `seed_with_defaults` uses a built-in table adapted from IronCode (36 entries
+  with extensions, commands, args and root markers; primary servers first,
+  duplicate-extension entries skipped when an earlier server covers them),
+  plus exact file-name routing for `Dockerfile`.
+- `LspTool` exposes the new actions with `new_name` and `query` inputs. Donor
+  MIT attribution for OpenCodeRust and IronCode is in the repository `NOTICE`
+  and the `core::lsp` / `lsp_tool` headers.
+
 Remaining ordered items from `docs/plans/merge-opencode-rust-and-ironcode.md`:
 
-1. LSP extra methods and IronCode server table.
-2. `web_fetch` Markdown extraction with size cap and image attachment.
-3. `ignore`/`globset` grep and glob walkers.
-4. BM25 code index behind a feature gate.
-5. Prompt templates, per-model sampling and caching boundary handling.
+1. `web_fetch` Markdown extraction with size cap and image attachment.
+2. `ignore`/`globset` grep and glob walkers.
+3. BM25 code index behind a feature gate.
+4. Prompt templates, per-model sampling and caching boundary handling.
 
 Every direct donor port keeps the MIT notice and rewrites donor `unwrap`/`expect`
 paths to `Result`. The `apply_patch` header support was written from the format

@@ -82,9 +82,30 @@ Model strings map onto Clawde's existing routing:
 - `free/<upstream>` (e.g. `free/groq`) — pin to one upstream family.
 - `<upstream>/<model>` (e.g. `groq/gpt-oss-120b`) — pinned dispatch to a
   specific upstream + model.
+- `free/fast` — order upstreams by observed time-to-first-token and latency.
+- `free/quality` — keep catalog priority order, ignoring task auto-pick.
+- `free/spread` — order by fewest recorded dispatches first.
 - `<provider>/<model>` for direct providers (e.g. `anthropic/claude-haiku-4-5`)
   when that provider has credentials.
 - Unknown names → `404 model_not_found`.
+
+### Routing hints
+
+Both `POST /v1/chat/completions` (relay and agent mode) and `POST /v1/responses`
+accept optional headers that steer free-mode routing without naming an upstream
+or changing settings. Invalid values return `400 invalid_request_error` before
+any provider call.
+
+| Header | Values | Effect |
+|---|---|---|
+| `X-Clawde-Session-Id` | Opaque string, 1–128 characters | For `free/auto`, prefer the upstream and model that last succeeded for this session id. The id wins over the first-user-message fallback, so different prompts in one session stay on the same model. The router keeps only a hash in memory; the id is never persisted. |
+| `X-Clawde-Workload` | `planning`, `coding`, `review`, `debug`, `vision`, `general` | Replaces keyword task classification for `free/auto` ordering. `planning` uses the planning preference order, `coding` code generation, `review` and `debug` reasoning. `vision` leaves routing to the image capability gate and `general` keeps the normal keyword classifier. |
+| `X-Clawde-Strict` | Boolean: `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` | Use only the exact pinned free model (`free/<upstream>/<model>` or `<upstream>/<model>`): no fallback to other upstreams and no cross-upstream rate-limit recovery. Same-upstream retries stay. Requires a pinned free model; other free models return `400`. A direct provider already has one route, so the header has no effect there. |
+| `X-Clawde-Privacy` | `no-training` | Apply the hard no-training filter for this request: skip every free upstream whose free tier trains on requests or depends on a configurable account setting, even if no filter is set in `settings.json`. The request hint can tighten the configured filter but can never turn it off. Excluded upstreams never receive a request; a pinned request falls through to an allowed upstream unless `X-Clawde-Strict` is also set. |
+
+These headers are hints: capability, liveness, cooldown and quota gates still
+apply. Sticky session affinity only affects `free/auto`; pinned, family and
+preset routes keep their own ordering.
 
 ## Authentication
 
@@ -248,6 +269,18 @@ working directory.
 | `deny` | Nothing executes; every call short-circuits to a permission-denied tool error (relay-only posture) |
 
 ## Observability
+
+### Status snapshot
+
+`GET /status` (auth-gated) returns the key-ring summary plus readiness
+sections: `key_health`, `cooldowns`, `capacity`, `success_rates`,
+`last_failures`, `free_usage` and `active_streams`. It also returns:
+
+- `free_upstreams`: every `FREE_CATALOG` row with `id`, `title`,
+  `training_policy` (`no-training`, `free-tier-trains`, `configurable`, or
+  `local`), `source` (official terms URL) and `verified` (ISO date).
+- `privacy_filters`: active filters reported by registered providers, each
+  `{provider, filter}`. An empty array means no filter is active.
 
 ### Prometheus metrics
 

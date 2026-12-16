@@ -485,10 +485,12 @@ impl KeyRotatingProvider {
                             _ => None,
                         };
 
-                        let final_cooldown = retry_from_error.unwrap_or_else(|| {
-                            let extracted = estimate_cooldown(None, msg, body_from_error);
-                            extracted.or_secs(cooldown)
-                        });
+                        let final_cooldown = crate::time_extract::clamp_retry_after_secs(
+                            retry_from_error.unwrap_or_else(|| {
+                                let extracted = estimate_cooldown(None, msg, body_from_error);
+                                extracted.or_secs(cooldown)
+                            }),
+                        );
 
                         // Scope the cooldown: on per-model providers a rate
                         // limit only benches this key for the model it was hit
@@ -949,6 +951,7 @@ mod tests {
             effort_level: None,
             provider_options: serde_json::Value::Null,
             strict_route: false,
+            routing_hints: Default::default(),
         }
     }
 

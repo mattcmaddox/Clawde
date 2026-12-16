@@ -294,6 +294,64 @@ Upstream ids must match the free catalog (e.g. `groq`, `cerebras`,
 OpenCode Zen is not a free upstream — its free models are OpenCode-only; see
 the Console harness section above.
 
+### Privacy and training policy
+
+Each `FreeUpstream` in `FREE_CATALOG` records `training_policy`,
+`privacy_source` (official terms, privacy or data-use page) and
+`privacy_verified` (ISO date). All rows below were checked on **2026-12-15**:
+
+| Upstream | Policy | Verified | Source |
+|---|---|---|---|
+| `github-copilot` | `configurable` | 2026-12-15 | <https://docs.github.com/en/copilot/how-tos/manage-your-account/manage-policies> |
+| `poolside` | `configurable` | 2026-12-15 | <https://poolside.ai/legal/eula> |
+| `nvidia` | `free-tier-trains` | 2026-12-15 | <https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf> |
+| `google` | `free-tier-trains` | 2026-12-15 | <https://ai.google.dev/gemini-api/terms> |
+| `cloudflare` | `no-training` | 2026-12-15 | <https://developers.cloudflare.com/workers-ai/platform/data-usage/> |
+| `groq` | `no-training` | 2026-12-15 | <https://console.groq.com/docs/legal/services-agreement> |
+| `cline` | `free-tier-trains` | 2026-12-15 | <https://docs.cline.bot/getting-started/free-models> |
+| `zai` | `no-training` | 2026-12-15 | <https://docs.z.ai/legal-agreement/terms-of-use> |
+| `openrouter` | `configurable` | 2026-12-15 | <https://openrouter.ai/docs/guides/privacy/provider-logging> |
+
+`no-training` means the provider states it does not train on API prompts or
+responses (normal safety, abuse and troubleshooting exceptions may apply).
+`free-tier-trains` means the free tier may use prompts or responses for
+model training or improvement. `configurable` means training depends on an
+account or provider setting, so it is not guaranteed off by default. Google's
+unpaid Gemini terms train on content, but EEA/CH/UK users get the paid terms,
+so the catalog keeps the conservative `free-tier-trains` label.
+
+Opt in to a hard filter under `providers.free.options.routing.privacy_filter`:
+
+```json
+{
+  "providers": {
+    "free": {
+      "options": {
+        "routing": {
+          "privacy_filter": "no-training"
+        }
+      }
+    }
+  }
+}
+```
+
+`off` is the default. `no-training` removes every upstream whose policy is not
+`no-training` or `local` from every route (auto, pinned, presets, task
+preferences and strict), before dispatch and before capability gating. An
+excluded upstream never receives a request. If every enabled upstream is
+excluded, the failure names each excluded upstream and its policy. Pinned
+requests carry an explicit model; with the filter on, a pin to an excluded
+upstream falls through to an allowed upstream unless strict is set, in which
+case it fails without dispatch. Gateway callers can add
+`X-Clawde-Privacy: no-training` per request; the request hint can tighten the
+configured filter but cannot turn it off.
+
+The free `/model` picker, Alt+J/K free-model popup, `/ctx-viz` detail lines,
+`/status` configuration and privacy list, and gateway `/status`
+(`free_upstreams`, `privacy_filters`) show the policy; `/status` also prints
+the verification date and gateway `/status` includes the source URL.
+
 ### Router behaviour (audit spec Phase 2)
 
 Beyond choosing a strategy, the smart router applies a few automatic guards and

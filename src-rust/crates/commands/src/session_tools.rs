@@ -164,13 +164,14 @@ impl SlashCommand for StatsCommand {
         "Show token usage and cost statistics"
     }
     fn help(&self) -> &str {
-        "Usage: /stats\n\n\
+        "Usage: /stats [--json]\n\n\
          Shows detailed token usage and cost breakdown for the current session,\n\
          including cache creation/read token counts, turn counts, and session duration.\n\
+         Use --json for machine-readable output including the lifetime free usage ledger.\n\
          Use /usage for quota and account info. Use /cost for a quick cost summary."
     }
 
-    async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
+    async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {
         let input = ctx.cost_tracker.input_tokens();
         let output = ctx.cost_tracker.output_tokens();
         let cache_creation = ctx.cost_tracker.cache_creation_tokens();
@@ -198,6 +199,33 @@ impl SlashCommand for StatsCommand {
             .map(|m| m.get_tool_use_blocks().len())
             .sum();
 
+        let free_usage = clawde_api::providers::free::free_usage_snapshot();
+
+        if args.trim() == "--json" {
+            let payload = serde_json::json!({
+                "session_id": ctx.session_id,
+                "model": model,
+                "conversation": {
+                    "user_turns": user_turns,
+                    "assistant_turns": assistant_turns,
+                    "tool_calls": tool_calls,
+                },
+                "tokens": {
+                    "input": input,
+                    "output": output,
+                    "cache_creation": cache_creation,
+                    "cache_read": cache_read,
+                    "total": total,
+                },
+                "estimated_cost_usd": cost,
+                "free_usage": free_usage,
+            });
+            return CommandResult::Message(
+                serde_json::to_string_pretty(&payload)
+                    .unwrap_or_else(|_| "{\"error\":\"failed to serialise stats\"}".to_string()),
+            );
+        }
+
         // Cost breakdown note: cache-read tokens are cheaper than input, and
         // cache-creation tokens are slightly more expensive. Provide a note if
         // caching is active.
@@ -206,6 +234,31 @@ impl SlashCommand for StatsCommand {
                 "\n  (Cache write: {:>10}    Cache read: {:>10})",
                 cache_creation, cache_read
             )
+        } else {
+            String::new()
+        };
+
+        let free_section = if free_usage.totals.requests > 0 {
+            let mut section = format!(
+                "\n\nFree mode (lifetime):\n\
+                 \x20 Requests:     {requests:>10}\n\
+                 \x20 Tokens:       {tokens:>10}\n\
+                 \x20 Saved:        {saved:>10} vs {baseline} list price",
+                requests = free_usage.totals.requests,
+                tokens = free_usage.totals.total_tokens,
+                saved = format!("${:.4}", free_usage.estimated_savings_usd),
+                baseline = free_usage.baseline.model,
+            );
+            for (upstream, row) in &free_usage.upstreams {
+                if row.requests == 0 {
+                    continue;
+                }
+                section.push_str(&format!(
+                    "\n  {upstream:<16} {:>6} req  {:>10} tokens  ${:.4}",
+                    row.requests, row.total_tokens, row.estimated_savings_usd
+                ));
+            }
+            section
         } else {
             String::new()
         };
@@ -225,7 +278,7 @@ impl SlashCommand for StatsCommand {
                Output:         {output:>10}\n\
                Total:          {total:>10}{cache_note}\n\
              \n\
-             Estimated cost:   ${cost:.4}\n\
+             Estimated cost:   ${cost:.4}{free_section}\n\
              \n\
              Use /usage for quota info · /cost for quick cost · /extra-usage for per-call breakdown",
             model = model,
@@ -237,6 +290,7 @@ impl SlashCommand for StatsCommand {
             total = total,
             cache_note = cache_note,
             cost = cost,
+            free_section = free_section,
         ))
     }
 }
@@ -389,6 +443,7 @@ impl SlashCommand for RenameCommand {
             effort_level: ctx.effort,
             provider_options: serde_json::Value::Object(Default::default()),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         match provider.create_message(request).await {
@@ -622,6 +677,7 @@ impl SlashCommand for SummaryCommand {
             effort_level: ctx.effort,
             provider_options: serde_json::Value::Object(Default::default()),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         match provider.create_message(request).await {

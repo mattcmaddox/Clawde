@@ -10,7 +10,7 @@
 
 use clawde_core::types::{ContentBlock, MessageContent, Role};
 
-use crate::provider_types::ProviderRequest;
+use crate::provider_types::{ProviderRequest, WorkloadHint};
 
 /// High-level task categories the router routes on (audit spec §8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,13 +70,39 @@ impl TaskType {
     }
 }
 
+impl WorkloadHint {
+    /// Task forced by this hint, or `None` to keep the keyword classifier.
+    ///
+    /// `review` and `debug` both route as reasoning work: the task table has
+    /// one analysis category, and both benefit from the same strong-reasoner
+    /// preference order. `vision` is left to the image capability gate, and
+    /// `general` leaves keyword classification in charge.
+    pub fn task_type(self) -> Option<TaskType> {
+        match self {
+            WorkloadHint::Planning => Some(TaskType::Planning),
+            WorkloadHint::Coding => Some(TaskType::CodeGeneration),
+            WorkloadHint::Review | WorkloadHint::Debug => Some(TaskType::Reasoning),
+            WorkloadHint::Vision | WorkloadHint::General => None,
+        }
+    }
+}
+
 /// Classify a request into a [`TaskType`] (audit spec §8.3 layered strategy):
 ///
-/// 1. A tool-loop continuation (the trigger is a `ToolResult`) → `CodeEdit`:
+/// 1. An explicit caller workload hint (`routing_hints.workload`) wins when it
+///    maps to a task; `vision` and `general` keep the normal rules.
+/// 2. A tool-loop continuation (the trigger is a `ToolResult`) → `CodeEdit`:
 ///    the agent is iterating on work, not starting something new.
-/// 2. Keyword rules over the latest user text, most specific first.
-/// 3. Default → `CodeGeneration`.
+/// 3. Keyword rules over the latest user text, most specific first.
+/// 4. Default → `CodeGeneration`.
 pub fn classify_request(request: &ProviderRequest) -> TaskType {
+    if let Some(task) = request
+        .routing_hints
+        .workload
+        .and_then(WorkloadHint::task_type)
+    {
+        return task;
+    }
     if last_user_message_is_tool_result(request) {
         return TaskType::CodeEdit;
     }
@@ -176,21 +202,21 @@ pub fn classify_text(text: &str) -> TaskType {
 /// catalog order so nothing is skipped). Ids must match `FREE_CATALOG`.
 pub fn task_preference_ids(task: TaskType) -> &'static [&'static str] {
     match task {
-        // Strong coders first (OpenRouter's DeepSeek, Cerebras' coding
-        // specialist, Hugging Face's 70B), then the fast generalists.
-        TaskType::CodeGeneration => &["openrouter", "cerebras", "poolside", "groq", "cline"],
+        // Strong coders first (OpenRouter's free pool, Poolside's coding
+        // specialist), then the fast generalists.
+        TaskType::CodeGeneration => &["openrouter", "poolside", "groq", "cline"],
         // Fast, instruction-following models for iterating on existing code.
-        TaskType::CodeEdit => &["groq", "cerebras", "cloudflare", "poolside", "nvidia"],
+        TaskType::CodeEdit => &["groq", "cloudflare", "poolside", "nvidia"],
         // Strong reasoning first (Gemini), then the 70B-class fast models.
         TaskType::Reasoning => &["google", "groq", "nvidia", "openrouter", "zai"],
         // Design-before-implementation: comprehensive, structured output.
         TaskType::Planning => &["google", "groq", "openrouter", "cline", "zai"],
         // Fastest, cheapest tokens — a check needs speed, not depth.
-        TaskType::Verification => &["groq", "cloudflare", "zai", "cerebras"],
+        TaskType::Verification => &["groq", "cloudflare", "zai"],
         // Cheapest available — a typo fix shouldn't burn a strong model.
         TaskType::SimpleEdit => &["zai", "nvidia"],
         // Tool-calling only: any capable upstream, fast ones first.
-        TaskType::Search => &["cloudflare", "groq", "openrouter", "cerebras"],
+        TaskType::Search => &["cloudflare", "groq", "openrouter"],
     }
 }
 
@@ -257,6 +283,33 @@ mod tests {
             effort_level: None,
             provider_options: serde_json::Value::Null,
             strict_route: false,
+            routing_hints: Default::default(),
+        }
+    }
+
+    #[test]
+    fn workload_hint_replaces_keyword_classification() {
+        let mut request = req("hello there");
+        assert_eq!(classify_request(&request), TaskType::CodeGeneration);
+
+        request.routing_hints.workload = Some(WorkloadHint::Planning);
+        assert_eq!(classify_request(&request), TaskType::Planning);
+
+        request.routing_hints.workload = Some(WorkloadHint::Coding);
+        assert_eq!(classify_request(&request), TaskType::CodeGeneration);
+
+        request.routing_hints.workload = Some(WorkloadHint::Review);
+        assert_eq!(classify_request(&request), TaskType::Reasoning);
+
+        request.routing_hints.workload = Some(WorkloadHint::Debug);
+        assert_eq!(classify_request(&request), TaskType::Reasoning);
+
+        // `vision` and `general` keep the keyword rules: the message text
+        // asks for a plan, so both must still classify as Planning.
+        let mut planning_text = req("design the schema for the new tables");
+        for hint in [WorkloadHint::Vision, WorkloadHint::General] {
+            planning_text.routing_hints.workload = Some(hint);
+            assert_eq!(classify_request(&planning_text), TaskType::Planning);
         }
     }
 

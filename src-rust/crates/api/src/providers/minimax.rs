@@ -497,6 +497,7 @@ mod tests {
             effort_level: None,
             provider_options: serde_json::json!({}),
             strict_route: false,
+            routing_hints: Default::default(),
         }
     }
 

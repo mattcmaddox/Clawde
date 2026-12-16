@@ -35,26 +35,69 @@ struct Hunk {
     lines: Vec<(char, String)>,
 }
 
+/// What a file section does to its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilePatchKind {
+    Update,
+    Add,
+    Delete,
+    Move { to: String },
+}
+
+enum PendingChange {
+    Write {
+        path: std::path::PathBuf,
+        original_bytes: Vec<u8>,
+        new_content: String,
+    },
+    Delete {
+        path: std::path::PathBuf,
+        original_bytes: Vec<u8>,
+    },
+}
+
 /// All hunks for a single file.
 #[derive(Debug)]
 struct FilePatch {
-    /// Target path (from `+++ b/<path>` or `+++ <path>`).
+    /// Target path (from `+++ b/<path>` or `*** <Action> File: <path>`).
     path: String,
+    kind: FilePatchKind,
     hunks: Vec<Hunk>,
 }
 
 // ---------------------------------------------------------------------------
-// Unified diff parser
+// Patch parsers
 // ---------------------------------------------------------------------------
+
+/// Parse either a unified diff or the `*** Begin Patch` header format.
+fn parse_patch(patch: &str) -> Result<Vec<FilePatch>, String> {
+    let is_header_format = patch.lines().any(|line| {
+        line == "*** Begin Patch"
+            || line.starts_with("*** Add File: ")
+            || line.starts_with("*** Update File: ")
+            || line.starts_with("*** Delete File: ")
+    });
+    if is_header_format {
+        parse_header_patch(patch)
+    } else {
+        parse_unified_diff(patch)
+    }
+}
+
+fn strip_diff_prefix(raw: &str, prefix: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix(prefix).unwrap_or(trimmed).to_string()
+}
 
 /// Parse a unified diff string into a list of `FilePatch` objects.
 fn parse_unified_diff(patch: &str) -> Result<Vec<FilePatch>, String> {
     let mut file_patches: Vec<FilePatch> = Vec::new();
     let mut current_file: Option<FilePatch> = None;
     let mut current_hunk: Option<Hunk> = None;
+    let mut old_path: Option<String> = None;
 
     for line in patch.lines() {
-        if line.starts_with("--- ") {
+        if let Some(raw) = line.strip_prefix("--- ") {
             // Start of a new file section; finalise previous hunk/file.
             if let Some(h) = current_hunk.take() {
                 if let Some(ref mut f) = current_file {
@@ -64,15 +107,34 @@ fn parse_unified_diff(patch: &str) -> Result<Vec<FilePatch>, String> {
             if let Some(f) = current_file.take() {
                 file_patches.push(f);
             }
-            // Don't extract the path here — we do it from the +++ line.
+            let raw = raw.trim();
+            old_path = Some(if raw == "/dev/null" {
+                "/dev/null".to_string()
+            } else {
+                strip_diff_prefix(raw, "a/")
+            });
         } else if let Some(raw) = line.strip_prefix("+++ ") {
             // Extract target path, stripping the "b/" prefix if present.
-            let path = raw.trim_start_matches("b/").trim().to_string();
+            let raw = raw.trim();
+            let target_is_null = raw == "/dev/null";
+            let path = if target_is_null {
+                old_path.clone().unwrap_or_default()
+            } else {
+                strip_diff_prefix(raw, "b/")
+            };
+            let kind = if old_path.as_deref() == Some("/dev/null") && !target_is_null {
+                FilePatchKind::Add
+            } else if target_is_null {
+                FilePatchKind::Delete
+            } else {
+                FilePatchKind::Update
+            };
             current_file = Some(FilePatch {
                 path,
+                kind,
                 hunks: Vec::new(),
             });
-        } else if line.starts_with("@@ ") {
+        } else if line.starts_with("@@") {
             // Finalise the previous hunk.
             if let Some(h) = current_hunk.take() {
                 if let Some(ref mut f) = current_file {
@@ -112,18 +174,169 @@ fn parse_unified_diff(patch: &str) -> Result<Vec<FilePatch>, String> {
     Ok(file_patches)
 }
 
+fn push_current_hunk(current_hunk: &mut Option<Hunk>, current_file: &mut Option<FilePatch>) {
+    if let Some(h) = current_hunk.take() {
+        if let Some(ref mut f) = current_file {
+            f.hunks.push(h);
+        }
+    }
+}
+
+/// Parse the header format:
+///
+/// ```text
+/// *** Begin Patch
+/// *** Add File: path
+/// +line
+/// *** Update File: path
+/// @@
+/// -old
+/// +new
+/// *** Move to: other
+/// *** Delete File: path
+/// *** End Patch
+/// ```
+fn parse_header_patch(patch: &str) -> Result<Vec<FilePatch>, String> {
+    let mut file_patches: Vec<FilePatch> = Vec::new();
+    let mut current_file: Option<FilePatch> = None;
+    let mut current_hunk: Option<Hunk> = None;
+    let mut add_lines: Vec<String> = Vec::new();
+
+    for line in patch.lines() {
+        if line == "*** Begin Patch" || line == "*** End Patch" {
+            continue;
+        }
+        if let Some(raw) = line.strip_prefix("*** Add File: ") {
+            push_current_hunk(&mut current_hunk, &mut current_file);
+            if let Some(mut f) = current_file.take() {
+                flush_add_lines(&mut f, &mut add_lines);
+                file_patches.push(f);
+            }
+            current_file = Some(FilePatch {
+                path: raw.trim().to_string(),
+                kind: FilePatchKind::Add,
+                hunks: Vec::new(),
+            });
+        } else if let Some(raw) = line.strip_prefix("*** Delete File: ") {
+            push_current_hunk(&mut current_hunk, &mut current_file);
+            if let Some(mut f) = current_file.take() {
+                flush_add_lines(&mut f, &mut add_lines);
+                file_patches.push(f);
+            }
+            current_file = Some(FilePatch {
+                path: raw.trim().to_string(),
+                kind: FilePatchKind::Delete,
+                hunks: Vec::new(),
+            });
+        } else if let Some(raw) = line.strip_prefix("*** Update File: ") {
+            push_current_hunk(&mut current_hunk, &mut current_file);
+            if let Some(mut f) = current_file.take() {
+                flush_add_lines(&mut f, &mut add_lines);
+                file_patches.push(f);
+            }
+            current_file = Some(FilePatch {
+                path: raw.trim().to_string(),
+                kind: FilePatchKind::Update,
+                hunks: Vec::new(),
+            });
+        } else if let Some(raw) = line.strip_prefix("*** Move to: ") {
+            let Some(f) = current_file.as_mut() else {
+                return Err("*** Move to: without an Update File header".to_string());
+            };
+            if f.kind != FilePatchKind::Update {
+                return Err("*** Move to: is only valid after Update File".to_string());
+            }
+            f.kind = FilePatchKind::Move {
+                to: raw.trim().to_string(),
+            };
+        } else if line == "*** End of File" {
+            continue;
+        } else if line.starts_with("@@") {
+            let is_patch_file = current_file.as_ref().is_some_and(|f| {
+                matches!(&f.kind, FilePatchKind::Update | FilePatchKind::Move { .. })
+            });
+            if !is_patch_file {
+                return Err(format!("Unexpected hunk header: {}", line));
+            }
+            push_current_hunk(&mut current_hunk, &mut current_file);
+            current_hunk = Some(Hunk {
+                orig_start: parse_hunk_header(line)?,
+                lines: Vec::new(),
+            });
+        } else if let Some(f) = current_file.as_mut() {
+            match &f.kind {
+                FilePatchKind::Add => {
+                    if let Some(rest) = line.strip_prefix('+') {
+                        add_lines.push(rest.to_string());
+                    } else if !line.trim().is_empty() {
+                        return Err(format!("Add File line must start with '+': {}", line));
+                    }
+                }
+                FilePatchKind::Delete => {
+                    if !line.trim().is_empty() {
+                        return Err(format!("Delete File has unexpected body line: {}", line));
+                    }
+                }
+                FilePatchKind::Update | FilePatchKind::Move { .. } => {
+                    if let Some(ref mut hunk) = current_hunk {
+                        if let Some(rest) = line.strip_prefix('+') {
+                            hunk.lines.push(('+', rest.to_string()));
+                        } else if let Some(rest) = line.strip_prefix('-') {
+                            hunk.lines.push(('-', rest.to_string()));
+                        } else if let Some(rest) = line.strip_prefix(' ') {
+                            hunk.lines.push((' ', rest.to_string()));
+                        } else if line.starts_with('\\') {
+                            // Ignore no-newline markers.
+                        } else if line.trim().is_empty() {
+                            hunk.lines.push((' ', String::new()));
+                        }
+                    } else if !line.trim().is_empty() {
+                        return Err(format!("Unexpected hunk line: {}", line));
+                    }
+                }
+            }
+        } else if !line.trim().is_empty() {
+            return Err(format!("Patch line before a file header: {}", line));
+        }
+    }
+
+    push_current_hunk(&mut current_hunk, &mut current_file);
+    if let Some(mut f) = current_file.take() {
+        flush_add_lines(&mut f, &mut add_lines);
+        file_patches.push(f);
+    }
+    Ok(file_patches)
+}
+
+fn flush_add_lines(file: &mut FilePatch, add_lines: &mut Vec<String>) {
+    if file.kind == FilePatchKind::Add && !add_lines.is_empty() {
+        file.hunks.push(Hunk {
+            orig_start: 0,
+            lines: add_lines.drain(..).map(|line| ('+', line)).collect(),
+        });
+    }
+}
+
 /// Extract the original-file start line (1-based in the header, converted to
-/// 0-based internally) from a `@@ -l,s +l,s @@` header line.
+/// 0-based internally) from a `@@ -l,s +l,s @@` header line. A bare `@@` or
+/// context-only header searches from the start of the file.
 fn parse_hunk_header(line: &str) -> Result<usize, String> {
+    if line == "@@" {
+        return Ok(0);
+    }
     // Format: "@@ -orig_start[,orig_count] +new_start[,new_count] @@"
     let after_at = line
         .strip_prefix("@@ ")
         .ok_or_else(|| format!("Invalid hunk header: {}", line))?;
 
-    let minus_part = after_at
+    let Some(minus_part) = after_at
         .split_whitespace()
         .next()
-        .ok_or_else(|| format!("Malformed hunk header (no -part): {}", line))?;
+        .filter(|part| part.starts_with('-'))
+    else {
+        // Context-only header (e.g. `@@ fn main()`) — scan from the top.
+        return Ok(0);
+    };
 
     // minus_part is like "-12,5" or "-12"
     let digits = minus_part
@@ -250,9 +463,10 @@ impl Tool for ApplyPatchTool {
     }
 
     fn description(&self) -> &str {
-        "Apply a unified diff patch to files. The patch must be in standard unified \
-         diff format (as produced by `git diff` or `diff -u`). Set dry_run=true to \
-         validate the patch without writing any changes."
+        "Apply a patch to files. Supports standard unified diff format (as produced \
+         by `git diff` or `diff -u`) and `*** Begin Patch` headers for add, update, \
+         move and delete. Set dry_run=true to validate the patch without writing \
+         any changes."
     }
 
     fn permission_level(&self) -> PermissionLevel {
@@ -286,15 +500,15 @@ impl Tool for ApplyPatchTool {
             return ToolResult::error("patch must not be empty".to_string());
         }
 
-        // Parse the unified diff.
-        let file_patches = match parse_unified_diff(&params.patch) {
+        // Parse the unified diff or header-format patch.
+        let file_patches = match parse_patch(&params.patch) {
             Ok(fp) => fp,
             Err(e) => return ToolResult::error(format!("Failed to parse patch: {}", e)),
         };
 
         if file_patches.is_empty() {
             return ToolResult::error(
-                "No file diffs found in patch (expected --- / +++ headers)".to_string(),
+                "No file diffs found in patch (expected --- / +++ or *** File headers)".to_string(),
             );
         }
 
@@ -316,81 +530,165 @@ impl Tool for ApplyPatchTool {
         let mut total_added: i64 = 0;
         let mut total_removed: i64 = 0;
         let mut file_summaries: Vec<Value> = Vec::new();
-        // (path, original, new_content) — built during validation, used for writes
-        let mut to_write: Vec<(std::path::PathBuf, Vec<u8>, String)> = Vec::new();
+        let mut changes: Vec<PendingChange> = Vec::new();
 
         for fp in &file_patches {
             let path = ctx.resolve_path(&fp.path);
             debug!(path = %path.display(), "ApplyPatch processing file");
 
-            // Read current content (or empty string for new files).
-            let original_content = if path.exists() {
+            let is_add = matches!(fp.kind, FilePatchKind::Add);
+            let is_delete = matches!(fp.kind, FilePatchKind::Delete);
+            let move_destination = match &fp.kind {
+                FilePatchKind::Move { to } => Some(ctx.resolve_path(to)),
+                _ => None,
+            };
+
+            if is_add && path.exists() {
+                return ToolResult::error(format!(
+                    "Add File target already exists: {}",
+                    path.display()
+                ));
+            }
+            if !is_add && !path.exists() {
+                return ToolResult::error(format!("File not found: {}", path.display()));
+            }
+            if let Some(destination) = &move_destination {
+                if destination != &path && destination.exists() {
+                    return ToolResult::error(format!(
+                        "Move destination already exists: {}",
+                        destination.display()
+                    ));
+                }
+            }
+
+            let original_content = if is_add {
+                String::new()
+            } else {
                 match tokio::fs::read_to_string(&path).await {
                     Ok(c) => c,
                     Err(e) => {
                         return ToolResult::error(format!("Cannot read {}: {}", path.display(), e))
                     }
                 }
-            } else {
-                String::new()
             };
-
-            // Detect the file's dominant line ending BEFORE editing so we can
-            // rejoin with it instead of collapsing everything to LF (#225).
-            // `str::lines()` strips both `\n` and `\r\n`, so a CRLF file would
-            // otherwise be silently rewritten to LF throughout.
-            let eol = crate::line_endings::LineEnding::detect(&original_content);
-
-            // Split into lines (line endings are re-applied on join below).
-            let mut lines: Vec<String> = original_content.lines().map(|l| l.to_string()).collect();
 
             let mut file_added: i64 = 0;
             let mut file_removed: i64 = 0;
+            let action = match &fp.kind {
+                FilePatchKind::Update => "update",
+                FilePatchKind::Add => "add",
+                FilePatchKind::Delete => "delete",
+                FilePatchKind::Move { .. } => "move",
+            };
 
-            // Apply hunks in order.
-            for (hunk_idx, hunk) in fp.hunks.iter().enumerate() {
-                let added = hunk.lines.iter().filter(|(c, _)| *c == '+').count() as i64;
-                let removed = hunk.lines.iter().filter(|(c, _)| *c == '-').count() as i64;
+            if is_delete {
+                file_removed = original_content.lines().count() as i64;
+                if !fp.hunks.is_empty() {
+                    return ToolResult::error(format!(
+                        "Delete File {} must not include hunks",
+                        fp.path
+                    ));
+                }
+            } else {
+                // Detect the file's dominant line ending BEFORE editing so we can
+                // rejoin with it instead of collapsing everything to LF (#225).
+                // `str::lines()` strips both `\n` and `\r\n`, so a CRLF file would
+                // otherwise be silently rewritten to LF throughout.
+                let eol = crate::line_endings::LineEnding::detect(&original_content);
+                let mut lines: Vec<String> =
+                    original_content.lines().map(|l| l.to_string()).collect();
 
-                lines = match apply_hunk(lines, hunk) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        return ToolResult::error(format!(
-                            "Failed to apply hunk {} in {}: {}",
-                            hunk_idx + 1,
-                            fp.path,
-                            e
-                        ));
+                // Apply hunks in order.
+                for (hunk_idx, hunk) in fp.hunks.iter().enumerate() {
+                    let added = hunk.lines.iter().filter(|(c, _)| *c == '+').count() as i64;
+                    let removed = hunk.lines.iter().filter(|(c, _)| *c == '-').count() as i64;
+
+                    lines = match apply_hunk(lines, hunk) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            return ToolResult::error(format!(
+                                "Failed to apply hunk {} in {}: {}",
+                                hunk_idx + 1,
+                                fp.path,
+                                e
+                            ));
+                        }
+                    };
+
+                    file_added += added;
+                    file_removed += removed;
+                }
+
+                let new_content = if lines.is_empty() {
+                    String::new()
+                } else {
+                    // Re-join with the file's original line ending; preserve a
+                    // trailing newline if the original had one.
+                    let mut s = lines.join(eol.as_str());
+                    if original_content.ends_with('\n') || original_content.is_empty() {
+                        s.push_str(eol.as_str());
                     }
+                    s
                 };
 
-                file_added += added;
-                file_removed += removed;
+                if let Some(destination) = &move_destination {
+                    let destination_original = if destination == &path {
+                        original_content.clone()
+                    } else if destination.exists() {
+                        match tokio::fs::read_to_string(destination).await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return ToolResult::error(format!(
+                                    "Cannot read {}: {}",
+                                    destination.display(),
+                                    e
+                                ))
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
+                    changes.push(PendingChange::Write {
+                        path: destination.clone(),
+                        original_bytes: destination_original.into_bytes(),
+                        new_content: new_content.clone(),
+                    });
+                    if destination != &path {
+                        changes.push(PendingChange::Delete {
+                            path: path.clone(),
+                            original_bytes: original_content.clone().into_bytes(),
+                        });
+                    }
+                } else {
+                    changes.push(PendingChange::Write {
+                        path: path.clone(),
+                        original_bytes: original_content.clone().into_bytes(),
+                        new_content,
+                    });
+                }
+            }
+
+            if is_delete {
+                changes.push(PendingChange::Delete {
+                    path: path.clone(),
+                    original_bytes: original_content.into_bytes(),
+                });
             }
 
             total_added += file_added;
             total_removed += file_removed;
 
-            let new_content = if lines.is_empty() {
-                String::new()
-            } else {
-                // Re-join with the file's original line ending; preserve a
-                // trailing newline if the original had one.
-                let mut s = lines.join(eol.as_str());
-                if original_content.ends_with('\n') || original_content.is_empty() {
-                    s.push_str(eol.as_str());
-                }
-                s
-            };
-
-            file_summaries.push(json!({
+            let mut summary = json!({
                 "path": fp.path,
+                "action": action,
                 "hunks": fp.hunks.len(),
                 "lines_added": file_added,
                 "lines_removed": file_removed,
-            }));
-
-            to_write.push((path, original_content.into_bytes(), new_content));
+            });
+            if let FilePatchKind::Move { to } = &fp.kind {
+                summary["moved_to"] = json!(to);
+            }
+            file_summaries.push(summary);
         }
 
         // ----------------------------------------------------------------
@@ -400,7 +698,7 @@ impl Tool for ApplyPatchTool {
         if params.dry_run {
             return ToolResult::success(format!(
                 "Dry run: patch would modify {} file(s) (+{} -{} lines).",
-                to_write.len(),
+                file_patches.len(),
                 total_added,
                 total_removed,
             ))
@@ -413,24 +711,67 @@ impl Tool for ApplyPatchTool {
         }
 
         // ----------------------------------------------------------------
-        // Write all modified files
+        // Apply all validated file changes
         // ----------------------------------------------------------------
 
-        for (path, original_bytes, new_content) in &to_write {
-            if let Err(e) = crate::write_atomic(path, new_content.as_bytes()).await {
-                return ToolResult::error(format!("Failed to write {}: {}", path.display(), e));
+        for change in &changes {
+            match change {
+                PendingChange::Write {
+                    path,
+                    original_bytes,
+                    new_content,
+                } => {
+                    if let Some(parent) = path.parent() {
+                        if !parent.exists() {
+                            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                                return ToolResult::error(format!(
+                                    "Failed to create directory {}: {}",
+                                    parent.display(),
+                                    e
+                                ));
+                            }
+                        }
+                    }
+                    if let Err(e) = crate::write_atomic(path, new_content.as_bytes()).await {
+                        return ToolResult::error(format!(
+                            "Failed to write {}: {}",
+                            path.display(),
+                            e
+                        ));
+                    }
+                    ctx.record_file_change(
+                        path.clone(),
+                        original_bytes,
+                        new_content.as_bytes(),
+                        self.name(),
+                    );
+                }
+                PendingChange::Delete {
+                    path,
+                    original_bytes,
+                } => {
+                    if let Err(e) = tokio::fs::remove_file(path).await {
+                        return ToolResult::error(format!(
+                            "Failed to delete {}: {}",
+                            path.display(),
+                            e
+                        ));
+                    }
+                    ctx.record_file_change(path.clone(), original_bytes, b"", self.name());
+                }
             }
-            ctx.record_file_change(
-                path.clone(),
-                original_bytes,
-                new_content.as_bytes(),
-                self.name(),
-            );
+        }
+
+        // Refresh any already-running language server for modified files.
+        for change in &changes {
+            if let PendingChange::Write { path, .. } = change {
+                crate::lsp_tool::touch_lsp_file(path).await;
+            }
         }
 
         ToolResult::success(format!(
             "Applied patch to {} file(s) (+{} -{} lines).",
-            to_write.len(),
+            file_patches.len(),
             total_added,
             total_removed,
         ))
@@ -563,5 +904,84 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains(".clawde-tmp-"));
         assert!(!tmp_left, "atomic write must not leave a temp file behind");
+    }
+
+    #[tokio::test]
+    async fn apply_patch_header_add_creates_nested_file_after_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::test_support::allow_all_context(dir.path().to_path_buf());
+        let patch =
+            "*** Begin Patch\n*** Add File: nested/new.txt\n+hello\n+world\n*** End Patch\n";
+
+        let dry = ApplyPatchTool
+            .execute(json!({ "patch": patch, "dry_run": true }), &ctx)
+            .await;
+        assert!(!dry.is_error, "dry run failed: {}", dry.content);
+        assert!(!dir.path().join("nested/new.txt").exists());
+
+        let res = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
+        assert!(!res.is_error, "add failed: {}", res.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("nested/new.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_patch_header_delete_removes_file_after_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let ctx = crate::test_support::allow_all_context(dir.path().to_path_buf());
+        let patch = "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n";
+
+        let dry = ApplyPatchTool
+            .execute(json!({ "patch": patch, "dry_run": true }), &ctx)
+            .await;
+        assert!(!dry.is_error, "dry run failed: {}", dry.content);
+        assert!(path.exists());
+
+        let res = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
+        assert!(!res.is_error, "delete failed: {}", res.content);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn apply_patch_header_move_updates_content_at_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("old.txt");
+        let new_path = dir.path().join("moved/new.txt");
+        std::fs::write(&old_path, "one\ntwo\n").unwrap();
+        let ctx = crate::test_support::allow_all_context(dir.path().to_path_buf());
+        let patch = "*** Begin Patch\n*** Update File: old.txt\n*** Move to: moved/new.txt\n@@\n one\n-two\n+TWO\n*** End Patch\n";
+
+        let res = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
+        assert!(!res.is_error, "move failed: {}", res.content);
+        assert!(!old_path.exists());
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), "one\nTWO\n");
+    }
+
+    #[tokio::test]
+    async fn apply_patch_unified_diff_add_and_delete_use_dev_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("added.txt");
+        let ctx = crate::test_support::allow_all_context(dir.path().to_path_buf());
+        let add = "--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n";
+        let res = ApplyPatchTool.execute(json!({ "patch": add }), &ctx).await;
+        assert!(!res.is_error, "unified add failed: {}", res.content);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\n");
+
+        let delete = "--- a/added.txt\n+++ /dev/null\n";
+        let res = ApplyPatchTool
+            .execute(json!({ "patch": delete }), &ctx)
+            .await;
+        assert!(!res.is_error, "unified delete failed: {}", res.content);
+        assert!(!path.exists());
     }
 }

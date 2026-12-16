@@ -217,6 +217,14 @@ pub fn classify_provider_error(err: &ProviderError) -> OrchestrationError {
             is_retryable: true, ..
         } => OrchestrationError::RateLimited,
         ProviderError::ServerError { .. } => OrchestrationError::Other,
+        // A preserved real 4xx rejection keeps its own class (and therefore
+        // its terminal handling); an exhaustion without one is retryable
+        // under the recovery budget, like a fully empty/flaky sweep.
+        ProviderError::Exhausted {
+            last_rejection: Some(inner),
+            ..
+        } => classify_provider_error(inner),
+        ProviderError::Exhausted { .. } => OrchestrationError::RateLimited,
         // Config/request-shape failures never fix themselves by retrying.
         ProviderError::ContextOverflow { .. }
         | ProviderError::ModelNotFound { .. }
@@ -251,6 +259,18 @@ pub fn rate_limit_backoff_secs(err: &ProviderError) -> Option<u64> {
             ..
         } => Some((*secs).min(MAX_RATE_LIMIT_BACKOFF_SECS)),
         ProviderError::RateLimited { .. } => Some(DEFAULT_RATE_LIMIT_BACKOFF_SECS),
+        ProviderError::Exhausted {
+            last_rejection: Some(_),
+            ..
+        } => None,
+        ProviderError::Exhausted {
+            retry_after_secs: Some(secs),
+            ..
+        } => Some((*secs).min(MAX_RATE_LIMIT_BACKOFF_SECS)),
+        ProviderError::Exhausted {
+            rate_limited: true, ..
+        } => Some(DEFAULT_RATE_LIMIT_BACKOFF_SECS),
+        ProviderError::Exhausted { .. } => None,
         _ => None,
     }
 }
@@ -824,6 +844,45 @@ mod tests {
     }
 
     // ---- rate_limit_backoff_secs ----------------------------------------
+
+    #[test]
+    fn exhausted_without_rejection_is_retryable_and_uses_soonest_wait() {
+        let err = ProviderError::Exhausted {
+            provider: pid(),
+            message: "free-mode upstreams exhausted".into(),
+            tried: vec!["groq".to_string()].into_boxed_slice(),
+            retry_after_secs: Some(200),
+            suggested_model: None,
+            last_rejection: None,
+            rate_limited: true,
+        };
+        assert_eq!(
+            classify_provider_error(&err),
+            OrchestrationError::RateLimited
+        );
+        assert_eq!(
+            rate_limit_backoff_secs(&err),
+            Some(MAX_RATE_LIMIT_BACKOFF_SECS)
+        );
+    }
+
+    #[test]
+    fn exhausted_with_last_rejection_keeps_rejection_class_and_no_backoff() {
+        let err = ProviderError::Exhausted {
+            provider: pid(),
+            message: "free-mode upstreams exhausted".into(),
+            tried: vec!["groq".to_string(), "poolside".to_string()].into_boxed_slice(),
+            retry_after_secs: Some(5),
+            suggested_model: Some("free/auto".to_string().into_boxed_str()),
+            last_rejection: Some(Box::new(ProviderError::InvalidRequest {
+                provider: pid(),
+                message: "bad request".into(),
+            })),
+            rate_limited: false,
+        };
+        assert_eq!(classify_provider_error(&err), OrchestrationError::Other);
+        assert_eq!(rate_limit_backoff_secs(&err), None);
+    }
 
     #[test]
     fn backoff_honors_provider_stated_retry_after() {

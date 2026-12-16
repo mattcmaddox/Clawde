@@ -39,6 +39,7 @@ fn sample_request(provider_options: serde_json::Value) -> ProviderRequest {
         effort_level: None,
         provider_options,
         strict_route: false,
+        routing_hints: Default::default(),
     }
 }
 

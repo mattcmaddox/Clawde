@@ -1813,7 +1813,7 @@ fn run_edited_post_steps(
     successful_edits: &[std::path::PathBuf],
     verify_config: &clawde_core::config::VerifyConfig,
     working_dir: &std::path::Path,
-    file_tracker: &mut context_refresh::FileModificationTracker,
+    context_refresher: &mut context_refresh::ContextRefreshTracker,
     context_files: &mut Vec<std::path::PathBuf>,
     event_tx: Option<&mpsc::UnboundedSender<QueryEvent>>,
 ) -> Option<String> {
@@ -1895,7 +1895,7 @@ fn run_edited_post_steps(
             {
                 let path_buf = std::path::PathBuf::from(path);
                 if !context_files.contains(&path_buf) {
-                    file_tracker.record_file(&path_buf);
+                    context_refresher.record_file(&path_buf);
                     context_files.push(path_buf);
                 }
             }
@@ -2978,8 +2978,8 @@ async fn run_query_loop_inner(
     // executed a file-writing tool, so the verify continuation policy can skip
     // pure read/search turns.
     let mut wrote_files = false;
-    // Auto-context-refresh: tracks file modification times for change detection.
-    let mut file_tracker = context_refresh::FileModificationTracker::new();
+    // Auto-context-refresh: watcher events plus mtime polling fallback.
+    let mut context_refresher = context_refresh::ContextRefreshTracker::new(&tool_ctx.working_dir);
     let mut context_files: Vec<std::path::PathBuf> = Vec::new();
     // Loop-health no-progress detector: the signature of the previous turn's
     // tool calls and how many consecutive turns revisited a recently seen
@@ -3920,8 +3920,7 @@ async fn run_query_loop_inner(
         // Auto-context-refresh: check for external file modifications
         // This runs before each turn to detect files changed outside the agent
         if !context_files.is_empty() {
-            let modified =
-                context_refresh::check_for_external_modifications(&file_tracker, &context_files);
+            let modified = context_refresher.modified_context_files(&context_files);
             if !modified.is_empty() {
                 info!(
                     count = modified.len(),
@@ -3937,7 +3936,7 @@ async fn run_query_loop_inner(
                             )));
                         }
                         // Update the tracker to avoid re-notifying
-                        file_tracker.update_file(path);
+                        context_refresher.update_file(path);
                         // Inject a system message about the change
                         messages.push(Message::user(format!(
                             "[System: File '{}' was modified externally. Current content ({} chars) was refreshed into context.]",
@@ -4997,6 +4996,7 @@ async fn run_query_loop_inner(
                         // tell FreeProvider to skip task-based reordering and
                         // use ONLY that upstream+model (Issue 1).
                         strict_route: tool_model_switched && provider_id_str == "free",
+                        routing_hints: Default::default(),
                     };
 
                     // Use create_message_stream so the TUI receives real-time
@@ -5892,7 +5892,7 @@ async fn run_query_loop_inner(
                             &successful_edits,
                             &tool_ctx.config.verify,
                             &tool_ctx.working_dir,
-                            &mut file_tracker,
+                            &mut context_refresher,
                             &mut context_files,
                             event_tx.as_ref(),
                         ) {
@@ -7191,7 +7191,7 @@ async fn run_query_loop_inner(
                         &successful_edits,
                         &tool_ctx.config.verify,
                         &tool_ctx.working_dir,
-                        &mut file_tracker,
+                        &mut context_refresher,
                         &mut context_files,
                         event_tx.as_ref(),
                     ) {

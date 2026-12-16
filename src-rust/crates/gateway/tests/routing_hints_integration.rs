@@ -451,6 +451,59 @@ async fn responses_endpoint_uses_workload_and_strict_headers() {
 }
 
 #[tokio::test]
+async fn privacy_header_skips_training_and_configurable_upstreams() {
+    let nvidia = HintsProvider::new("nvidia", true);
+    let poolside = HintsProvider::new("poolside", true);
+    let groq = HintsProvider::new("groq", true);
+    let router = build_router(state_with_chain(
+        vec![
+            free_entry("nvidia", nvidia.clone()),
+            free_entry("poolside", poolside.clone()),
+            free_entry("groq", groq.clone()),
+        ],
+        RoutingStrategy::Sequential,
+        0,
+    ));
+
+    let (status, body) = send_json(
+        router,
+        request_json(
+            "/v1/chat/completions",
+            &chat_body("free/auto", "hello"),
+            &[("x-clawde-privacy", "no-training")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(nvidia.calls(), 0, "training free tier must be skipped");
+    assert_eq!(poolside.calls(), 0, "configurable training must be skipped");
+    assert_eq!(groq.calls(), 1, "no-training upstream answers");
+
+    let nvidia_resp = HintsProvider::new("nvidia", true);
+    let groq_resp = HintsProvider::new("groq", true);
+    let resp_router = build_router(state_with_chain(
+        vec![
+            free_entry("nvidia", nvidia_resp.clone()),
+            free_entry("groq", groq_resp.clone()),
+        ],
+        RoutingStrategy::Sequential,
+        0,
+    ));
+    let (status, body) = send_json(
+        resp_router,
+        request_json(
+            "/v1/responses",
+            &json!({"model": "free/auto", "input": "hello"}),
+            &[("x-clawde-privacy", "no-training")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(nvidia_resp.calls(), 0);
+    assert_eq!(groq_resp.calls(), 1);
+}
+
+#[tokio::test]
 async fn invalid_routing_headers_are_rejected_before_dispatch() {
     let groq = HintsProvider::new("groq", true);
     let router = build_router(state_with_chain(
@@ -463,6 +516,7 @@ async fn invalid_routing_headers_are_rejected_before_dispatch() {
     for (header, value) in [
         ("x-clawde-workload", "bogus"),
         ("x-clawde-strict", "maybe"),
+        ("x-clawde-privacy", "bogus"),
         ("x-clawde-session-id", long_session.as_str()),
     ] {
         let (status, body) = send_json(

@@ -11,10 +11,10 @@ impl SlashCommand for HealthCommand {
         "health"
     }
     fn description(&self) -> &str {
-        "Probe all stored free-mode API keys and report per-key health"
+        "Probe stored free-mode keys or run a capability conformance audit"
     }
     fn help(&self) -> &str {
-        "Usage: /health [<upstream>]\n\
+        "Usage: /health [<upstream> | audit]\n\
          Runs a live probe (GET /v1/models, 5s timeout; a 1-token\n\
          chat/completions confirmation for upstreams whose models endpoint\n\
          doesn't check auth — nvidia, openrouter, cloudflare,\n\
@@ -22,8 +22,11 @@ impl SlashCommand for HealthCommand {
          upstream and reports per-key results. Keys that fail authentication\n\
          are marked exhausted in the running key rings (visible in the\n\
          footer and /ctx-viz).\n\n\
-         /health <upstream>  — probe only that upstream (e.g. /health nvidia)\n\n\
-         The same probe runs automatically at startup and every\n\
+         /health <upstream>  — probe only that upstream (e.g. /health nvidia)\n\
+         /health audit       — probe each configured model's claimed\n\
+                               capabilities (chat, streaming, tools, vision);\n\
+                               repeatedly rejected models are quarantined\n\n\
+         The same key probe runs automatically at startup and every\n\
          health_poll_interval_secs (default 300s) in the background."
     }
 
@@ -57,6 +60,15 @@ impl SlashCommand for HealthCommand {
         // would otherwise probe nothing and report a misleading "no keys
         // configured".
         let filter = args.trim().to_string();
+        if filter == "audit" {
+            return match clawde_api::health_poller::run_conformance_audit().await {
+                Some(audit) => CommandResult::Message(format_conformance_audit(&audit)),
+                None => CommandResult::Error(
+                    "No live free provider configured. Add free-mode keys via /connect first."
+                        .to_string(),
+                ),
+            };
+        }
         if let Some(err) = health_filter_error(&filter) {
             return CommandResult::Error(err);
         }
@@ -95,6 +107,58 @@ fn health_filter_error(filter: &str) -> Option<String> {
         "Unknown upstream '{filter}'. Valid upstreams: {}",
         valid.join(", ")
     ))
+}
+
+fn format_conformance_audit(audit: &clawde_api::providers::free::ConformanceAudit) -> String {
+    if audit.results.is_empty() {
+        return "Capability conformance audit — no model probes ran (no configured free upstreams)."
+            .to_string();
+    }
+    let pass = audit.results.iter().filter(|r| r.verdict.is_pass()).count();
+    let fail = audit.results.iter().filter(|r| r.verdict.is_fail()).count();
+    let unsupported = audit
+        .results
+        .iter()
+        .filter(|r| r.verdict.is_unsupported())
+        .count();
+    let inconclusive = audit
+        .results
+        .iter()
+        .filter(|r| r.verdict.is_inconclusive())
+        .count();
+    let mut lines = vec![format!(
+        "Capability conformance audit — {} probe(s): {} pass, {} failed, {} unsupported, {} inconclusive",
+        audit.results.len(),
+        pass,
+        fail,
+        unsupported,
+        inconclusive
+    )];
+    for result in &audit.results {
+        let mark = if result.verdict.is_pass() {
+            "\u{2713}"
+        } else if result.verdict.is_fail() {
+            "\u{2717}"
+        } else if result.verdict.is_unsupported() {
+            "!"
+        } else {
+            "~"
+        };
+        let detail = match result.verdict.detail() {
+            Some(detail) => format!(" — {}", detail),
+            None => String::new(),
+        };
+        lines.push(format!(
+            "  {} {:<16} {:<36} {:<10} {}{}",
+            mark,
+            result.upstream_id,
+            result.model,
+            result.capability.as_str(),
+            result.verdict.label(),
+            detail
+        ));
+    }
+    lines.join("\n")
 }
 
 fn format_health_report(outcome: &clawde_api::health_poller::ProbeOutcome) -> String {
@@ -233,6 +297,51 @@ mod tests {
             completions.iter().all(|c| c.value != "cerebras"),
             "cerebras has no stored key and must not be offered"
         );
+    }
+
+    #[test]
+    fn format_conformance_audit_renders_all_verdicts() {
+        use clawde_api::providers::free::{
+            CapabilityConformance, ConformanceAudit, ConformanceCapability, ConformanceVerdict,
+        };
+        let audit = ConformanceAudit {
+            results: vec![
+                CapabilityConformance {
+                    upstream_id: "groq".into(),
+                    model: "openai/gpt-oss-120b".into(),
+                    capability: ConformanceCapability::Chat,
+                    verdict: ConformanceVerdict::Pass,
+                },
+                CapabilityConformance {
+                    upstream_id: "groq".into(),
+                    model: "openai/gpt-oss-120b".into(),
+                    capability: ConformanceCapability::Tools,
+                    verdict: ConformanceVerdict::Fail("HTTP 400".into()),
+                },
+                CapabilityConformance {
+                    upstream_id: "zai".into(),
+                    model: "glm-4.7-flash".into(),
+                    capability: ConformanceCapability::Vision,
+                    verdict: ConformanceVerdict::Unsupported("text only".into()),
+                },
+                CapabilityConformance {
+                    upstream_id: "nvidia".into(),
+                    model: "m".into(),
+                    capability: ConformanceCapability::Chat,
+                    verdict: ConformanceVerdict::Inconclusive("rate limited".into()),
+                },
+            ],
+        };
+        let text = format_conformance_audit(&audit);
+        assert!(
+            text.contains("4 probe(s): 1 pass, 1 failed, 1 unsupported, 1 inconclusive"),
+            "{text}"
+        );
+        assert!(text.contains("\u{2713} groq"), "{text}");
+        assert!(text.contains("\u{2717} groq"), "{text}");
+        assert!(text.contains("! zai"), "{text}");
+        assert!(text.contains("~ nvidia"), "{text}");
+        assert!(text.contains("HTTP 400"), "{text}");
     }
 
     #[test]

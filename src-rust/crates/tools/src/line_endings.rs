@@ -144,6 +144,61 @@ pub(crate) fn replace_preserving_eol(
     (new_content, count)
 }
 
+/// Replace several non-overlapping byte spans of the LF-normalized view of
+/// `original` with LF-normalized replacement text, preserving the exact bytes
+/// (and therefore line endings) of every untouched region.
+///
+/// Each entry is `(start, end, replacement)` where `start` and `end` are byte
+/// offsets into the LF-normalized view (`\r\n` collapsed to `\n`). Replacement
+/// text is rendered with `eol`. Returns `None` when a span is out of bounds,
+/// out of order, overlapping, or not on a character boundary.
+pub(crate) fn replace_spans_preserving_eol(
+    original: &str,
+    spans: &[(usize, usize, String)],
+    eol: LineEnding,
+) -> Option<String> {
+    let orig = original.as_bytes();
+
+    let mut norm: Vec<u8> = Vec::with_capacity(orig.len());
+    let mut map: Vec<usize> = Vec::with_capacity(orig.len() + 1);
+    let mut i = 0;
+    while i < orig.len() {
+        map.push(i);
+        if orig[i] == b'\r' && i + 1 < orig.len() && orig[i + 1] == b'\n' {
+            norm.push(b'\n');
+            i += 2;
+        } else {
+            norm.push(orig[i]);
+            i += 1;
+        }
+    }
+    map.push(orig.len());
+
+    let norm_str = std::str::from_utf8(&norm).ok()?;
+    let mut result: Vec<u8> = Vec::with_capacity(orig.len());
+    let mut copied = 0usize;
+    let mut last_end = 0usize;
+
+    for (start, end, replacement) in spans {
+        if *start < last_end
+            || *start > *end
+            || *end > norm.len()
+            || !norm_str.is_char_boundary(*start)
+            || !norm_str.is_char_boundary(*end)
+        {
+            return None;
+        }
+        let orig_start = *map.get(*start)?;
+        let orig_end = *map.get(*end)?;
+        result.extend_from_slice(&orig[copied..orig_start]);
+        result.extend_from_slice(eol.apply(replacement).as_bytes());
+        copied = orig_end;
+        last_end = *end;
+    }
+    result.extend_from_slice(&orig[copied..]);
+    String::from_utf8(result).ok()
+}
+
 /// Return the index of the first occurrence of `needle` within `haystack`.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -221,6 +276,24 @@ mod tests {
         let (out, n) = replace_preserving_eol("x\r\nx\r\nx\r\n", "x", "y", LineEnding::Crlf, true);
         assert_eq!(out, "y\r\ny\r\ny\r\n");
         assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn replace_spans_keeps_crlf_and_only_target_span_changes() {
+        // LF-normalized offsets: "one\r\ntwo\r\nthree\r\n" -> "one\ntwo\nthree\n".
+        let original = "one\r\ntwo\r\nthree\r\n";
+        let spans = vec![(4, 7, "TWO\nEXTRA".to_string())];
+        let out = replace_spans_preserving_eol(original, &spans, LineEnding::Crlf).unwrap();
+        assert_eq!(out, "one\r\nTWO\r\nEXTRA\r\nthree\r\n");
+    }
+
+    #[test]
+    fn replace_spans_rejects_overlap_and_out_of_bounds() {
+        let original = "abcd\n";
+        let overlap = vec![(0, 2, "x".to_string()), (1, 3, "y".to_string())];
+        assert!(replace_spans_preserving_eol(original, &overlap, LineEnding::Lf).is_none());
+        let oob = vec![(0, 99, "x".to_string())];
+        assert!(replace_spans_preserving_eol(original, &oob, LineEnding::Lf).is_none());
     }
 
     #[test]

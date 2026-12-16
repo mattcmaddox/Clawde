@@ -12,6 +12,11 @@
 //! <N bytes of UTF-8 JSON>
 //! ```
 //! The server sends the same framing back on its stdout.
+//!
+//! The extended method surface and the built-in server table are adapted from
+//! OpenCodeRust (ChrisFeldmeier/OpenCodeRust, MIT) and IronCode
+//! (KSD-CO/IronCode, MIT); see the repository `NOTICE` file for donor commits
+//! and license terms.
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -51,6 +56,51 @@ pub struct LspServerConfig {
     /// Optional extra environment variables for the server process.
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// Directory or file markers used to find the server's project root.
+    #[serde(default)]
+    pub root_markers: Vec<String>,
+}
+
+/// Build a [`LspServerConfig`] from the compact built-in server table shape.
+/// Extensions are normalized to a leading dot and mapped to `*.ext` file
+/// patterns; `extra_patterns` adds exact file names such as `Dockerfile`.
+fn server_config(
+    name: &str,
+    command: &str,
+    args: &[&str],
+    extensions: &[(&str, &str)],
+    root_markers: &[&str],
+    extra_patterns: &[&str],
+) -> LspServerConfig {
+    let mut extension_to_language = HashMap::new();
+    let mut file_patterns = Vec::new();
+    for (ext, language) in extensions {
+        let normalized = if ext.starts_with('.') {
+            (*ext).to_string()
+        } else {
+            format!(".{ext}")
+        };
+        extension_to_language.insert(normalized.clone(), (*language).to_string());
+        let pattern = format!("*{normalized}");
+        if !file_patterns.contains(&pattern) {
+            file_patterns.push(pattern);
+        }
+    }
+    for pattern in extra_patterns {
+        if !file_patterns.iter().any(|existing| existing == pattern) {
+            file_patterns.push((*pattern).to_string());
+        }
+    }
+    LspServerConfig {
+        name: name.to_string(),
+        command: command.to_string(),
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        file_patterns,
+        initialization_options: None,
+        extension_to_language,
+        env: HashMap::new(),
+        root_markers: root_markers.iter().map(|m| m.to_string()).collect(),
+    }
 }
 
 impl LspServerConfig {
@@ -74,80 +124,488 @@ impl LspServerConfig {
 
     /// Default config for `rust-analyzer`.
     pub fn rust_analyzer_default() -> Self {
-        let mut extension_to_language = HashMap::new();
-        extension_to_language.insert(".rs".to_string(), "rust".to_string());
-
-        Self {
-            name: "rust-analyzer".to_string(),
-            command: "rust-analyzer".to_string(),
-            args: vec![],
-            file_patterns: vec!["*.rs".to_string()],
-            initialization_options: None,
-            extension_to_language,
-            env: HashMap::new(),
-        }
+        server_config(
+            "rust-analyzer",
+            "rust-analyzer",
+            &[],
+            &[(".rs", "rust")],
+            &["Cargo.toml", "Cargo.lock"],
+            &[],
+        )
     }
 
     /// Default config for TypeScript/JavaScript via `typescript-language-server`.
     pub fn typescript_default() -> Self {
-        let mut extension_to_language = HashMap::new();
-        extension_to_language.insert(".ts".to_string(), "typescript".to_string());
-        extension_to_language.insert(".tsx".to_string(), "typescriptreact".to_string());
-        extension_to_language.insert(".js".to_string(), "javascript".to_string());
-        extension_to_language.insert(".jsx".to_string(), "javascriptreact".to_string());
-        extension_to_language.insert(".mjs".to_string(), "javascript".to_string());
-        extension_to_language.insert(".cjs".to_string(), "javascript".to_string());
-
-        Self {
-            name: "typescript-language-server".to_string(),
-            command: "typescript-language-server".to_string(),
-            args: vec!["--stdio".to_string()],
-            file_patterns: vec![
-                "*.ts".to_string(),
-                "*.tsx".to_string(),
-                "*.js".to_string(),
-                "*.jsx".to_string(),
-                "*.mjs".to_string(),
-                "*.cjs".to_string(),
+        server_config(
+            "typescript-language-server",
+            "typescript-language-server",
+            &["--stdio"],
+            &[
+                (".ts", "typescript"),
+                (".tsx", "typescriptreact"),
+                (".js", "javascript"),
+                (".jsx", "javascriptreact"),
+                (".mjs", "javascript"),
+                (".cjs", "javascript"),
+                (".mts", "typescript"),
+                (".cts", "typescript"),
             ],
-            initialization_options: None,
-            extension_to_language,
-            env: HashMap::new(),
-        }
+            &[
+                "package-lock.json",
+                "bun.lockb",
+                "bun.lock",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+            ],
+            &[],
+        )
     }
 
     /// Default config for Python via `pylsp` (python-lsp-server).
-    /// Also compatible with `pyright-langserver` by changing `command`.
     pub fn python_default() -> Self {
-        let mut extension_to_language = HashMap::new();
-        extension_to_language.insert(".py".to_string(), "python".to_string());
-        extension_to_language.insert(".pyi".to_string(), "python".to_string());
-
-        Self {
-            name: "pylsp".to_string(),
-            command: "pylsp".to_string(),
-            args: vec![],
-            file_patterns: vec!["*.py".to_string(), "*.pyi".to_string()],
-            initialization_options: None,
-            extension_to_language,
-            env: HashMap::new(),
-        }
+        server_config(
+            "pylsp",
+            "pylsp",
+            &[],
+            &[(".py", "python"), (".pyi", "python")],
+            &[
+                "pyproject.toml",
+                "setup.py",
+                "setup.cfg",
+                "requirements.txt",
+                "Pipfile",
+                "pyrightconfig.json",
+            ],
+            &[],
+        )
     }
 
     /// Default config for Go via `gopls`.
     pub fn go_default() -> Self {
-        let mut extension_to_language = HashMap::new();
-        extension_to_language.insert(".go".to_string(), "go".to_string());
+        server_config(
+            "gopls",
+            "gopls",
+            &[],
+            &[(".go", "go")],
+            &["go.mod", "go.work"],
+            &[],
+        )
+    }
 
-        Self {
-            name: "gopls".to_string(),
-            command: "gopls".to_string(),
-            args: vec![],
-            file_patterns: vec!["*.go".to_string()],
-            initialization_options: None,
-            extension_to_language,
-            env: HashMap::new(),
-        }
+    /// Built-in language server table adapted from IronCode's server data.
+    /// Primary language servers come first so `seed_with_defaults` picks them
+    /// over servers that share extensions (linters, alternate Python servers).
+    pub fn default_configs() -> Vec<Self> {
+        let package_roots = &[
+            "package-lock.json",
+            "bun.lockb",
+            "bun.lock",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ];
+        vec![
+            Self::rust_analyzer_default(),
+            Self::typescript_default(),
+            Self::python_default(),
+            Self::go_default(),
+            server_config(
+                "clangd",
+                "clangd",
+                &["--background-index", "--clang-tidy"],
+                &[
+                    (".c", "c"),
+                    (".h", "c"),
+                    (".cpp", "cpp"),
+                    (".cc", "cpp"),
+                    (".cxx", "cpp"),
+                    (".c++", "cpp"),
+                    (".hpp", "cpp"),
+                    (".hh", "cpp"),
+                    (".hxx", "cpp"),
+                    (".h++", "cpp"),
+                ],
+                &[
+                    "compile_commands.json",
+                    "compile_flags.txt",
+                    ".clangd",
+                    "CMakeLists.txt",
+                    "Makefile",
+                ],
+                &[],
+            ),
+            server_config(
+                "deno",
+                "deno",
+                &["lsp"],
+                &[
+                    (".ts", "typescript"),
+                    (".tsx", "typescriptreact"),
+                    (".js", "javascript"),
+                    (".jsx", "javascriptreact"),
+                    (".mjs", "javascript"),
+                ],
+                &["deno.json", "deno.jsonc"],
+                &[],
+            ),
+            server_config(
+                "vue-language-server",
+                "vue-language-server",
+                &["--stdio"],
+                &[(".vue", "vue")],
+                package_roots,
+                &[],
+            ),
+            server_config(
+                "svelte-language-server",
+                "svelte-language-server",
+                &["--stdio"],
+                &[(".svelte", "svelte")],
+                package_roots,
+                &[],
+            ),
+            server_config(
+                "astro-ls",
+                "astro-ls",
+                &["--stdio"],
+                &[(".astro", "astro")],
+                package_roots,
+                &[],
+            ),
+            server_config(
+                "ruby-lsp",
+                "rubocop",
+                &["--lsp"],
+                &[
+                    (".rb", "ruby"),
+                    (".rake", "ruby"),
+                    (".gemspec", "ruby"),
+                    (".ru", "ruby"),
+                ],
+                &["Gemfile"],
+                &[],
+            ),
+            server_config(
+                "elixir-ls",
+                "elixir-ls",
+                &[],
+                &[(".ex", "elixir"), (".exs", "elixir")],
+                &["mix.exs", "mix.lock"],
+                &[],
+            ),
+            server_config(
+                "zls",
+                "zls",
+                &[],
+                &[(".zig", "zig"), (".zon", "zig")],
+                &["build.zig"],
+                &[],
+            ),
+            server_config(
+                "csharp-ls",
+                "csharp-ls",
+                &[],
+                &[(".cs", "csharp")],
+                &[".slnx", ".sln", ".csproj", "global.json"],
+                &[],
+            ),
+            server_config(
+                "fsautocomplete",
+                "fsautocomplete",
+                &[],
+                &[
+                    (".fs", "fsharp"),
+                    (".fsi", "fsharp"),
+                    (".fsx", "fsharp"),
+                    (".fsscript", "fsharp"),
+                ],
+                &[".slnx", ".sln", ".fsproj", "global.json"],
+                &[],
+            ),
+            server_config(
+                "sourcekit-lsp",
+                "sourcekit-lsp",
+                &[],
+                &[
+                    (".swift", "swift"),
+                    (".m", "objective-c"),
+                    (".mm", "objective-cpp"),
+                ],
+                &["Package.swift", "*.xcodeproj", "*.xcworkspace"],
+                &[],
+            ),
+            server_config(
+                "jdtls",
+                "jdtls",
+                &[],
+                &[(".java", "java")],
+                &[
+                    "pom.xml",
+                    "build.gradle",
+                    "build.gradle.kts",
+                    ".project",
+                    ".classpath",
+                ],
+                &[],
+            ),
+            server_config(
+                "kotlin-language-server",
+                "kotlin-language-server",
+                &["--stdio"],
+                &[(".kt", "kotlin"), (".kts", "kotlin")],
+                &[
+                    "settings.gradle",
+                    "settings.gradle.kts",
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "gradlew",
+                    "pom.xml",
+                ],
+                &[],
+            ),
+            server_config(
+                "yaml-language-server",
+                "yaml-language-server",
+                &["--stdio"],
+                &[(".yaml", "yaml"), (".yml", "yaml")],
+                &[
+                    ".yamllint",
+                    ".yamllint.yaml",
+                    ".yamllint.yml",
+                    "package-lock.json",
+                    "bun.lockb",
+                    "bun.lock",
+                    "pnpm-lock.yaml",
+                    "yarn.lock",
+                ],
+                &[],
+            ),
+            server_config(
+                "lua-language-server",
+                "lua-language-server",
+                &[],
+                &[(".lua", "lua")],
+                &[
+                    ".luarc.json",
+                    ".luarc.jsonc",
+                    ".luacheckrc",
+                    ".stylua.toml",
+                    "stylua.toml",
+                    "selene.toml",
+                    "selene.yml",
+                ],
+                &[],
+            ),
+            server_config(
+                "php-intelephense",
+                "intelephense",
+                &["--stdio"],
+                &[(".php", "php")],
+                &["composer.json", "composer.lock", ".php-version"],
+                &[],
+            ),
+            server_config(
+                "prisma",
+                "prisma",
+                &["language-server"],
+                &[(".prisma", "prisma")],
+                &[
+                    "schema.prisma",
+                    "prisma/schema.prisma",
+                    "prisma",
+                    "package.json",
+                ],
+                &[],
+            ),
+            server_config(
+                "dart",
+                "dart",
+                &["language-server", "--lsp"],
+                &[(".dart", "dart")],
+                &["pubspec.yaml", "analysis_options.yaml"],
+                &[],
+            ),
+            server_config(
+                "ocaml-lsp",
+                "ocamllsp",
+                &[],
+                &[(".ml", "ocaml"), (".mli", "ocaml")],
+                &["dune-project", "dune-workspace", ".merlin", "opam"],
+                &[],
+            ),
+            server_config(
+                "bash-language-server",
+                "bash-language-server",
+                &["start"],
+                &[
+                    (".sh", "shellscript"),
+                    (".bash", "shellscript"),
+                    (".zsh", "shellscript"),
+                    (".ksh", "shellscript"),
+                ],
+                &[".bashrc", ".bash_profile", ".profile"],
+                &[],
+            ),
+            server_config(
+                "terraform-ls",
+                "terraform-ls",
+                &["serve"],
+                &[(".tf", "terraform"), (".tfvars", "terraform-vars")],
+                &[".terraform.lock.hcl", "terraform.tfstate", "*.tf"],
+                &[],
+            ),
+            server_config(
+                "texlab",
+                "texlab",
+                &[],
+                &[(".tex", "latex"), (".bib", "bibtex")],
+                &[".latexmkrc", "latexmkrc", ".texlabroot", "texlabroot"],
+                &[],
+            ),
+            server_config(
+                "docker-langserver",
+                "docker-langserver",
+                &["--stdio"],
+                &[(".dockerfile", "dockerfile")],
+                &["Dockerfile"],
+                &["Dockerfile"],
+            ),
+            server_config(
+                "gleam",
+                "gleam",
+                &["lsp"],
+                &[(".gleam", "gleam")],
+                &["gleam.toml"],
+                &[],
+            ),
+            server_config(
+                "clojure-lsp",
+                "clojure-lsp",
+                &["listen"],
+                &[
+                    (".clj", "clojure"),
+                    (".cljs", "clojure"),
+                    (".cljc", "clojure"),
+                    (".edn", "clojure"),
+                ],
+                &[
+                    "deps.edn",
+                    "project.clj",
+                    "shadow-cljs.edn",
+                    "bb.edn",
+                    "build.boot",
+                ],
+                &[],
+            ),
+            server_config(
+                "nixd",
+                "nixd",
+                &[],
+                &[(".nix", "nix")],
+                &["flake.nix", "default.nix", "shell.nix"],
+                &[],
+            ),
+            server_config(
+                "tinymist",
+                "tinymist",
+                &[],
+                &[(".typ", "typst"), (".typc", "typst")],
+                &["typst.toml"],
+                &[],
+            ),
+            server_config(
+                "haskell-language-server",
+                "haskell-language-server-wrapper",
+                &["--lsp"],
+                &[(".hs", "haskell"), (".lhs", "haskell")],
+                &["stack.yaml", "cabal.project", "hie.yaml", "*.cabal"],
+                &[],
+            ),
+            server_config(
+                "pyright",
+                "pyright-langserver",
+                &["--stdio"],
+                &[(".py", "python"), (".pyi", "python")],
+                &[
+                    "pyproject.toml",
+                    "setup.py",
+                    "setup.cfg",
+                    "requirements.txt",
+                    "Pipfile",
+                    "pyrightconfig.json",
+                ],
+                &[],
+            ),
+            server_config(
+                "ty",
+                "ty",
+                &["server"],
+                &[(".py", "python"), (".pyi", "python")],
+                &[
+                    "pyproject.toml",
+                    "ty.toml",
+                    "setup.py",
+                    "setup.cfg",
+                    "requirements.txt",
+                    "Pipfile",
+                    "pyrightconfig.json",
+                ],
+                &[],
+            ),
+            server_config(
+                "oxlint",
+                "oxlint",
+                &["--lsp"],
+                &[
+                    (".ts", "typescript"),
+                    (".tsx", "typescriptreact"),
+                    (".js", "javascript"),
+                    (".jsx", "javascriptreact"),
+                    (".mjs", "javascript"),
+                    (".cjs", "javascript"),
+                    (".mts", "typescript"),
+                    (".cts", "typescript"),
+                    (".vue", "vue"),
+                    (".astro", "astro"),
+                    (".svelte", "svelte"),
+                ],
+                &[".oxlintrc.json", "package.json"],
+                &[],
+            ),
+            server_config(
+                "biome",
+                "biome",
+                &["lsp-proxy", "--stdio"],
+                &[
+                    (".ts", "typescript"),
+                    (".tsx", "typescriptreact"),
+                    (".js", "javascript"),
+                    (".jsx", "javascriptreact"),
+                    (".mjs", "javascript"),
+                    (".cjs", "javascript"),
+                    (".mts", "typescript"),
+                    (".cts", "typescript"),
+                    (".json", "json"),
+                    (".jsonc", "jsonc"),
+                    (".vue", "vue"),
+                    (".astro", "astro"),
+                    (".svelte", "svelte"),
+                    (".css", "css"),
+                    (".graphql", "graphql"),
+                    (".gql", "graphql"),
+                    (".html", "html"),
+                ],
+                &[
+                    "biome.json",
+                    "biome.jsonc",
+                    "package-lock.json",
+                    "bun.lockb",
+                    "bun.lock",
+                    "pnpm-lock.yaml",
+                    "yarn.lock",
+                ],
+                &[],
+            ),
+        ]
     }
 }
 
@@ -257,6 +715,8 @@ pub struct LspClient {
     /// Shared writer — wrapped in a Mutex so `start_receiver_task` and the
     /// public `send_*` methods can both hold it.
     writer: Option<Arc<Mutex<BufWriter<ChildStdin>>>>,
+    /// Last document version sent per URI; a second open sends `didChange`.
+    document_versions: HashMap<String, i64>,
 }
 
 impl LspClient {
@@ -340,6 +800,7 @@ impl LspClient {
             diagnostics,
             is_initialized: false,
             writer: Some(writer),
+            document_versions: HashMap::new(),
         })
     }
 
@@ -460,29 +921,39 @@ impl LspClient {
         Ok(())
     }
 
-    /// Notify the server that a document has been opened.
+    /// Notify the server that a document has been opened, or send `didChange`
+    /// with the next version when the document is already open on this client.
     pub async fn open_document(
         &mut self,
         uri: &str,
         language_id: &str,
         content: &str,
     ) -> anyhow::Result<()> {
-        self.send_notification_inner(
-            "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": language_id,
-                    "version": 1,
-                    "text": content,
-                }
-            }),
-        )
-        .await
+        let previous_version = self.document_versions.get(uri).copied();
+        let version = previous_version
+            .map(|version| version.saturating_add(1))
+            .unwrap_or(1);
+        if previous_version.is_some() {
+            self.change_document(uri, content, version).await?;
+        } else {
+            self.send_notification_inner(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": language_id,
+                        "version": version,
+                        "text": content,
+                    }
+                }),
+            )
+            .await?;
+        }
+        self.document_versions.insert(uri.to_string(), version);
+        Ok(())
     }
 
     /// Notify the server that a document has been changed.
-    #[allow(dead_code)]
     pub async fn change_document(
         &mut self,
         uri: &str,
@@ -516,7 +987,9 @@ impl LspClient {
             "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
         )
-        .await
+        .await?;
+        self.document_versions.remove(uri);
+        Ok(())
     }
 
     /// Get hover information at a position (1-based line/column).
@@ -526,17 +999,10 @@ impl LspClient {
         line: u32,
         character: u32,
     ) -> anyhow::Result<Option<String>> {
-        // LSP protocol is 0-based
         let result = self
             .send_request_inner(
                 "textDocument/hover",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": {
-                        "line": line.saturating_sub(1),
-                        "character": character.saturating_sub(1),
-                    }
-                }),
+                text_document_position_params(uri, line, character),
             )
             .await?;
 
@@ -584,17 +1050,118 @@ impl LspClient {
         let result = self
             .send_request_inner(
                 "textDocument/definition",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": {
-                        "line": line.saturating_sub(1),
-                        "character": character.saturating_sub(1),
-                    }
-                }),
+                text_document_position_params(uri, line, character),
             )
             .await?;
 
         Ok(extract_locations(&result))
+    }
+
+    /// Get type definition locations for a position (1-based line/column).
+    pub async fn type_definition(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let result = self
+            .send_request_inner(
+                "textDocument/typeDefinition",
+                text_document_position_params(uri, line, character),
+            )
+            .await?;
+        Ok(extract_locations(&result))
+    }
+
+    /// Get implementation locations for a position (1-based line/column).
+    pub async fn implementation(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let result = self
+            .send_request_inner(
+                "textDocument/implementation",
+                text_document_position_params(uri, line, character),
+            )
+            .await?;
+        Ok(extract_locations(&result))
+    }
+
+    /// Get completion items at a position (1-based line/column).
+    pub async fn completion(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut params = text_document_position_params(uri, line, character);
+        params["context"] = json!({ "triggerKind": 1 });
+        let result = self
+            .send_request_inner("textDocument/completion", params)
+            .await?;
+        Ok(extract_completions(&result))
+    }
+
+    /// Search workspace symbols by query.
+    pub async fn workspace_symbol(&self, query: &str) -> anyhow::Result<Vec<String>> {
+        let result = self
+            .send_request_inner("workspace/symbol", json!({ "query": query }))
+            .await?;
+        Ok(extract_workspace_symbols(&result))
+    }
+
+    /// Request a rename preview (workspace edit) at a position.
+    pub async fn rename(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        new_name: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let mut params = text_document_position_params(uri, line, character);
+        params["newName"] = json!(new_name);
+        let result = self
+            .send_request_inner("textDocument/rename", params)
+            .await?;
+        if result.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(result))
+        }
+    }
+
+    /// Return raw call-hierarchy items for a position.
+    pub async fn prepare_call_hierarchy(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let result = self
+            .send_request_inner(
+                "textDocument/prepareCallHierarchy",
+                text_document_position_params(uri, line, character),
+            )
+            .await?;
+        Ok(extract_call_hierarchy_items(&result))
+    }
+
+    /// Incoming calls for one prepared call-hierarchy item.
+    pub async fn incoming_calls(&self, item: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+        let result = self
+            .send_request_inner("callHierarchy/incomingCalls", json!({ "item": item }))
+            .await?;
+        Ok(format_call_hierarchy_entries(&result, "from"))
+    }
+
+    /// Outgoing calls for one prepared call-hierarchy item.
+    pub async fn outgoing_calls(&self, item: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+        let result = self
+            .send_request_inner("callHierarchy/outgoingCalls", json!({ "item": item }))
+            .await?;
+        Ok(format_call_hierarchy_entries(&result, "to"))
     }
 
     /// Get all references for a symbol at a position (1-based line/column).
@@ -604,18 +1171,10 @@ impl LspClient {
         line: u32,
         character: u32,
     ) -> anyhow::Result<Vec<String>> {
+        let mut params = text_document_position_params(uri, line, character);
+        params["context"] = json!({ "includeDeclaration": true });
         let result = self
-            .send_request_inner(
-                "textDocument/references",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": {
-                        "line": line.saturating_sub(1),
-                        "character": character.saturating_sub(1),
-                    },
-                    "context": { "includeDeclaration": true }
-                }),
-            )
+            .send_request_inner("textDocument/references", params)
             .await?;
 
         Ok(extract_locations(&result))
@@ -798,7 +1357,20 @@ fn parse_diagnostic(
 // Location / symbol helpers
 // ---------------------------------------------------------------------------
 
-/// Extract a list of `"path:line"` strings from an LSP `Location | Location[]` result.
+/// LSP `TextDocumentPositionParams` with 1-based input converted to 0-based.
+fn text_document_position_params(uri: &str, line: u32, character: u32) -> serde_json::Value {
+    json!({
+        "textDocument": { "uri": uri },
+        "position": {
+            "line": line.saturating_sub(1),
+            "character": character.saturating_sub(1),
+        }
+    })
+}
+
+/// Extract `"path:line:col"` strings from an LSP `Location | Location[] |
+/// LocationLink[]` result. Location links use `targetUri` and prefer
+/// `targetSelectionRange` over `targetRange`.
 fn extract_locations(result: &serde_json::Value) -> Vec<String> {
     let items: Vec<&serde_json::Value> = if let Some(arr) = result.as_array() {
         arr.iter().collect()
@@ -811,19 +1383,196 @@ fn extract_locations(result: &serde_json::Value) -> Vec<String> {
     items
         .into_iter()
         .filter_map(|loc| {
-            let uri = loc.get("uri")?.as_str()?;
-            let line = loc
-                .pointer("/range/start/line")
+            let uri = loc.get("uri").or_else(|| loc.get("targetUri"))?.as_str()?;
+            let start = loc
+                .pointer("/range/start")
+                .or_else(|| loc.pointer("/targetSelectionRange/start"))
+                .or_else(|| loc.pointer("/targetRange/start"));
+            let line = start
+                .and_then(|s| s.get("line"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 + 1; // convert to 1-based
-            let col = loc
-                .pointer("/range/start/character")
+            let col = start
+                .and_then(|s| s.get("character"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 + 1;
             let path = uri_to_path(uri);
             Some(format!("{}:{}:{}", path, line, col))
+        })
+        .collect()
+}
+
+/// Format completion items from either a `CompletionItem[]` array or a
+/// `CompletionList { items: [...] }` object.
+fn extract_completions(result: &serde_json::Value) -> Vec<String> {
+    let items: &[serde_json::Value] = if let Some(arr) = result.as_array() {
+        arr
+    } else if let Some(arr) = result.get("items").and_then(|v| v.as_array()) {
+        arr
+    } else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?;
+            let mut out = String::from(label);
+            if let Some(kind) = item.get("kind").and_then(|v| v.as_u64()) {
+                out.push_str(&format!(" ({})", completion_kind_name(kind)));
+            }
+            if let Some(detail) = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .filter(|detail| !detail.is_empty())
+            {
+                out.push_str(&format!(" — {detail}"));
+            }
+            Some(out)
+        })
+        .collect()
+}
+
+fn completion_kind_name(kind: u64) -> &'static str {
+    match kind {
+        1 => "text",
+        2 => "method",
+        3 => "function",
+        4 => "constructor",
+        5 => "field",
+        6 => "variable",
+        7 => "class",
+        8 => "interface",
+        9 => "module",
+        10 => "property",
+        11 => "unit",
+        12 => "value",
+        13 => "enum",
+        14 => "keyword",
+        15 => "snippet",
+        16 => "color",
+        17 => "file",
+        18 => "reference",
+        19 => "folder",
+        20 => "enum-member",
+        21 => "constant",
+        22 => "struct",
+        23 => "event",
+        24 => "operator",
+        25 => "type-parameter",
+        _ => "item",
+    }
+}
+
+/// Format `workspace/symbol` results (`WorkspaceSymbol[]` or
+/// `SymbolInformation[]`) as `path:line:col name (kind)`.
+fn extract_workspace_symbols(result: &serde_json::Value) -> Vec<String> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|sym| {
+            let name = sym
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unnamed>");
+            let kind = symbol_kind_name(sym.get("kind").and_then(|v| v.as_u64()).unwrap_or(0));
+            let location = sym.get("location")?;
+            let uri = location.get("uri")?.as_str()?;
+            let path = uri_to_path(uri);
+            if let Some(start) = location.pointer("/range/start") {
+                let line = start.get("line").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+                let col = start.get("character").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+                Some(format!("{}:{}:{} {} ({})", path, line, col, name, kind))
+            } else {
+                Some(format!("{} {} ({})", path, name, kind))
+            }
+        })
+        .collect()
+}
+
+/// Extract raw call-hierarchy items from a prepare response.
+fn extract_call_hierarchy_items(result: &serde_json::Value) -> Vec<serde_json::Value> {
+    if let Some(arr) = result.as_array() {
+        arr.iter()
+            .filter(|item| item.is_object())
+            .cloned()
+            .collect()
+    } else if result.is_object() {
+        vec![result.clone()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Format one `CallHierarchyItem` as `name (kind) — detail @ path:line:col`.
+fn format_call_hierarchy_item(item: &serde_json::Value) -> String {
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("<unnamed>");
+    let kind = symbol_kind_name(item.get("kind").and_then(|v| v.as_u64()).unwrap_or(0));
+    let uri = item.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+    let line = item
+        .pointer("/selectionRange/start/line")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        + 1;
+    let col = item
+        .pointer("/selectionRange/start/character")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        + 1;
+    let mut out = format!("{} ({})", name, kind);
+    if let Some(detail) = item
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .filter(|detail| !detail.is_empty())
+    {
+        out.push_str(&format!(" — {detail}"));
+    }
+    out.push_str(&format!(" @ {}:{}:{}", uri_to_path(uri), line, col));
+    out
+}
+
+/// Format incoming (`from`) or outgoing (`to`) call-hierarchy entries.
+fn format_call_hierarchy_entries(result: &serde_json::Value, side: &str) -> Vec<String> {
+    let Some(entries) = result.as_array() else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let item = entry.get(side)?;
+            let mut out = format_call_hierarchy_item(item);
+            if let Some(ranges) = entry.get("fromRanges").and_then(|v| v.as_array()) {
+                if !ranges.is_empty() {
+                    let sites: Vec<String> = ranges
+                        .iter()
+                        .map(|range| {
+                            let line = range
+                                .pointer("/start/line")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                + 1;
+                            let col = range
+                                .pointer("/start/character")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                + 1;
+                            format!("{}:{}", line, col)
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        " ({} call site(s): {})",
+                        sites.len(),
+                        sites.join(", ")
+                    ));
+                }
+            }
+            Some(out)
         })
         .collect()
 }
@@ -899,14 +1648,15 @@ fn path_to_uri(path: &str) -> String {
 }
 
 fn uri_to_path(uri: &str) -> String {
-    let stripped = uri
-        .strip_prefix("file:///")
-        .or_else(|| uri.strip_prefix("file://"))
-        .unwrap_or(uri);
     if cfg!(target_os = "windows") {
+        let stripped = uri
+            .strip_prefix("file:///")
+            .or_else(|| uri.strip_prefix("file://"))
+            .unwrap_or(uri);
         stripped.replace('/', "\\")
     } else {
-        stripped.to_string()
+        // Keep the leading slash of a file:///absolute/path URI.
+        uri.strip_prefix("file://").unwrap_or(uri).to_string()
     }
 }
 
@@ -959,6 +1709,8 @@ pub struct LspManager {
     clients: HashMap<String, LspClient>,
     /// Map of file extension → list of server names that handle it
     extension_map: HashMap<String, Vec<String>>,
+    /// Map of exact file name (lowercase) → server names that handle it
+    filename_map: HashMap<String, Vec<String>>,
     /// Set of file URIs that have been opened on a specific server (URI → server name)
     opened_files: HashMap<String, String>,
 }
@@ -969,6 +1721,7 @@ impl LspManager {
             configs: Vec::new(),
             clients: HashMap::new(),
             extension_map: HashMap::new(),
+            filename_map: HashMap::new(),
             opened_files: HashMap::new(),
         }
     }
@@ -983,11 +1736,17 @@ impl LspManager {
                 .or_default()
                 .push(config.name.clone());
         }
-        // Also handle glob patterns like "*.rs" → ".rs"
+        // Also handle glob patterns like "*.rs" → ".rs" and exact names
+        // such as "Dockerfile".
         for pattern in &config.file_patterns {
             if let Some(ext) = pattern.strip_prefix("*.") {
                 let normalized = format!(".{}", ext.to_lowercase());
                 let entry = self.extension_map.entry(normalized).or_default();
+                if !entry.contains(&config.name) {
+                    entry.push(config.name.clone());
+                }
+            } else if !pattern.contains('*') {
+                let entry = self.filename_map.entry(pattern.to_lowercase()).or_default();
                 if !entry.contains(&config.name) {
                     entry.push(config.name.clone());
                 }
@@ -1012,9 +1771,20 @@ impl LspManager {
         self.server_name_for_file(file_path)
     }
 
-    /// Find the first server name that handles `file_path` based on extension.
+    /// Find the first server name that handles `file_path` by exact file name
+    /// (e.g. `Dockerfile`) or, failing that, by extension.
     fn server_name_for_file(&self, file_path: &str) -> Option<&str> {
-        let ext = Path::new(file_path)
+        let path = Path::new(file_path);
+        if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
+            if let Some(name) = self
+                .filename_map
+                .get(&file_name.to_lowercase())
+                .and_then(|names| names.first())
+            {
+                return Some(name.as_str());
+            }
+        }
+        let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| format!(".{}", e.to_lowercase()))
@@ -1123,6 +1893,40 @@ impl LspManager {
         Ok(())
     }
 
+    /// Re-read `file_path` from disk and send `didOpen`/`didChange` to an
+    /// already running server for its type. Never starts a server. Waits 200 ms
+    /// for diagnostics when requested. Returns true when a running server got
+    /// the update.
+    pub async fn touch_file(
+        &mut self,
+        file_path: &str,
+        wait_for_diagnostics: bool,
+    ) -> anyhow::Result<bool> {
+        let Some(server_name) = self.server_name_for_file(file_path).map(str::to_string) else {
+            return Ok(false);
+        };
+        if !self.clients.contains_key(&server_name) {
+            return Ok(false);
+        }
+        let content = tokio::fs::read_to_string(file_path)
+            .await
+            .map_err(|e| anyhow::anyhow!("Cannot read '{}' for LSP touch: {}", file_path, e))?;
+        let uri = path_to_uri(file_path);
+        {
+            let client = self
+                .clients
+                .get_mut(&server_name)
+                .ok_or_else(|| anyhow::anyhow!("LSP server '{}' not running", server_name))?;
+            let lang = client.server_config.language_for_file(file_path);
+            client.open_document(&uri, &lang, &content).await?;
+        }
+        self.opened_files.insert(uri, server_name);
+        if wait_for_diagnostics {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        Ok(true)
+    }
+
     /// Register all servers from a config slice if not already registered.
     /// Idempotent: servers already present by name are skipped.
     pub fn seed_from_config(&mut self, configs: &[LspServerConfig]) {
@@ -1134,21 +1938,19 @@ impl LspManager {
     }
 
     /// Register built-in default LSP servers for languages that have no
-    /// user-configured server registered yet. Idempotent — skips extensions
-    /// that already have a matching server.
+    /// user-configured server registered yet. Idempotent — skips a server when
+    /// any of its extensions or exact file names already has a server.
     pub fn seed_with_defaults(&mut self) {
-        let defaults: Vec<LspServerConfig> = vec![
-            LspServerConfig::rust_analyzer_default(),
-            LspServerConfig::typescript_default(),
-            LspServerConfig::python_default(),
-            LspServerConfig::go_default(),
-        ];
-        for cfg in defaults {
-            // Only register if NO existing server handles any of this config's
-            // file patterns.
-            let has_server = cfg.file_patterns.iter().any(|p| {
-                let ext = format!(".{}", p.trim_start_matches("*.").to_lowercase());
-                self.extension_map.contains_key(&ext)
+        for cfg in LspServerConfig::default_configs() {
+            let has_server = cfg.file_patterns.iter().any(|pattern| {
+                if let Some(ext) = pattern.strip_prefix("*.") {
+                    self.extension_map
+                        .contains_key(&format!(".{}", ext.to_lowercase()))
+                } else if !pattern.contains('*') {
+                    self.filename_map.contains_key(&pattern.to_lowercase())
+                } else {
+                    false
+                }
             });
             if !has_server {
                 self.register_server(cfg);
@@ -1175,6 +1977,133 @@ impl LspManager {
             .get(&server_name)
             .ok_or_else(|| anyhow::anyhow!("LSP server '{}' not running", server_name))?;
         client.hover(&uri, line, character).await
+    }
+
+    /// Resolve `file_path` to its URI and running client, starting the server
+    /// when needed.
+    async fn client_for(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+    ) -> anyhow::Result<(&mut LspClient, String)> {
+        let uri = path_to_uri(file_path);
+        let server_name = self
+            .server_name_for_file(file_path)
+            .ok_or_else(|| anyhow::anyhow!("No LSP server configured for '{}'", file_path))?
+            .to_string();
+        self.ensure_started(file_path, root_dir).await?;
+        let client = self
+            .clients
+            .get_mut(&server_name)
+            .ok_or_else(|| anyhow::anyhow!("LSP server '{}' not running", server_name))?;
+        Ok((client, uri))
+    }
+
+    /// Get type definition locations for `file_path` at the given 1-based position.
+    pub async fn type_definition(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let (client, uri) = self.client_for(file_path, root_dir).await?;
+        client.type_definition(&uri, line, character).await
+    }
+
+    /// Get implementation locations for `file_path` at the given 1-based position.
+    pub async fn implementation(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let (client, uri) = self.client_for(file_path, root_dir).await?;
+        client.implementation(&uri, line, character).await
+    }
+
+    /// Get completion items for `file_path` at the given 1-based position.
+    pub async fn completion(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let (client, uri) = self.client_for(file_path, root_dir).await?;
+        client.completion(&uri, line, character).await
+    }
+
+    /// Search workspace symbols in the server for `file_path`'s language.
+    pub async fn workspace_symbol(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        query: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let (client, _uri) = self.client_for(file_path, root_dir).await?;
+        client.workspace_symbol(query).await
+    }
+
+    /// Request a rename preview (workspace edit) at the given 1-based position.
+    pub async fn rename(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        line: u32,
+        character: u32,
+        new_name: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let (client, uri) = self.client_for(file_path, root_dir).await?;
+        client.rename(&uri, line, character, new_name).await
+    }
+
+    /// List prepared call-hierarchy items at the given 1-based position.
+    pub async fn prepare_call_hierarchy(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let (client, uri) = self.client_for(file_path, root_dir).await?;
+        let items = client.prepare_call_hierarchy(&uri, line, character).await?;
+        Ok(items.iter().map(format_call_hierarchy_item).collect())
+    }
+
+    /// Find incoming calls for the symbol at `file_path`'s position.
+    pub async fn incoming_calls(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let (client, uri) = self.client_for(file_path, root_dir).await?;
+        let items = client.prepare_call_hierarchy(&uri, line, character).await?;
+        let mut results = Vec::new();
+        for item in &items {
+            results.extend(client.incoming_calls(item).await?);
+        }
+        Ok(results)
+    }
+
+    /// Find outgoing calls for the symbol at `file_path`'s position.
+    pub async fn outgoing_calls(
+        &mut self,
+        file_path: &str,
+        root_dir: &Path,
+        line: u32,
+        character: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let (client, uri) = self.client_for(file_path, root_dir).await?;
+        let items = client.prepare_call_hierarchy(&uri, line, character).await?;
+        let mut results = Vec::new();
+        for item in &items {
+            results.extend(client.outgoing_calls(item).await?);
+        }
+        Ok(results)
     }
 
     /// Get definition locations for `file_path` at the given 1-based position.
@@ -1314,6 +2243,7 @@ mod tests {
                 m
             },
             env: HashMap::new(),
+            root_markers: vec!["Cargo.toml".to_string()],
         }
     }
 
@@ -1484,6 +2414,9 @@ mod tests {
             uri
         );
         let _back = uri_to_path(&uri);
+        if !cfg!(target_os = "windows") {
+            assert_eq!(uri_to_path("file:///tmp/a.rs"), "/tmp/a.rs");
+        }
     }
 
     #[test]
@@ -1548,5 +2481,162 @@ mod tests {
     fn test_parse_diagnostic_missing_range_returns_none() {
         let raw = serde_json::json!({ "message": "oops" });
         assert!(parse_diagnostic(&raw, "f.rs", "lsp").is_none());
+    }
+
+    #[test]
+    fn test_position_params_convert_to_zero_based() {
+        let params = text_document_position_params("file:///tmp/a.rs", 5, 3);
+        assert_eq!(params["position"]["line"], 4);
+        assert_eq!(params["position"]["character"], 2);
+        assert_eq!(params["textDocument"]["uri"], "file:///tmp/a.rs");
+    }
+
+    #[test]
+    fn test_extract_locations_handles_locations_and_location_links() {
+        let raw = serde_json::json!([
+            {
+                "uri": "file:///tmp/a.rs",
+                "range": { "start": { "line": 9, "character": 4 }, "end": { "line": 9, "character": 8 } }
+            },
+            {
+                "targetUri": "file:///tmp/b.rs",
+                "targetRange": { "start": { "line": 1, "character": 1 }, "end": { "line": 3, "character": 1 } },
+                "targetSelectionRange": { "start": { "line": 2, "character": 5 }, "end": { "line": 2, "character": 9 } }
+            }
+        ]);
+        let locations = extract_locations(&raw);
+        assert_eq!(locations, vec!["/tmp/a.rs:10:5", "/tmp/b.rs:3:6"]);
+    }
+
+    #[test]
+    fn test_extract_completions_handles_list_and_item_array() {
+        let list = serde_json::json!({
+            "isIncomplete": false,
+            "items": [
+                { "label": "println", "kind": 3, "detail": "macro" },
+                { "label": "print" }
+            ]
+        });
+        assert_eq!(
+            extract_completions(&list),
+            vec!["println (function) — macro", "print"]
+        );
+        let bare = serde_json::json!([{ "label": "Some", "kind": 4 }]);
+        assert_eq!(extract_completions(&bare), vec!["Some (constructor)"]);
+        assert!(extract_completions(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn test_extract_workspace_symbols_formats_locations() {
+        let raw = serde_json::json!([
+            {
+                "name": "run_query",
+                "kind": 12,
+                "location": {
+                    "uri": "file:///tmp/lib.rs",
+                    "range": { "start": { "line": 6, "character": 2 } }
+                }
+            },
+            {
+                "name": "WorkspaceOnly",
+                "kind": 5,
+                "location": { "uri": "file:///tmp/work.rs" }
+            }
+        ]);
+        assert_eq!(
+            extract_workspace_symbols(&raw),
+            vec![
+                "/tmp/lib.rs:7:3 run_query (function)",
+                "/tmp/work.rs WorkspaceOnly (class)"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_call_hierarchy_formatting_uses_from_and_to_items() {
+        let item = |name: &str, line: u64| {
+            serde_json::json!({
+                "name": name,
+                "kind": 12,
+                "detail": "crate::mod",
+                "uri": "file:///tmp/lib.rs",
+                "selectionRange": { "start": { "line": line, "character": 4 }, "end": { "line": line, "character": 8 } }
+            })
+        };
+        let prepared = serde_json::json!([item("caller", 3), item("callee", 7)]);
+        let items = extract_call_hierarchy_items(&prepared);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            format_call_hierarchy_item(&items[0]),
+            "caller (function) — crate::mod @ /tmp/lib.rs:4:5"
+        );
+        let incoming = serde_json::json!([{
+            "from": item("caller", 3),
+            "fromRanges": [{ "start": { "line": 10, "character": 2 }, "end": { "line": 10, "character": 9 } }]
+        }]);
+        let lines = format_call_hierarchy_entries(&incoming, "from");
+        assert!(lines[0].contains("caller (function)"), "{lines:?}");
+        assert!(lines[0].contains("1 call site(s): 11:3"), "{lines:?}");
+        let outgoing = serde_json::json!([{
+            "to": item("callee", 7),
+            "fromRanges": []
+        }]);
+        let lines = format_call_hierarchy_entries(&outgoing, "to");
+        assert!(lines[0].contains("callee (function)"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_default_server_table_seeds_broad_language_coverage() {
+        let mut mgr = LspManager::new();
+        mgr.seed_with_defaults();
+        assert!(
+            mgr.servers().len() >= 25,
+            "expected broad default table, got {}",
+            mgr.servers().len()
+        );
+        assert_eq!(
+            mgr.server_name_for_file("src/main.rs"),
+            Some("rust-analyzer")
+        );
+        assert_eq!(
+            mgr.server_name_for_file("web/app.ts"),
+            Some("typescript-language-server")
+        );
+        assert_eq!(mgr.server_name_for_file("app.py"), Some("pylsp"));
+        assert_eq!(mgr.server_name_for_file("main.go"), Some("gopls"));
+        assert_eq!(mgr.server_name_for_file("lib.java"), Some("jdtls"));
+        assert_eq!(
+            mgr.server_name_for_file("Dockerfile"),
+            Some("docker-langserver")
+        );
+        let rust = mgr
+            .server_by_name("rust-analyzer")
+            .expect("rust-analyzer default");
+        assert!(!rust.root_markers.is_empty());
+        assert!(rust.root_markers.iter().any(|m| m == "Cargo.toml"));
+        // Seeding is idempotent.
+        let count = mgr.servers().len();
+        mgr.seed_with_defaults();
+        assert_eq!(mgr.servers().len(), count);
+    }
+
+    #[test]
+    fn test_user_server_overrides_matching_default_extension() {
+        let mut mgr = LspManager::new();
+        mgr.register_server(make_config("my-rust"));
+        mgr.seed_with_defaults();
+        assert_eq!(mgr.server_name_for_file("main.rs"), Some("my-rust"));
+        assert!(mgr.server_by_name("rust-analyzer").is_none());
+        assert!(mgr.server_by_name("gopls").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_touch_file_without_running_server_is_noop() {
+        let mut mgr = LspManager::new();
+        mgr.seed_with_defaults();
+        assert!(!mgr
+            .touch_file("src/main.rs", true)
+            .await
+            .expect("touch should not fail without a running client"));
     }
 }

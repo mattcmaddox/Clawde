@@ -169,7 +169,7 @@ impl SlashCommand for KeysCommand {
     }
 
     fn description(&self) -> &str {
-        "Manage multiple API keys for providers (set, add, remove, list, health)"
+        "Manage multiple API keys for providers (set, add, remove, list, health, doctor)"
     }
 
     fn help(&self) -> &str {
@@ -185,7 +185,7 @@ impl SlashCommand for KeysCommand {
            /keys add <p> <key>          — append a key to a provider\n\
            /keys remove <p> <index>     — remove key at 1-based index (see /keys list)\n\
            /keys health [<provider>]    — show runtime key status + cooldowns\n\
-           /keys doctor                 — diagnose the auth store itself\n\
+           /keys doctor                 — diagnose the auth store + live parallel key checks\n\
          \n\
          Cloudflare keys are composite ACCOUNT_ID:API_TOKEN credentials (both\n\
          halves joined by a colon) and are shape-validated before saving.\n\
@@ -228,7 +228,7 @@ impl SlashCommand for KeysCommand {
             },
             ArgCompletion {
                 value: "doctor".into(),
-                description: "Diagnose the auth store (load errors, salvaged keys, backups)".into(),
+                description: "Diagnose the auth store and live-probe keys with fix hints".into(),
                 available: true,
             },
         ];
@@ -332,7 +332,7 @@ impl SlashCommand for KeysCommand {
 
         match subcommand {
             "" => cmd_list(None),
-            "doctor" => cmd_doctor(),
+            "doctor" => cmd_doctor_live().await,
             "health" => {
                 let rest = parts.next().unwrap_or_default().trim();
                 cmd_health(
@@ -953,6 +953,107 @@ fn cmd_doctor() -> CommandResult {
     CommandResult::Message(format!(
         "{report}\n\nTip: /keys health shows per-key rotation status; /keys set <provider> <key> adds keys."
     ))
+}
+
+/// `/keys doctor`: auth/store diagnostics plus live parallel key probes with
+/// per-key fix hints. Probes run without mutating key rings or the shared
+/// last-sweep cache.
+async fn cmd_doctor_live() -> CommandResult {
+    let base = match cmd_doctor() {
+        CommandResult::Message(message) => message,
+        other => return other,
+    };
+    let outcome = clawde_api::health_poller::probe_doctor_live().await;
+    let live = format_live_doctor_report(&outcome);
+    CommandResult::Message(format!("{base}\n\n{live}"))
+}
+
+/// Render the live per-key section of `/keys doctor`, including one fix hint
+/// under each unhealthy or inconclusive key.
+fn format_live_doctor_report(outcome: &clawde_api::health_poller::ProbeOutcome) -> String {
+    let mut lines = Vec::new();
+    lines.push("Live Key Checks".to_string());
+    lines.push("━━━━━━━━━━━━━━━".to_string());
+    if outcome.checked == 0 {
+        lines.push(
+            "No usable free-mode keys to live-probe; add one with /keys set <provider> <key>."
+                .to_string(),
+        );
+        return lines.join("\n");
+    }
+
+    let transient = outcome.transient_count();
+    lines.push(format!(
+        "{} key(s) probed, {} unhealthy, {} inconclusive",
+        outcome.checked, outcome.unhealthy, transient
+    ));
+    for result in &outcome.results {
+        let mark = if !result.ok {
+            "\u{2717}"
+        } else if result.transient {
+            "~"
+        } else {
+            "\u{2713}"
+        };
+        let detail = match &result.err {
+            Some(err) => format!(" — {}", err),
+            None => String::new(),
+        };
+        lines.push(format!(
+            "  {} {:<16} key #{}  {}",
+            mark,
+            result.upstream,
+            result.key_idx + 1,
+            detail
+        ));
+        if let Some(hint) = key_fix_hint(result) {
+            lines.push(format!("      Fix: {}", hint));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Per-key fix hint for one live probe result. Healthy keys carry no hint.
+fn key_fix_hint(result: &clawde_api::health_poller::HealthProbeResult) -> Option<String> {
+    if result.ok && !result.transient {
+        return None;
+    }
+    let upstream = result.upstream.as_str();
+    let slot = result.key_idx + 1;
+    let reason = result.err.as_deref().unwrap_or("probe failed");
+    let lower = reason.to_ascii_lowercase();
+    if result.transient {
+        if lower.contains("rate limit") {
+            return Some(
+                "Upstream is rate-limiting; keep this key and retry /keys doctor later."
+                    .to_string(),
+            );
+        }
+        return Some(
+            "Live probe was inconclusive; keep this key and retry /keys doctor later (check network if it persists)."
+                .to_string(),
+        );
+    }
+    if lower.contains("too short") {
+        return Some(format!(
+            "Drop this placeholder with /keys remove {upstream} {slot}, or replace it with /keys set {upstream} <api-key>."
+        ));
+    }
+    if upstream == "cloudflare" {
+        return Some(format!(
+            "Cloudflare keys must be ACCOUNT_ID:API_TOKEN (account ID first). Replace with /keys set cloudflare ACCOUNT_ID:API_TOKEN, or remove slot {slot} with /keys remove cloudflare {slot}."
+        ));
+    }
+    let url = clawde_api::providers::key_url_for(upstream);
+    if url.is_empty() || url == "the provider's website" {
+        Some(format!(
+            "Replace this slot with /keys set {upstream} <api-key>, or remove it with /keys remove {upstream} {slot}."
+        ))
+    } else {
+        Some(format!(
+            "Create a new key at {url} and replace this slot with /keys set {upstream} <api-key> (or remove it with /keys remove {upstream} {slot})."
+        ))
+    }
 }
 
 /// Headless-friendly doctor report, shared by `/keys doctor`, the
@@ -2171,5 +2272,82 @@ pub(crate) mod tests {
             msg.contains("gsk-real-key-12345678") || msg.contains("rotation key"),
             "msg: {msg}"
         );
+    }
+
+    #[test]
+    fn live_doctor_report_adds_per_key_fix_hints() {
+        let outcome = clawde_api::health_poller::ProbeOutcome {
+            checked: 4,
+            unhealthy: 2,
+            results: vec![
+                clawde_api::health_poller::HealthProbeResult {
+                    upstream: "groq".into(),
+                    key_idx: 0,
+                    ok: false,
+                    transient: false,
+                    err: Some("Invalid API key (HTTP 401)".into()),
+                },
+                clawde_api::health_poller::HealthProbeResult {
+                    upstream: "cloudflare".into(),
+                    key_idx: 1,
+                    ok: false,
+                    transient: false,
+                    err: Some("Invalid Cloudflare account ID (HTTP 404)".into()),
+                },
+                clawde_api::health_poller::HealthProbeResult {
+                    upstream: "nvidia".into(),
+                    key_idx: 0,
+                    ok: true,
+                    transient: true,
+                    err: Some("Rate limited — try again later".into()),
+                },
+                clawde_api::health_poller::HealthProbeResult {
+                    upstream: "google".into(),
+                    key_idx: 0,
+                    ok: true,
+                    transient: false,
+                    err: None,
+                },
+            ],
+        };
+        let text = format_live_doctor_report(&outcome);
+        assert!(
+            text.contains("4 key(s) probed, 2 unhealthy, 1 inconclusive"),
+            "{text}"
+        );
+        assert!(text.contains("Fix:"), "{text}");
+        assert!(text.contains("console.groq.com/keys"), "{text}");
+        assert!(text.contains("/keys set groq <api-key>"), "{text}");
+        assert!(text.contains("/keys remove groq 1"), "{text}");
+        assert!(text.contains("ACCOUNT_ID:API_TOKEN"), "{text}");
+        assert!(text.contains("/keys remove cloudflare 2"), "{text}");
+        assert!(text.contains("retry /keys doctor later"), "{text}");
+        let google_line = text.lines().find(|l| l.contains("google")).unwrap_or("");
+        assert!(
+            !google_line.contains("Fix:"),
+            "healthy keys need no hint: {text}"
+        );
+    }
+
+    #[test]
+    fn doctor_live_probes_bad_cloudflare_shape_without_network() {
+        let _home = TestHome::new();
+        let mut store = AuthStore::load();
+        // Bare token (no ACCOUNT_ID: part) is rejected locally by the probe.
+        store
+            .keys
+            .insert("cloudflare".into(), vec!["bare-token-12345678".into()]);
+        store.save();
+        drop(store);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(KeysCommand.execute("doctor", &mut test_ctx()));
+        let CommandResult::Message(msg) = result else {
+            panic!("expected Message, got: {result:?}")
+        };
+        assert!(msg.contains("Live Key Checks"), "msg: {msg}");
+        assert!(msg.contains("1 key(s) probed, 1 unhealthy"), "msg: {msg}");
+        assert!(msg.contains("Fix:"), "msg: {msg}");
+        assert!(msg.contains("ACCOUNT_ID:API_TOKEN"), "msg: {msg}");
     }
 }

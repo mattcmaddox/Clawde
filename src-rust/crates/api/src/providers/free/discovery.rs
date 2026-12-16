@@ -1487,12 +1487,12 @@ mod tests {
 
     #[test]
     fn select_available_model_prefers_catalog_default_when_modelsdev_pick_absent() {
-        let available: Vec<&str> = vec!["m2", "@cf/qwen/qwen3-30b-a3b-fp8", "m1"];
+        let available: Vec<&str> = vec!["m2", "@cf/google/gemma-4-26b-a4b-it", "m1"];
         let auto = HashMap::from([("cloudflare".to_string(), "some-other-model".to_string())]);
         // models.dev pick is not on the live list → catalog default wins.
         assert_eq!(
             select_available_model("cloudflare", &available, &auto).as_deref(),
-            Some("@cf/qwen/qwen3-30b-a3b-fp8")
+            Some("@cf/google/gemma-4-26b-a4b-it")
         );
     }
 
@@ -1612,13 +1612,15 @@ mod tests {
 
     #[test]
     fn select_gemini_model_prefers_catalog_default_when_available() {
-        // gemini-2.5-flash is the catalog default; it wins over the models.dev
-        // pick (a gemma model) because Gemini free tier is quota-based.
-        let available: Vec<&str> = vec!["gemini-2.5-pro", "gemini-2.5-flash", "gemma-3-12b-it"];
+        // gemini-3.5-flash-lite is the catalog default; it wins over the
+        // models.dev pick (a gemma model) because Gemini free tier is
+        // quota-based.
+        let available: Vec<&str> =
+            vec!["gemini-2.5-pro", "gemini-3.5-flash-lite", "gemma-3-12b-it"];
         let auto = HashMap::from([("google".to_string(), "gemma-3-12b-it".to_string())]);
         assert_eq!(
             select_gemini_model(&available, &auto).as_deref(),
-            Some("gemini-2.5-flash")
+            Some("gemini-3.5-flash-lite")
         );
     }
 

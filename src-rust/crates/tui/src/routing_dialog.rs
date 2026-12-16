@@ -1237,33 +1237,30 @@ mod tests {
             Vec::new(),
             vec![
                 ("groq".to_string(), Some(1.0)),
-                ("cerebras".to_string(), Some(1.0)),
+                ("google".to_string(), Some(1.0)),
             ],
             Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            vec![("groq".to_string(), 8), ("cerebras".to_string(), 2)],
+            vec![("groq".to_string(), 8), ("google".to_string(), 2)],
         );
         let rows = dialog.perf_ranking_for(TaskType::CodeGeneration);
-        // groq has enough history (8 ≥ 3) → reliable; cerebras (2) is still
+        // groq has enough history (8 ≥ 3) → reliable; google (2) is still
         // learning; an upstream with no snapshot data → no history, trailing.
         let groq = rows.iter().find(|r| r.upstream_id == "groq").unwrap();
-        let cerebras = rows.iter().find(|r| r.upstream_id == "cerebras").unwrap();
+        let google = rows.iter().find(|r| r.upstream_id == "google").unwrap();
         let no_history = rows.iter().find(|r| r.upstream_id == "zai").unwrap();
         assert_eq!(groq.tier, 0);
-        assert_eq!(cerebras.tier, 1);
+        assert_eq!(google.tier, 1);
         assert_eq!(no_history.tier, 2);
         assert_eq!(groq.dispatches, 8);
-        assert_eq!(cerebras.dispatches, 2);
+        assert_eq!(google.dispatches, 2);
         let groq_pos = rows.iter().position(|r| r.upstream_id == "groq").unwrap();
-        let cerebras_pos = rows
-            .iter()
-            .position(|r| r.upstream_id == "cerebras")
-            .unwrap();
+        let google_pos = rows.iter().position(|r| r.upstream_id == "google").unwrap();
         let no_history_pos = rows.iter().position(|r| r.upstream_id == "zai").unwrap();
-        assert!(groq_pos < cerebras_pos);
-        assert!(cerebras_pos < no_history_pos);
+        assert!(groq_pos < google_pos);
+        assert!(google_pos < no_history_pos);
     }
 
     #[test]

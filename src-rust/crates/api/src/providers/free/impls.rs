@@ -6,8 +6,10 @@
 // and the trait impl), so they live in a single module where Rust privacy
 // allows them to share internals.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -22,7 +24,7 @@ use crate::provider_types::{
     SystemPromptStyle,
 };
 use clawde_core::effort::EffortLevel;
-use clawde_core::types::{ContentBlock, Message, MessageContent};
+use clawde_core::types::{ContentBlock, Message, MessageContent, Role};
 use rand::seq::SliceRandom;
 
 use super::*;
@@ -119,6 +121,64 @@ fn wait_fits_budget(walk_deadline: Option<Instant>, wait_secs: u64) -> bool {
     walk_deadline.is_none_or(|deadline| {
         Instant::now() + std::time::Duration::from_secs(wait_secs) <= deadline
     })
+}
+
+/// Capability gate shared by the plan filter and the hedge planner: an entry
+/// fits only when it handles the request's images, tools, thinking level and
+/// context-size estimate.
+fn chain_entry_fits_request(
+    chain: &[FreeEntry],
+    idx: usize,
+    has_images: bool,
+    has_tools: bool,
+    has_thinking: bool,
+    estimate: u64,
+) -> bool {
+    let Some(entry) = chain.get(idx) else {
+        return true;
+    };
+    if has_images && !entry.upstream.supports_images() {
+        return false;
+    }
+    if has_tools && !entry.upstream.tool_calling {
+        return false;
+    }
+    if has_thinking && !entry.upstream.thinking {
+        return false;
+    }
+    if estimate > 0 && estimate > u64::from(entry.upstream.context_window) {
+        return false;
+    }
+    true
+}
+
+/// Chain entries eligible for a hedged request. Hedging is a dispatch path of
+/// its own, so it must apply the same hard gates as the plan: disabled
+/// upstreams, the effective privacy filter and request capabilities.
+fn hedge_candidate_indices(
+    chain: &[FreeEntry],
+    routing: &RoutingConfig,
+    request: &ProviderRequest,
+    exclude_idx: usize,
+) -> Vec<usize> {
+    let privacy_filter = FreeProvider::effective_privacy_filter(routing, Some(request));
+    let has_images = FreeProvider::request_has_images(request);
+    let has_tools = FreeProvider::request_has_tools(request);
+    let has_thinking = FreeProvider::request_has_thinking(request);
+    let estimate = FreeProvider::estimate_request_tokens(request);
+    (0..chain.len())
+        .filter(|&i| i != exclude_idx)
+        .filter(|&i| {
+            !routing
+                .disabled_upstreams
+                .iter()
+                .any(|id| id == chain[i].upstream.id)
+        })
+        .filter(|&i| FreeProvider::privacy_allows(chain, i, privacy_filter))
+        .filter(|&i| {
+            chain_entry_fits_request(chain, i, has_images, has_tools, has_thinking, estimate)
+        })
+        .collect()
 }
 
 /// The model an entry would serve: its auto-detected override when set, else
@@ -267,7 +327,9 @@ impl FreeProvider {
             )),
             tool_dialect: Arc::new(Mutex::new(ToolDialectState::new(n))),
             liveness: Arc::new(Mutex::new(Vec::new())),
+            model_failure_streaks: Arc::new(Mutex::new(HashMap::new())),
             tool_caps: Arc::new(Mutex::new(Vec::new())),
+            session_affinity: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -344,7 +406,9 @@ impl FreeProvider {
             capacity: Arc::new(Mutex::new(capacity)),
             tool_dialect: Arc::new(Mutex::new(tool_dialect)),
             liveness: Arc::new(Mutex::new(Vec::new())),
+            model_failure_streaks: Arc::new(Mutex::new(HashMap::new())),
             tool_caps: Arc::new(Mutex::new(Vec::new())),
+            session_affinity: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -374,7 +438,9 @@ impl FreeProvider {
     #[allow(dead_code)]
     fn select_backup_provider(&self, exclude_idx: usize) -> usize {
         let available: Vec<usize> = (0..self.chain.len())
-            .filter(|&i| i != exclude_idx && !self.is_in_cooldown(i))
+            .filter(|&i| {
+                i != exclude_idx && !self.is_in_cooldown(i) && !self.is_disabled_upstream(i)
+            })
             .collect();
 
         if available.is_empty() {
@@ -440,6 +506,7 @@ impl FreeProvider {
             // A pin the catalog cannot serve is walked like `auto`: the string
             // names no upstream, so there is nothing to try first.
             PinKind::Auto | PinKind::Unknown => Route::Auto,
+            PinKind::Preset(preset) => Route::Preset(preset),
             PinKind::Family(model_family) => Route::Family { model_family },
             PinKind::Upstream { id, model: pinned } => {
                 let Some(idx) = self.chain.iter().position(|e| e.upstream.id == id) else {
@@ -489,6 +556,28 @@ impl FreeProvider {
         }
     }
 
+    /// Resolve the request's route, honouring `strict_route`.
+    ///
+    /// With `strict_route` set, a pinned `<upstream>/<model>` (or
+    /// `free/<upstream>/<model>`) becomes [`Route::Strict`]: only that exact
+    /// upstream and canonical wire model, with no fallback to the rest of the
+    /// chain. A model that names no single upstream keeps normal routing.
+    fn resolve_request_route(&self, request: &ProviderRequest) -> Route {
+        if request.strict_route {
+            if let Route::Pinned {
+                start_idx,
+                pinned_model,
+            } = self.resolve_route(&request.model)
+            {
+                return Route::Strict {
+                    idx: start_idx,
+                    model: pinned_model,
+                };
+            }
+        }
+        self.resolve_route(&request.model)
+    }
+
     fn circuit_breaker_enabled(&self) -> bool {
         self.routing
             .circuit_breaker
@@ -498,6 +587,44 @@ impl FreeProvider {
 
     fn max_latency_samples(&self) -> usize {
         self.routing.latency.as_ref().map_or(0, |l| l.max_samples)
+    }
+
+    /// Effective privacy filter for a request: the configured filter or a
+    /// request hint, whichever is stricter. A hint can tighten the filter but
+    /// never turn a configured one off.
+    fn effective_privacy_filter(
+        routing: &RoutingConfig,
+        request: Option<&ProviderRequest>,
+    ) -> PrivacyFilter {
+        let requested = request
+            .and_then(|r| r.routing_hints.privacy)
+            .unwrap_or(PrivacyFilter::Off);
+        if matches!(routing.privacy_filter, PrivacyFilter::NoTraining)
+            || matches!(requested, PrivacyFilter::NoTraining)
+        {
+            PrivacyFilter::NoTraining
+        } else {
+            PrivacyFilter::Off
+        }
+    }
+
+    /// Whether chain entry `idx` satisfies `filter`.
+    fn privacy_allows(chain: &[FreeEntry], idx: usize, filter: PrivacyFilter) -> bool {
+        filter == PrivacyFilter::Off
+            || chain
+                .get(idx)
+                .is_some_and(|entry| entry.upstream.training_policy.allows_no_training())
+    }
+
+    /// Enabled chain entries that satisfy the effective privacy filter for
+    /// this request, for the exhaustion suggestion.
+    fn privacy_allowed_indices(&self, request: Option<&ProviderRequest>) -> Vec<usize> {
+        let filter = Self::effective_privacy_filter(&self.routing, request);
+        (0..self.chain.len())
+            .filter(|idx| {
+                !self.is_disabled_upstream(*idx) && Self::privacy_allows(&self.chain, *idx, filter)
+            })
+            .collect()
     }
 
     /// Build the per-attempt (provider, model) sequence for a given request,
@@ -516,6 +643,10 @@ impl FreeProvider {
         let Route::Strict { idx, model } = route else {
             return self.attempt_plan_inner(route, request);
         };
+        let filter = Self::effective_privacy_filter(&self.routing, request);
+        if !Self::privacy_allows(&self.chain, *idx, filter) {
+            return Vec::new();
+        }
         vec![(*idx, model.clone())]
     }
 
@@ -524,21 +655,25 @@ impl FreeProvider {
         route: &Route,
         request: Option<&ProviderRequest>,
     ) -> Vec<(usize, String)> {
-        let plan = match self.routing.strategy {
-            // Auto is the smart default — it routes by task just like the
-            // explicit TaskBased strategy (audit spec §8.4).
-            RoutingStrategy::Auto | RoutingStrategy::TaskBased => {
-                self.attempt_plan_task(route, request)
-            }
-            RoutingStrategy::RandomFailover => self.attempt_plan_random(route),
-            RoutingStrategy::LatencyBased => self.attempt_plan_latency(route),
-            RoutingStrategy::Sequential => self.attempt_plan_sequential(route),
+        let plan = match route {
+            Route::Preset(preset) => self.attempt_plan_preset(*preset),
+            _ => match self.routing.strategy {
+                // Auto is the smart default — it routes by task just like the
+                // explicit TaskBased strategy (audit spec §8.4).
+                RoutingStrategy::Auto | RoutingStrategy::TaskBased => {
+                    self.attempt_plan_task(route, request)
+                }
+                RoutingStrategy::RandomFailover => self.attempt_plan_random(route),
+                RoutingStrategy::LatencyBased => self.attempt_plan_latency(route),
+                RoutingStrategy::Sequential => self.attempt_plan_sequential(route),
+            },
         };
 
-        // Apply the user-configured disabled-upstream list after the strategy
-        // has built its plan, then the per-request capability gate. Keeping
-        // these as one final gate ensures pinned, family, task-preferred,
-        // sequential, random, and latency routes all honor the same settings.
+        // Apply the user-configured disabled-upstream list and the effective
+        // privacy filter after the strategy has built its plan, then the
+        // per-request capability gate. Keeping these as one final gate ensures
+        // pinned, family, task-preferred, sequential, random, and latency
+        // routes all honor the same settings.
         // Unknown ids are harmless: they simply never match an active chain
         // entry.
         //
@@ -549,9 +684,11 @@ impl FreeProvider {
         let has_tools = request.map(Self::request_has_tools).unwrap_or(false);
         let has_thinking = request.map(Self::request_has_thinking).unwrap_or(false);
         let estimate = request.map(Self::estimate_request_tokens).unwrap_or(0);
+        let privacy_filter = Self::effective_privacy_filter(&self.routing, request);
         let plan: Vec<(usize, String)> = plan
             .into_iter()
             .filter(|(idx, _)| !self.is_disabled_upstream(*idx))
+            .filter(|(idx, _)| Self::privacy_allows(&self.chain, *idx, privacy_filter))
             .filter(|(idx, _)| {
                 self.entry_fits_request(*idx, has_images, has_tools, has_thinking, estimate)
             })
@@ -562,21 +699,33 @@ impl FreeProvider {
         // rate limit and must never be retried, so leaving it in the plan burns
         // a request on every turn. `Unknown` and `Indeterminate` pass through —
         // a cold or unreachable gate must not disable the whole chain.
+        // Model quarantine is separate and drops only the matching model row,
+        // leaving the upstream's other models available.
         let mut plan: Vec<(usize, String)> = plan
             .into_iter()
-            .filter(|(idx, _)| {
-                let state = self.liveness_of(self.chain[*idx].upstream.id);
-                if state.is_usable() {
-                    return true;
+            .filter(|(idx, model)| {
+                let upstream_id = self.chain[*idx].upstream.id;
+                let state = self.liveness_of(upstream_id);
+                if !state.is_usable() {
+                    tracing::debug!(
+                        "free chain: dropping {} ({}) — {} is {}",
+                        upstream_id,
+                        self.chain[*idx].upstream.title,
+                        self.model_for_entry(*idx),
+                        state.label()
+                    );
+                    return false;
                 }
-                tracing::debug!(
-                    "free chain: dropping {} ({}) — {} is {}",
-                    self.chain[*idx].upstream.id,
-                    self.chain[*idx].upstream.title,
-                    self.model_for_entry(*idx),
-                    state.label()
-                );
-                false
+                if let Some(secs) = self.model_quarantine_remaining_secs(upstream_id, model) {
+                    tracing::debug!(
+                        "free chain: dropping {} model {} — quarantined for {}s",
+                        upstream_id,
+                        model,
+                        secs
+                    );
+                    return false;
+                }
+                true
             })
             .collect();
 
@@ -643,6 +792,36 @@ impl FreeProvider {
                         let cap_ok = up.max_tokens_cap.is_none_or(|cap| cap >= needed);
                         u8::from(!(up.thinking && cap_ok))
                     });
+                }
+            }
+            // Sticky session affinity: for `free/auto`, put the exact
+            // (upstream, model) pair that last succeeded for this conversation
+            // first. Applied after capability/liveness filtering and before the
+            // capacity sort, so a now-full or capped lane still gets demoted
+            // while healthy fallbacks remain intact. Pinned, family, preset and
+            // strict routes ignore it.
+            if matches!(route, Route::Auto) {
+                if let Some(request) = request {
+                    if let Some(key) = Self::session_affinity_key(request) {
+                        let sticky = {
+                            let store = self
+                                .session_affinity
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            store
+                                .iter()
+                                .find(|(k, _, _)| *k == key)
+                                .map(|(_, upstream, model)| (upstream.clone(), model.clone()))
+                        };
+                        if let Some((sticky_upstream, sticky_model)) = sticky {
+                            plan.sort_by_key(|(idx, model)| {
+                                let uid = self.chain[*idx].upstream.id;
+                                u8::from(
+                                    !(uid == sticky_upstream.as_str() && *model == sticky_model),
+                                )
+                            });
+                        }
+                    }
                 }
             }
             let capacity = self.capacity.lock().unwrap();
@@ -761,22 +940,14 @@ impl FreeProvider {
         has_thinking: bool,
         estimate: u64,
     ) -> bool {
-        let Some(entry) = self.chain.get(idx) else {
-            return true;
-        };
-        if has_images && !entry.upstream.supports_images() {
-            return false;
-        }
-        if has_tools && !entry.upstream.tool_calling {
-            return false;
-        }
-        if has_thinking && !entry.upstream.thinking {
-            return false;
-        }
-        if estimate > 0 && estimate > u64::from(entry.upstream.context_window) {
-            return false;
-        }
-        true
+        chain_entry_fits_request(
+            &self.chain,
+            idx,
+            has_images,
+            has_tools,
+            has_thinking,
+            estimate,
+        )
     }
 
     /// Whether the request carries any image content block. Image-bearing
@@ -810,13 +981,58 @@ impl FreeProvider {
         clawde_core::message_utils::estimate_messages_tokens(&request.messages)
     }
 
+    /// When the privacy filter leaves no enabled upstream, explain which
+    /// upstreams were excluded and why.
+    fn privacy_block_reason(&self, request: &ProviderRequest) -> Option<String> {
+        let filter = Self::effective_privacy_filter(&self.routing, Some(request));
+        if filter.is_off() {
+            return None;
+        }
+        if let Route::Strict { idx, .. } = self.resolve_request_route(request) {
+            if !Self::privacy_allows(&self.chain, idx, filter) {
+                if let Some(upstream) = self.chain.get(idx).map(|entry| entry.upstream) {
+                    return Some(format!(
+                        "privacy filter '{}' excludes the pinned upstream {} ({})",
+                        filter.as_str(),
+                        upstream.id,
+                        upstream.training_policy.as_str()
+                    ));
+                }
+            }
+        }
+        let enabled: Vec<usize> = (0..self.chain.len())
+            .filter(|idx| !self.is_disabled_upstream(*idx))
+            .collect();
+        if enabled.is_empty()
+            || enabled
+                .iter()
+                .any(|idx| Self::privacy_allows(&self.chain, *idx, filter))
+        {
+            return None;
+        }
+        let excluded: Vec<String> = enabled
+            .iter()
+            .map(|idx| {
+                let upstream = self.chain[*idx].upstream;
+                format!("{} ({})", upstream.id, upstream.training_policy.as_str())
+            })
+            .collect();
+        Some(format!(
+            "privacy filter '{}' excludes every enabled upstream: {} — add a no-training upstream or disable the filter",
+            filter.as_str(),
+            excluded.join(", ")
+        ))
+    }
+
     /// When the capability gate filters out every upstream, produce a
     /// user-actionable reason. The generic "all may be in cooldown" message is
     /// misleading for image/context-filtered plans — an image request with no
     /// vision upstream configured is a configuration gap, not a cooldown.
     fn capability_block_reason(&self, request: &ProviderRequest) -> Option<String> {
+        let privacy_filter = Self::effective_privacy_filter(&self.routing, Some(request));
         let available: Vec<usize> = (0..self.chain.len())
             .filter(|idx| !self.is_disabled_upstream(*idx))
+            .filter(|idx| Self::privacy_allows(&self.chain, *idx, privacy_filter))
             .collect();
         if Self::request_has_images(request)
             && !available
@@ -909,8 +1125,9 @@ impl FreeProvider {
                 }
             }
             Route::Auto => {}
-            // Strict is handled in attempt_plan() before this function.
-            Route::Strict { .. } => {}
+            // Strict is handled in attempt_plan() and Preset in
+            // attempt_plan_inner() before this function.
+            Route::Strict { .. } | Route::Preset(_) => {}
         }
 
         // Task-preferred upstreams first, then every remaining upstream in
@@ -1047,8 +1264,9 @@ impl FreeProvider {
                 }
                 plan
             }
-            // Strict is handled in attempt_plan() before this function.
-            Route::Strict { .. } => vec![],
+            // Strict is handled in attempt_plan() and Preset in
+            // attempt_plan_inner() before this function.
+            Route::Strict { .. } | Route::Preset(_) => vec![],
         }
     }
 
@@ -1129,8 +1347,9 @@ impl FreeProvider {
                     .flatten()
                     .collect()
             }
-            // Strict is handled in attempt_plan() before this function.
-            Route::Strict { .. } => vec![],
+            // Strict is handled in attempt_plan() and Preset in
+            // attempt_plan_inner() before this function.
+            Route::Strict { .. } | Route::Preset(_) => vec![],
         }
     }
 
@@ -1221,9 +1440,119 @@ impl FreeProvider {
                 family.extend(rest);
                 family
             }
-            // Strict is handled in attempt_plan() before this function.
-            Route::Strict { .. } => vec![],
+            // Strict is handled in attempt_plan() and Preset in
+            // attempt_plan_inner() before this function.
+            Route::Strict { .. } | Route::Preset(_) => vec![],
         }
+    }
+
+    /// Named-preset plan (`free/fast`, `free/quality`, `free/spread`).
+    ///
+    /// Quality keeps catalog order. Fast orders by observed TTFT (falling back
+    /// to total latency), with untried lanes last. Spread puts the fewest
+    /// dispatched upstreams first so limited free quotas are shared instead of
+    /// drained from one lane. Every ordering is stable, so per-upstream
+    /// primary/fallback rows stay adjacent and ties keep catalog order.
+    fn attempt_plan_preset(&self, preset: RoutingPreset) -> Vec<(usize, String)> {
+        let mut order: Vec<usize> = (0..self.chain.len()).collect();
+        match preset {
+            RoutingPreset::Quality => {}
+            RoutingPreset::Fast => {
+                let lat = self
+                    .latencies
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                order.sort_by(|&a, &b| {
+                    let score = |idx: usize| {
+                        let ttft = lat.avg_ttft(idx);
+                        if ttft < f64::MAX {
+                            ttft
+                        } else {
+                            lat.avg_latency(idx)
+                        }
+                    };
+                    score(a)
+                        .partial_cmp(&score(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            RoutingPreset::Spread => {
+                let lat = self
+                    .latencies
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                order.sort_by_key(|&idx| lat.dispatches(idx));
+            }
+        }
+        order
+            .into_iter()
+            .flat_map(|idx| self.plan_rows_for_entry(idx))
+            .collect()
+    }
+
+    /// Sticky `free/auto` session key. An explicit
+    /// `routing_hints.session_id` takes precedence over the prompt fallback
+    /// and is domain-tagged so the raw id is never kept. Without one, the key
+    /// is a stable hash of the first user message's text (also domain-tagged).
+    /// No prompt text leaves this function; only the hash is kept in memory.
+    /// Returns `None` when there is no session id and the conversation has no
+    /// user text yet (e.g. an image-only first turn).
+    fn session_affinity_key(request: &ProviderRequest) -> Option<u64> {
+        let mut hasher = DefaultHasher::new();
+        if let Some(session_id) = request
+            .routing_hints
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            "clawde-session".hash(&mut hasher);
+            session_id.hash(&mut hasher);
+            return Some(hasher.finish());
+        }
+        "clawde-prompt".hash(&mut hasher);
+        let first_user = request.messages.iter().find(|m| m.role == Role::User)?;
+        let mut has_text = false;
+        match &first_user.content {
+            MessageContent::Text(text) => {
+                text.hash(&mut hasher);
+                has_text = true;
+            }
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    if let ContentBlock::Text { text } = block {
+                        text.hash(&mut hasher);
+                        has_text = true;
+                    }
+                }
+            }
+        }
+        has_text.then(|| hasher.finish())
+    }
+
+    /// Record a successful `free/auto` dispatch for sticky routing. Keeps the
+    /// newest entry at the back and evicts the oldest beyond the cap.
+    fn record_session_affinity_in(
+        store: &Mutex<VecDeque<(u64, String, String)>>,
+        request: &ProviderRequest,
+        upstream_id: &str,
+        model: &str,
+    ) {
+        let Some(key) = Self::session_affinity_key(request) else {
+            return;
+        };
+        let mut store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.retain(|(existing, _, _)| *existing != key);
+        store.push_back((key, upstream_id.to_string(), model.to_string()));
+        while store.len() > SESSION_AFFINITY_MAX_ENTRIES {
+            store.pop_front();
+        }
+    }
+
+    fn record_session_affinity(&self, request: &ProviderRequest, upstream_id: &str, model: &str) {
+        Self::record_session_affinity_in(&self.session_affinity, request, upstream_id, model);
     }
 
     /// Decide whether another upstream may receive this logical request.
@@ -1327,7 +1656,9 @@ impl FreeProvider {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Some(existing) = store.iter_mut().find(|r| r.upstream_id == upstream_id) {
+        if let Some(existing) = store.iter_mut().find(|r| {
+            r.upstream_id == upstream_id && !matches!(r.state, Liveness::Quarantined { .. })
+        }) {
             let terminal_still_valid =
                 matches!(existing.state, Liveness::Gone | Liveness::Unauthorized)
                     && now.saturating_sub(existing.observed_at_unix)
@@ -1349,21 +1680,43 @@ impl FreeProvider {
         });
     }
 
-    /// This provider's cached liveness verdict for an upstream.
+    /// This provider's cached liveness verdict for an upstream. Model
+    /// quarantine records are skipped; use [`Self::model_quarantine_remaining_secs`]
+    /// for those.
     fn liveness_of(&self, upstream_id: &str) -> Liveness {
         match self.liveness.lock() {
             Ok(store) => store
                 .iter()
-                .find(|r| r.upstream_id == upstream_id)
+                .find(|r| {
+                    r.upstream_id == upstream_id && !matches!(r.state, Liveness::Quarantined { .. })
+                })
                 .map(|r| r.state)
                 .unwrap_or(Liveness::Unknown),
             Err(poisoned) => poisoned
                 .into_inner()
                 .iter()
-                .find(|r| r.upstream_id == upstream_id)
+                .find(|r| {
+                    r.upstream_id == upstream_id && !matches!(r.state, Liveness::Quarantined { .. })
+                })
                 .map(|r| r.state)
                 .unwrap_or(Liveness::Unknown),
         }
+    }
+
+    fn record_model_quarantine(&self, upstream_id: &str, model: &str) {
+        crate::providers::free::record_model_quarantine_in(&self.liveness, upstream_id, model);
+    }
+
+    fn model_quarantine_remaining_secs(&self, upstream_id: &str, model: &str) -> Option<u64> {
+        crate::providers::free::model_quarantine_remaining_secs_in(
+            &self.liveness,
+            upstream_id,
+            model,
+        )
+    }
+
+    fn clear_model_quarantine(&self, upstream_id: &str, model: &str) {
+        crate::providers::free::clear_model_quarantine_in(&self.liveness, upstream_id, model);
     }
 
     /// `(upstream_id, model)` pairs currently capped, for quota switching.
@@ -1446,31 +1799,153 @@ impl FreeProvider {
     fn observe_liveness(&self, idx: usize, model: &str, err: Option<&ProviderError>) {
         use crate::provider_error::RecoveryClass;
         let upstream_id = self.chain[idx].upstream.id;
-        let state = match err {
-            None => Liveness::Dispatchable,
-            Some(err) => match err.recovery_class() {
-                RecoveryClass::ModelUnavailable => Liveness::Gone,
-                RecoveryClass::InvalidCredential => Liveness::Unauthorized,
-                RecoveryClass::RateLimited => Liveness::RateLimited {
-                    retry_after_secs: err.retry_after_secs(),
-                },
-                // Out of credits. This is only evidence that the whole upstream
-                // is finished when the provider's profile says so: cerebras'
-                // $5 trial never refills, while a Cline 402 just means a paid
-                // model id was requested and its free models still work.
-                RecoveryClass::QuotaExhausted
-                    if crate::providers::free::cooldown_profiles()
-                        .profile_for(upstream_id)
-                        .no_credits_is_terminal =>
-                {
-                    Liveness::Unauthorized
-                }
-                // Quota, 5xx, context overflow, and everything else are not
-                // evidence about whether the model exists.
-                _ => return,
+        if err.is_none() {
+            let streak_key = (upstream_id.to_string(), model.to_string());
+            self.model_failure_streaks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&streak_key);
+            self.clear_model_quarantine(upstream_id, model);
+            self.record_liveness(upstream_id, model, Liveness::Dispatchable);
+            return;
+        }
+        let err = match err {
+            Some(err) => err,
+            None => return,
+        };
+        let state = match err.recovery_class() {
+            RecoveryClass::ModelUnavailable => Liveness::Gone,
+            RecoveryClass::InvalidCredential => Liveness::Unauthorized,
+            RecoveryClass::RateLimited => Liveness::RateLimited {
+                retry_after_secs: err.retry_after_secs(),
             },
+            // A model/request rejection is not upstream-wide evidence: one
+            // bad model row must not drop the whole upstream. Repeated
+            // rejections (two in a row) quarantine just that model for a TTL.
+            RecoveryClass::MalformedRequest | RecoveryClass::UnsupportedCapability => {
+                let streak_key = (upstream_id.to_string(), model.to_string());
+                let failures = {
+                    let mut streaks = self
+                        .model_failure_streaks
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let count = streaks.entry(streak_key).or_insert(0);
+                    *count = count.saturating_add(1);
+                    *count
+                };
+                if failures >= 2 {
+                    self.record_model_quarantine(upstream_id, model);
+                }
+                return;
+            }
+            // Out of credits. This is only evidence that the whole upstream
+            // is finished when the provider's profile says so: cerebras'
+            // $5 trial never refills, while a Cline 402 just means a paid
+            // model id was requested and its free models still work.
+            RecoveryClass::QuotaExhausted
+                if crate::providers::free::cooldown_profiles()
+                    .profile_for(upstream_id)
+                    .no_credits_is_terminal =>
+            {
+                Liveness::Unauthorized
+            }
+            // Quota, 5xx, context overflow, and everything else are not
+            // evidence about whether the model exists.
+            _ => return,
         };
         self.record_liveness(upstream_id, model, state);
+    }
+
+    /// Probe each configured upstream model for the capabilities its catalog
+    /// row claims: chat, streaming, tools, and vision. Rejections quarantine
+    /// the broken model row for [`MODEL_QUARANTINE_SECS`]; auth, rate-limit,
+    /// and transport failures are reported as inconclusive and never quarantine.
+    pub async fn run_capability_audit(&self) -> Vec<CapabilityConformance> {
+        use super::conformance::{
+            audit_targets, canary_request, stream_error_verdict, tool_call_verdict,
+            verdict_for_error,
+        };
+        use futures::StreamExt;
+
+        const PROBE_TIMEOUT_SECS: u64 = 15;
+        let mut results = Vec::new();
+        for entry in &self.chain {
+            for target in audit_targets(&entry.upstream, entry.effective_model.as_deref()) {
+                for capability in target.capabilities {
+                    let request = canary_request(&target.model, capability);
+                    let probe = async {
+                        match capability {
+                            ConformanceCapability::Chat
+                            | ConformanceCapability::Tools
+                            | ConformanceCapability::Vision => {
+                                match entry.provider.create_message(request).await {
+                                    Ok(response) => match capability {
+                                        ConformanceCapability::Tools => {
+                                            tool_call_verdict(&response.content)
+                                        }
+                                        _ => ConformanceVerdict::Pass,
+                                    },
+                                    Err(err) => verdict_for_error(&err),
+                                }
+                            }
+                            ConformanceCapability::Streaming => {
+                                match entry.provider.create_message_stream(request).await {
+                                    Err(err) => verdict_for_error(&err),
+                                    Ok(mut stream) => {
+                                        let mut verdict = ConformanceVerdict::Pass;
+                                        while let Some(item) = stream.next().await {
+                                            match item {
+                                                Ok(StreamEvent::Error {
+                                                    error_type,
+                                                    message,
+                                                }) => {
+                                                    verdict =
+                                                        stream_error_verdict(&error_type, &message);
+                                                    break;
+                                                }
+                                                Ok(_) => {}
+                                                Err(err) => {
+                                                    verdict = verdict_for_error(&err);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        verdict
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let verdict = match tokio::time::timeout(
+                        std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
+                        probe,
+                    )
+                    .await
+                    {
+                        Ok(verdict) => verdict,
+                        Err(_) => ConformanceVerdict::Inconclusive(format!(
+                            "probe timed out after {}s",
+                            PROBE_TIMEOUT_SECS
+                        )),
+                    };
+                    if verdict.is_fail()
+                        && matches!(
+                            capability,
+                            ConformanceCapability::Chat | ConformanceCapability::Streaming
+                        )
+                    {
+                        self.record_model_quarantine(entry.upstream.id, &target.model);
+                    }
+                    results.push(CapabilityConformance {
+                        upstream_id: entry.upstream.id.to_string(),
+                        model: target.model.clone(),
+                        capability,
+                        verdict,
+                    });
+                }
+            }
+        }
+        results
     }
 
     fn record_failure(&self, idx: usize, task: TaskType) {
@@ -1732,6 +2207,145 @@ fn join_capped_upstream_errors(errors: &[String]) -> String {
     )
 }
 
+/// Structured context collected while an upstream walk fails. Drives
+/// [`ProviderError::Exhausted`] so a caller can see which upstreams were tried,
+/// the soonest recovery wait, a suggested next model, and the last real 4xx
+/// rejection.
+#[derive(Debug, Clone, Default)]
+struct ExhaustionTracker {
+    tried_upstreams: Vec<String>,
+    last_rejection: Option<ProviderError>,
+    rate_limit_candidates: Vec<(usize, String, u64)>,
+    failures: u32,
+    rate_limit_failures: u32,
+}
+
+impl ExhaustionTracker {
+    fn note_tried(&mut self, upstream_id: &str) {
+        if !self.tried_upstreams.iter().any(|id| id == upstream_id) {
+            self.tried_upstreams.push(upstream_id.to_string());
+        }
+    }
+
+    fn note_failure(&mut self, upstream_id: &str, err: &ProviderError) {
+        self.note_tried(upstream_id);
+        self.failures = self.failures.saturating_add(1);
+        if matches!(
+            err,
+            ProviderError::RateLimited { .. } | ProviderError::QuotaExceeded { .. }
+        ) {
+            self.rate_limit_failures = self.rate_limit_failures.saturating_add(1);
+        }
+        if is_real_4xx_rejection(err) {
+            self.last_rejection = Some(err.clone());
+        }
+    }
+
+    fn note_failure_without_error(&mut self, upstream_id: &str) {
+        self.note_tried(upstream_id);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn all_rate_limited(&self) -> bool {
+        self.failures > 0 && self.rate_limit_failures == self.failures
+    }
+}
+
+/// Whether `err` is a genuine client-side rejection that should be preserved
+/// when the rest of the chain is exhausted. Rate-limit/quota responses, timeout
+/// statuses and transient server errors are not rejections of the request.
+fn is_real_4xx_rejection(err: &ProviderError) -> bool {
+    use ProviderError::*;
+    match err {
+        InvalidRequest { .. }
+        | ModelNotFound { .. }
+        | ContextOverflow { .. }
+        | AuthFailed { .. }
+        | ContentFiltered { .. } => true,
+        Other {
+            status: Some(status),
+            ..
+        }
+        | ServerError {
+            status: Some(status),
+            ..
+        } => (400..=499).contains(status) && !matches!(status, 402 | 408 | 425 | 429),
+        _ => false,
+    }
+}
+
+/// Build the structured chain-exhaustion error. The message keeps the
+/// historical `free-mode upstreams exhausted` prefix and error list, then
+/// appends the tried upstreams, wait time and suggested model.
+#[allow(clippy::too_many_arguments)]
+fn build_exhausted_error(
+    provider: &ProviderId,
+    chain: &[FreeEntry],
+    cooldown: &Mutex<CooldownState>,
+    is_auto_route: bool,
+    upstream_errors: &[String],
+    fallback_message: &str,
+    allowed_indices: &[usize],
+    tracker: &ExhaustionTracker,
+) -> ProviderError {
+    let base = if upstream_errors.is_empty() {
+        if fallback_message.trim().is_empty() {
+            "free-mode upstreams exhausted".to_string()
+        } else {
+            fallback_message.to_string()
+        }
+    } else {
+        format!(
+            "free-mode upstreams exhausted: {}",
+            join_capped_upstream_errors(upstream_errors)
+        )
+    };
+    let recovery = soonest_chain_recovery(chain, cooldown, &tracker.rate_limit_candidates);
+    let retry_after_secs = recovery.as_ref().map(|(_, _, wait_secs)| *wait_secs);
+    let suggested_model = if !is_auto_route {
+        (!allowed_indices.is_empty()).then(|| "free/auto".to_string())
+    } else if let Some((idx, model, _)) = recovery.as_ref() {
+        chain
+            .get(*idx)
+            .map(|entry| format!("free/{}/{}", entry.upstream.id, model))
+    } else {
+        let next = allowed_indices
+            .iter()
+            .copied()
+            .find(|idx| {
+                !tracker
+                    .tried_upstreams
+                    .iter()
+                    .any(|id| chain.get(*idx).is_some_and(|entry| entry.upstream.id == id))
+            })
+            .or_else(|| allowed_indices.first().copied());
+        next.and_then(|idx| {
+            chain
+                .get(idx)
+                .map(|entry| format!("free/{}/{}", entry.upstream.id, entry_model(chain, idx)))
+        })
+    };
+    let mut message = base;
+    if !tracker.tried_upstreams.is_empty() {
+        message.push_str(&format!("; tried: {}", tracker.tried_upstreams.join(", ")));
+    }
+    if let Some(wait_secs) = retry_after_secs {
+        message.push_str(&format!("; retry after {wait_secs}s"));
+    }
+    if let Some(suggested) = &suggested_model {
+        message.push_str(&format!("; suggested model: {suggested}"));
+    }
+    ProviderError::Exhausted {
+        provider: provider.clone(),
+        message,
+        tried: tracker.tried_upstreams.clone().into_boxed_slice(),
+        retry_after_secs,
+        suggested_model: suggested_model.map(Into::into),
+        last_rejection: tracker.last_rejection.clone().map(Box::new),
+        rate_limited: tracker.all_rate_limited(),
+    }
+}
+
 /// Wraps an upstream stream and automatically re-dispatches to the next
 /// plan entry when the current stream produces a completely empty
 /// completion (HTTP 200 + zero text + zero tool calls + `end_turn`).
@@ -1762,6 +2376,8 @@ struct RetryingFreeStream {
     routing: RoutingConfig,
     profiles: Arc<ProviderProfiles>,
     request: ProviderRequest,
+    /// Shared sticky-session table, updated when this stream completes.
+    session_affinity: Arc<Mutex<VecDeque<(u64, String, String)>>>,
     /// Classified task for the request — tags every attempt's success /
     /// failure counters for the per-task success-rate view (spec §8.6).
     task: TaskType,
@@ -1815,11 +2431,8 @@ struct RetryingFreeStream {
     /// Per-upstream same-upstream retry counts. Transient errors before
     /// first byte retry the same upstream with exponential backoff.
     same_upstream_retries: HashMap<usize, u32>,
-    /// Rate-limit recovery candidates seen this walk: `(chain_idx, model,
-    /// wait_secs)` — one entry per upstream, holding its most recent hint (or
-    /// [`RATE_LIMIT_WINDOW_FLOOR_SECS`]) so the soonest recovery can be picked
-    /// across repeated whole-chain rounds.
-    rate_limit_recoveries: Vec<(usize, String, u64)>,
+    /// Structured exhaustion details accumulated across this walk.
+    exhaustion: ExhaustionTracker,
     /// How many times the request has been rewritten to continue an interrupted
     /// response (see [`CONTINUATION_INSTRUCTION`]). Bounds the continuation
     /// loop so a repeatedly-failing upstream cannot append turns forever.
@@ -1860,6 +2473,10 @@ struct RetryingFreeStream {
     /// Shared structured-vs-prose tool-call tally used by the routing gate to
     /// demote prose-prone upstreams on future tool-bearing requests.
     tool_dialect: Arc<Mutex<ToolDialectState>>,
+    /// Whether this stream was dispatched on a strict route. Strict routes
+    /// never fall back to another upstream, so whole-chain rate-limit recovery
+    /// is disabled; same-upstream retries of the pinned model stay.
+    strict_route: bool,
 }
 
 impl RetryingFreeStream {
@@ -1895,7 +2512,10 @@ impl RetryingFreeStream {
         upstream_model: String,
         remaining_plan: VecDeque<(usize, String)>,
         is_auto_route: bool,
+        strict_route: bool,
         upstream_errors: Vec<String>,
+        exhaustion: ExhaustionTracker,
+        session_affinity: Arc<Mutex<VecDeque<(u64, String, String)>>>,
     ) -> Self {
         let task = classify_request(&request);
         // Compute before the struct literal below moves `request`/`remaining_plan`.
@@ -1910,6 +2530,7 @@ impl RetryingFreeStream {
             routing,
             profiles,
             request,
+            session_affinity,
             task,
             remaining_plan,
             current,
@@ -1923,6 +2544,7 @@ impl RetryingFreeStream {
             parallel_idx: 0,
             parallel_model: String::new(),
             is_auto_route,
+            strict_route,
             attempt_text: String::new(),
             attempt_thinking: String::new(),
             attempt_tool_count: 0,
@@ -1941,9 +2563,9 @@ impl RetryingFreeStream {
             // exhaustion message reports the WHOLE chain's errors, not just
             // the ones observed after the first stream started.
             upstream_errors,
+            exhaustion,
             hedge_state: HedgeState::default(),
             same_upstream_retries: HashMap::new(),
-            rate_limit_recoveries: Vec::new(),
             continuation_rounds: 0,
             tool_block_index: None,
             continuation_prefix: String::new(),
@@ -1984,8 +2606,11 @@ impl RetryingFreeStream {
         upstream_model: String,
         remaining_plan: VecDeque<(usize, String)>,
         is_auto_route: bool,
+        strict_route: bool,
         upstream_errors: Vec<String>,
+        exhaustion: ExhaustionTracker,
         delay: SameRetryDelay,
+        session_affinity: Arc<Mutex<VecDeque<(u64, String, String)>>>,
     ) -> Self {
         let mut state = Self::new(
             chain,
@@ -2001,7 +2626,10 @@ impl RetryingFreeStream {
             upstream_model.clone(),
             remaining_plan,
             is_auto_route,
+            strict_route,
             upstream_errors,
+            exhaustion,
+            session_affinity,
         );
         // The caller hands off on the first pre-stream failure for `idx`, so
         // the stream's per-upstream count starts empty and
@@ -2102,8 +2730,11 @@ impl RetryingFreeStream {
                         "FreeProvider: hedge to upstream {} responded, using it",
                         self.hedge_state.hedge_provider_idx
                     );
-                    // Cancel the primary if it's still running
+                    // Cancel the primary if it's still running, then switch
+                    // attribution to the provider that actually serves us.
                     self.cancel_primary();
+                    self.current_idx = self.hedge_state.hedge_provider_idx;
+                    self.current_model = self.hedge_state.hedge_model.clone();
                     self.hedge_state.hedge_in_flight = false;
                     self.hedge_state.hedge_response = None;
                     Some(stream)
@@ -2146,10 +2777,11 @@ impl RetryingFreeStream {
     }
 
     /// Select a backup provider using Power of Two Choices (P2C).
+    /// Candidates pass the same hard gates as the primary plan (disabled
+    /// upstreams, privacy filter, request capabilities).
     fn select_backup_provider(&self, exclude_idx: usize) -> usize {
-        let available: Vec<usize> = (0..self.chain.len())
-            .filter(|&i| i != exclude_idx)
-            .collect();
+        let available =
+            hedge_candidate_indices(&self.chain, &self.routing, &self.request, exclude_idx);
 
         if available.is_empty() {
             return exclude_idx;
@@ -2250,7 +2882,7 @@ impl RetryingFreeStream {
         if rate_limited {
             let model = self.current_model.clone();
             upsert_rate_limit_recovery(
-                &mut self.rate_limit_recoveries,
+                &mut self.exhaustion.rate_limit_candidates,
                 self.current_idx,
                 &model,
                 err.retry_after_secs()
@@ -2258,6 +2890,7 @@ impl RetryingFreeStream {
             );
         }
         let chain_recovery = rate_limited
+            && !self.strict_route
             && self.routing.fallback_retries > 0
             && !self.walk_budget_exhausted()
             && !self.has_servable_plan_entry();
@@ -2267,9 +2900,11 @@ impl RetryingFreeStream {
             // by the walk budget — instead of failing the turn after one
             // too-short wait. A wait that would overshoot the budget is not
             // started; the caller reports exhaustion instead.
-            if let Some((idx, model, wait_secs)) =
-                soonest_chain_recovery(&self.chain, &self.cooldown, &self.rate_limit_recoveries)
-            {
+            if let Some((idx, model, wait_secs)) = soonest_chain_recovery(
+                &self.chain,
+                &self.cooldown,
+                &self.exhaustion.rate_limit_candidates,
+            ) {
                 if wait_fits_budget(self.walk_deadline, wait_secs) {
                     tracing::warn!(
                         "FreeProvider: whole chain rate-limited — waiting {}s for {} before retrying it",
@@ -2458,6 +3093,15 @@ impl RetryingFreeStream {
             lat.snapshot()
         };
         LatencyState::persist_snapshot(snapshot);
+        if self.is_auto_route {
+            let upstream_id = self.chain[idx].upstream.id;
+            FreeProvider::record_session_affinity_in(
+                &self.session_affinity,
+                &self.request,
+                upstream_id,
+                &self.current_model,
+            );
+        }
     }
 
     fn record_failure(&self, idx: usize) {
@@ -2517,6 +3161,30 @@ impl RetryingFreeStream {
         let mut cd = self.cooldown.lock().unwrap();
         cd.prune_expired();
         cd.apply_upstream_cooldown(idx, secs);
+    }
+
+    fn exhaustion_error(&self, fallback_message: &str) -> ProviderError {
+        let filter = FreeProvider::effective_privacy_filter(&self.routing, Some(&self.request));
+        let allowed_indices: Vec<usize> = (0..self.chain.len())
+            .filter(|idx| {
+                !self
+                    .routing
+                    .disabled_upstreams
+                    .iter()
+                    .any(|id| id == self.chain[*idx].upstream.id)
+                    && FreeProvider::privacy_allows(&self.chain, *idx, filter)
+            })
+            .collect();
+        build_exhausted_error(
+            &ProviderId::new("free"),
+            &self.chain,
+            &self.cooldown,
+            self.is_auto_route,
+            &self.upstream_errors,
+            fallback_message,
+            &allowed_indices,
+            &self.exhaustion,
+        )
     }
 
     fn reset_attempt(&mut self) {
@@ -2706,6 +3374,7 @@ impl RetryingFreeStream {
         self.record_failure(prev_chain_idx);
         let _cooled = self.record_empty(prev_chain_idx);
         let uid = self.chain[prev_chain_idx].upstream.id;
+        self.exhaustion.note_failure_without_error(uid);
         let reason = format!("{}: switching from empty completion", uid);
         self.latencies
             .lock()
@@ -2826,8 +3495,12 @@ impl Stream for RetryingFreeStream {
             if self.should_start_hedge() {
                 let backup_idx = self.select_backup_provider(self.current_idx);
                 if backup_idx != self.current_idx {
-                    // Use the same model as the primary request
-                    let backup_model = self.request.model.clone();
+                    let backup_model = self
+                        .remaining_plan
+                        .iter()
+                        .find(|(idx, _)| *idx == backup_idx)
+                        .map(|(_, model)| model.clone())
+                        .unwrap_or_else(|| entry_model(&self.chain, backup_idx));
                     self.start_hedge_request(backup_idx, backup_model);
                 }
             }
@@ -2851,6 +3524,7 @@ impl Stream for RetryingFreeStream {
                                 .lock()
                                 .unwrap()
                                 .record_failure_reason(self.current_idx, reason.clone());
+                            self.exhaustion.note_failure(uid, &err);
                             // Rate limits fail over to another provider while
                             // one is still dispatchable, and otherwise run the
                             // single whole-chain recovery; transient errors
@@ -2862,16 +3536,7 @@ impl Stream for RetryingFreeStream {
                             }
                             self.upstream_errors.push(reason);
                             if !self.start_next_plan_entry() {
-                                let msg = format!(
-                                    "free-mode upstreams exhausted: {}",
-                                    join_capped_upstream_errors(&self.upstream_errors)
-                                );
-                                return Poll::Ready(Some(Err(ProviderError::ServerError {
-                                    provider: ProviderId::new("free"),
-                                    status: None,
-                                    message: msg,
-                                    is_retryable: false,
-                                })));
+                                return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                             }
                             continue;
                         }
@@ -2886,6 +3551,7 @@ impl Stream for RetryingFreeStream {
                             .lock()
                             .unwrap()
                             .record_failure_reason(self.current_idx, reason.clone());
+                        self.exhaustion.note_failure_without_error(uid);
                         // Timeouts are transient — retry same upstream
                         // before advancing. Don't push to upstream_errors
                         // yet — only push when the upstream is abandoned.
@@ -2901,16 +3567,7 @@ impl Stream for RetryingFreeStream {
                         }
                         self.upstream_errors.push(reason);
                         if !self.start_next_plan_entry() {
-                            let msg = format!(
-                                "free-mode upstreams exhausted: {}",
-                                join_capped_upstream_errors(&self.upstream_errors)
-                            );
-                            return Poll::Ready(Some(Err(ProviderError::ServerError {
-                                provider: ProviderId::new("free"),
-                                status: None,
-                                message: msg,
-                                is_retryable: false,
-                            })));
+                            return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                         }
                         continue;
                     }
@@ -2997,6 +3654,7 @@ impl Stream for RetryingFreeStream {
                         self.record_failure(self.parallel_idx);
                         self.maybe_cooldown_upstream_for_5xx(self.parallel_idx, &err);
                         let uid = self.chain[self.parallel_idx].upstream.id;
+                        self.exhaustion.note_failure(uid, &err);
                         self.latencies.lock().unwrap().record_failure_reason(
                             self.parallel_idx,
                             format_upstream_error(uid, &err),
@@ -3006,6 +3664,7 @@ impl Stream for RetryingFreeStream {
                         self.parallel_starting = None;
                         self.record_failure(self.parallel_idx);
                         let uid = self.chain[self.parallel_idx].upstream.id;
+                        self.exhaustion.note_failure_without_error(uid);
                         self.latencies
                             .lock()
                             .unwrap()
@@ -3181,15 +3840,7 @@ impl Stream for RetryingFreeStream {
                                 "free-mode upstreams exhausted on empty completions: {}",
                                 join_capped_upstream_errors(&self.upstream_errors)
                             );
-                            return Poll::Ready(Some(Err(ProviderError::ServerError {
-                                provider: ProviderId::new("free"),
-                                status: None,
-                                message: format!(
-                                    "free-mode upstreams exhausted: {}",
-                                    join_capped_upstream_errors(&self.upstream_errors)
-                                ),
-                                is_retryable: true,
-                            })));
+                            return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                         }
                         // Tool-decline refusal: the attempt completed with text
                         // but never called a tool, and the text is a refusal /
@@ -3205,6 +3856,7 @@ impl Stream for RetryingFreeStream {
                                 .lock()
                                 .unwrap()
                                 .record_failure_reason(self.current_idx, reason.clone());
+                            self.exhaustion.note_failure_without_error(uid);
                             self.upstream_errors.push(reason);
                             // A hedge must not resurrect this declined attempt.
                             self.cancel_hedge();
@@ -3355,6 +4007,7 @@ impl Stream for RetryingFreeStream {
                     // Discard any withheld (uncommitted) partial output so a
                     // same-upstream retry never replays half a message.
                     self.discard_deferred();
+                    self.exhaustion.note_failure(uid, &err);
                     // Rate limits fail over to another provider while one is
                     // still dispatchable, and otherwise run the repeatable
                     // whole-chain recovery; transient errors keep the short
@@ -3364,16 +4017,7 @@ impl Stream for RetryingFreeStream {
                     }
                     self.upstream_errors.push(reason);
                     if !self.start_next_plan_entry() {
-                        let msg = format!(
-                            "free-mode upstreams exhausted: {}",
-                            join_capped_upstream_errors(&self.upstream_errors)
-                        );
-                        return Poll::Ready(Some(Err(ProviderError::ServerError {
-                            provider: ProviderId::new("free"),
-                            status: None,
-                            message: msg,
-                            is_retryable: false,
-                        })));
+                        return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                     }
                     continue;
                 }
@@ -3407,15 +4051,7 @@ impl Stream for RetryingFreeStream {
                             "free-mode upstreams exhausted on empty completions: {}",
                             join_capped_upstream_errors(&self.upstream_errors)
                         );
-                        return Poll::Ready(Some(Err(ProviderError::ServerError {
-                            provider: ProviderId::new("free"),
-                            status: None,
-                            message: format!(
-                                "free-mode upstreams exhausted: {}",
-                                join_capped_upstream_errors(&self.upstream_errors)
-                            ),
-                            is_retryable: true,
-                        })));
+                        return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                     }
 
                     // Non-empty success — record latency/success, guarded so a
@@ -3441,6 +4077,7 @@ impl Stream for RetryingFreeStream {
                                 .lock()
                                 .unwrap()
                                 .record_failure_reason(self.current_idx, reason.clone());
+                            self.exhaustion.note_failure_without_error(uid);
                             self.upstream_errors.push(reason);
                             self.cancel_hedge();
                             if self.start_next_plan_entry() {
@@ -3560,6 +4197,10 @@ impl LlmProvider for FreeProvider {
         "Free (multi-provider)"
     }
 
+    async fn audit_capabilities(&self) -> Vec<CapabilityConformance> {
+        self.run_capability_audit().await
+    }
+
     async fn create_message(
         &self,
         request: ProviderRequest,
@@ -3573,7 +4214,8 @@ impl LlmProvider for FreeProvider {
             });
         }
 
-        let route = self.resolve_route(&request.model);
+        let route = self.resolve_request_route(&request);
+        let strict = matches!(route, Route::Strict { .. });
         let plan = self.attempt_plan(&route, Some(&request));
         // Every failed upstream is recorded with its upstream id so the
         // exhaustion error surfaces the ORIGINAL failures (e.g. a groq rate
@@ -3591,11 +4233,8 @@ impl LlmProvider for FreeProvider {
         let mut plan_deque: std::collections::VecDeque<(usize, String)> =
             plan.into_iter().collect();
         let walk_deadline = self.routing.turn_walk_budget();
-        // Rate-limit recovery candidates seen this walk: (chain_idx, model,
-        // wait_secs) — one per upstream, holding its most recent hint. Drives
-        // the whole-chain recovery, which may repeat while the walk budget
-        // allows.
-        let mut rate_limit_candidates: Vec<(usize, String, u64)> = Vec::new();
+        // Structured exhaustion context collected across this walk.
+        let mut exhaustion = ExhaustionTracker::default();
 
         while let Some((idx, upstream_model)) = plan_deque.pop_front() {
             if let Some(note) = walk_budget_note(walk_deadline, self.routing.turn_walk_budget_secs)
@@ -3644,6 +4283,9 @@ impl LlmProvider for FreeProvider {
                         );
                     }
                     self.record_success(idx, task, start.elapsed());
+                    if matches!(route, Route::Auto) {
+                        self.record_session_affinity(&request, entry.upstream.id, &upstream_model);
+                    }
                     persist_env_key_if_unstored(entry.upstream.id);
                     // Telemetry for the thinking inspector: which upstream
                     // served this request, with what model and usage.
@@ -3663,13 +4305,14 @@ impl LlmProvider for FreeProvider {
                     let rate_limited = matches!(err, ProviderError::RateLimited { .. });
                     if rate_limited {
                         upsert_rate_limit_recovery(
-                            &mut rate_limit_candidates,
+                            &mut exhaustion.rate_limit_candidates,
                             idx,
                             &upstream_model,
                             err.retry_after_secs()
                                 .unwrap_or(RATE_LIMIT_WINDOW_FLOOR_SECS),
                         );
                     }
+                    exhaustion.note_failure(entry.upstream.id, &err);
                     // Failover-first: a rate-limited upstream hands off to the
                     // next provider while one is still dispatchable. Only when
                     // the whole chain is rate-limited does it wait for the
@@ -3680,12 +4323,13 @@ impl LlmProvider for FreeProvider {
                     // the short same-upstream exponential backoff.
                     let retry_count = same_upstream_retries.get(&idx).copied().unwrap_or(0);
                     let chain_recovery_target = if rate_limited
+                        && !strict
                         && max_same_retries > 0
                         && walk_budget_note(walk_deadline, self.routing.turn_walk_budget_secs)
                             .is_none()
                         && !self.plan_has_servable_entry(&plan_deque)
                     {
-                        self.chain_recovery_candidate(&rate_limit_candidates)
+                        self.chain_recovery_candidate(&exhaustion.rate_limit_candidates)
                             .filter(|(_, _, wait_secs)| wait_fits_budget(walk_deadline, *wait_secs))
                     } else {
                         None
@@ -3752,6 +4396,7 @@ impl LlmProvider for FreeProvider {
                 Err(_elapsed) => {
                     // Timeouts are transient — retry same upstream when
                     // retries remain, same as 5xx errors.
+                    exhaustion.note_failure_without_error(entry.upstream.id);
                     let retry_count = same_upstream_retries.get(&idx).copied().unwrap_or(0);
                     let can_retry_same = max_same_retries > 0 && retry_count < max_same_retries;
                     if can_retry_same {
@@ -3790,23 +4435,25 @@ impl LlmProvider for FreeProvider {
             }
         }
 
-        let err_msg = if !upstream_errors.is_empty() {
-            format!(
-                "free-mode upstreams exhausted: {}",
-                join_capped_upstream_errors(&upstream_errors)
-            )
+        let allowed_indices = self.privacy_allowed_indices(Some(&request));
+        let fallback = if let Some(reason) = self.privacy_block_reason(&request) {
+            format!("free-mode upstreams exhausted: {}", reason)
         } else if let Some(reason) = self.capability_block_reason(&request) {
             format!("free-mode upstreams exhausted: {}", reason)
         } else {
             "free-mode upstreams exhausted — no upstreams had errors, all may be in cooldown"
                 .to_string()
         };
-        Err(ProviderError::ServerError {
-            provider: self.id.clone(),
-            status: None,
-            message: err_msg,
-            is_retryable: false,
-        })
+        Err(build_exhausted_error(
+            &self.id,
+            &self.chain,
+            &self.cooldown,
+            matches!(route, Route::Auto),
+            &upstream_errors,
+            &fallback,
+            &allowed_indices,
+            &exhaustion,
+        ))
     }
 
     async fn create_message_stream(
@@ -3823,21 +4470,8 @@ impl LlmProvider for FreeProvider {
             });
         }
 
-        let route = if request.strict_route {
-            // Strict route: find the exact upstream and model, no fallback.
-            if let Some((idx, _)) = self.resolve_route(&request.model).into_pinned() {
-                Route::Strict {
-                    idx,
-                    model: request.model.clone(),
-                }
-            } else {
-                // Fall back to normal routing if the model doesn't pin to
-                // a specific upstream.
-                self.resolve_route(&request.model)
-            }
-        } else {
-            self.resolve_route(&request.model)
-        };
+        let route = self.resolve_request_route(&request);
+        let strict = matches!(route, Route::Strict { .. });
         let plan_vec = self.attempt_plan(&route, Some(&request));
         // Every failed upstream is recorded with its upstream id so the
         // exhaustion error surfaces the ORIGINAL failures (e.g. a groq rate
@@ -3855,9 +4489,8 @@ impl LlmProvider for FreeProvider {
             plan_vec.into_iter().collect();
         let mut pos = 0usize;
         let walk_deadline = self.routing.turn_walk_budget();
-        // Rate-limit recovery candidates seen this walk: (chain_idx, model,
-        // wait_secs). Used for the single whole-chain recovery.
-        let mut rate_limit_candidates: Vec<(usize, String, u64)> = Vec::new();
+        // Structured exhaustion context collected across this walk.
+        let mut exhaustion = ExhaustionTracker::default();
 
         while let Some((idx, upstream_model)) = plan_deque.pop_front() {
             if let Some(note) = walk_budget_note(walk_deadline, self.routing.turn_walk_budget_secs)
@@ -3918,20 +4551,24 @@ impl LlmProvider for FreeProvider {
                         upstream_model,
                         remaining,
                         is_auto,
+                        strict,
                         upstream_errors,
+                        exhaustion,
+                        self.session_affinity.clone(),
                     )));
                 }
                 Ok(Err(err)) if Self::should_fallback(&err) => {
                     let rate_limited = matches!(err, ProviderError::RateLimited { .. });
                     if rate_limited {
                         upsert_rate_limit_recovery(
-                            &mut rate_limit_candidates,
+                            &mut exhaustion.rate_limit_candidates,
                             idx,
                             &upstream_model,
                             err.retry_after_secs()
                                 .unwrap_or(RATE_LIMIT_WINDOW_FLOOR_SECS),
                         );
                     }
+                    exhaustion.note_failure(entry.upstream.id, &err);
                     // Failover-first: a rate-limited upstream hands off to the
                     // next provider while one is still dispatchable, and waits
                     // for the soonest recovery only when nothing else can serve.
@@ -3941,12 +4578,13 @@ impl LlmProvider for FreeProvider {
                     // stream (which reports its wait); the count is always the
                     // first.
                     let chain_recovery_target = if rate_limited
+                        && !strict
                         && max_same_retries > 0
                         && walk_budget_note(walk_deadline, self.routing.turn_walk_budget_secs)
                             .is_none()
                         && !self.plan_has_servable_entry(&plan_deque)
                     {
-                        self.chain_recovery_candidate(&rate_limit_candidates)
+                        self.chain_recovery_candidate(&exhaustion.rate_limit_candidates)
                             .filter(|(_, _, wait_secs)| wait_fits_budget(walk_deadline, *wait_secs))
                     } else {
                         None
@@ -3982,6 +4620,7 @@ impl LlmProvider for FreeProvider {
                             idx,
                             format_upstream_error(entry.upstream.id, &err),
                         );
+                        upstream_errors.push(format_upstream_error(entry.upstream.id, &err));
                         // Hand the wait to the stream, which reports its
                         // countdown as `StreamEvent::UpstreamRetryProgress`.
                         // Sleeping here (the previous behaviour) made the
@@ -4007,8 +4646,11 @@ impl LlmProvider for FreeProvider {
                             retry_model,
                             remaining,
                             is_auto,
+                            strict,
                             upstream_errors,
+                            exhaustion,
                             delay,
+                            self.session_affinity.clone(),
                         )));
                     }
                     tracing::warn!(
@@ -4029,6 +4671,7 @@ impl LlmProvider for FreeProvider {
                     return Err(err);
                 }
                 Err(_elapsed) => {
+                    exhaustion.note_failure_without_error(entry.upstream.id);
                     if max_same_retries > 0 {
                         tracing::warn!(
                             "FreeProvider: upstream {} stream timed out after {}s — retrying same upstream ({}/{})",
@@ -4041,7 +4684,8 @@ impl LlmProvider for FreeProvider {
                             "{}: timed out after {}s",
                             entry.upstream.id, self.routing.upstream_timeout_secs
                         );
-                        self.record_failure_reason(idx, reason);
+                        self.record_failure_reason(idx, reason.clone());
+                        upstream_errors.push(reason);
                         // See the failure branch above: the wait belongs to the
                         // stream so it can be reported instead of slept out.
                         let remaining: VecDeque<_> = self
@@ -4063,8 +4707,11 @@ impl LlmProvider for FreeProvider {
                             upstream_model,
                             remaining,
                             is_auto,
+                            strict,
                             upstream_errors,
+                            exhaustion,
                             SameRetryDelay::Transient,
+                            self.session_affinity.clone(),
                         )));
                     }
                     tracing::warn!(
@@ -4085,22 +4732,24 @@ impl LlmProvider for FreeProvider {
             }
         }
 
-        let err_msg = if !upstream_errors.is_empty() {
-            format!(
-                "free-mode upstreams exhausted: {}",
-                join_capped_upstream_errors(&upstream_errors)
-            )
+        let allowed_indices = self.privacy_allowed_indices(Some(&request));
+        let fallback = if let Some(reason) = self.privacy_block_reason(&request) {
+            format!("free-mode upstreams exhausted: {}", reason)
         } else if let Some(reason) = self.capability_block_reason(&request) {
             format!("free-mode upstreams exhausted: {}", reason)
         } else {
             "free-mode upstreams exhausted".to_string()
         };
-        Err(ProviderError::ServerError {
-            provider: self.id.clone(),
-            status: None,
-            message: err_msg,
-            is_retryable: false,
-        })
+        Err(build_exhausted_error(
+            &self.id,
+            &self.chain,
+            &self.cooldown,
+            matches!(route, Route::Auto),
+            &upstream_errors,
+            &fallback,
+            &allowed_indices,
+            &exhaustion,
+        ))
     }
 
     fn routing_strategy_name(&self) -> Option<&'static str> {
@@ -4111,6 +4760,10 @@ impl LlmProvider for FreeProvider {
             RoutingStrategy::LatencyBased => "Latency",
             RoutingStrategy::TaskBased => "Task",
         })
+    }
+
+    fn privacy_filter_name(&self) -> Option<&'static str> {
+        (!self.routing.privacy_filter.is_off()).then(|| self.routing.privacy_filter.as_str())
     }
 
     fn note_tool_cap(&self, upstream_id: &str) {
@@ -4133,6 +4786,21 @@ impl LlmProvider for FreeProvider {
             "Free \u{2014} Auto (round-robin across configured providers)",
             200_000,
         )];
+        models.push(mk(
+            "free/fast",
+            "Free \u{2014} Fast (lowest observed latency first)",
+            200_000,
+        ));
+        models.push(mk(
+            "free/quality",
+            "Free \u{2014} Quality (catalog priority order)",
+            200_000,
+        ));
+        models.push(mk(
+            "free/spread",
+            "Free \u{2014} Spread (fewest recent dispatches first)",
+            200_000,
+        ));
 
         for (idx, entry) in self.chain.iter().enumerate() {
             let model = self.model_for_entry(idx);
@@ -4433,7 +5101,7 @@ impl LlmProvider for FreeProvider {
     fn tool_calling_for(&self, model: &str) -> Option<bool> {
         let route = self.resolve_route(model);
         match route {
-            Route::Auto => {
+            Route::Auto | Route::Preset(_) => {
                 // For the synthetic auto model, tool calling is available if
                 // ANY configured upstream supports it — the free dispatch loop
                 // falls through to a tool-capable upstream when the first one
@@ -4463,7 +5131,7 @@ impl LlmProvider for FreeProvider {
     fn max_tokens_cap_for(&self, model: &str) -> Option<u32> {
         let route = self.resolve_route(model);
         match route {
-            Route::Auto => {
+            Route::Auto | Route::Preset(_) => {
                 // For the synthetic auto model, return the most restrictive
                 // cap across all configured upstreams so the query layer
                 // doesn't send more tokens than every upstream can handle.
@@ -4616,7 +5284,7 @@ mod tests {
         // of the capacity-starved 120B default, so valid keys aren't marked
         // unhealthy by a 30s+ 503.
         let (base, model) = chat_probe_for("nvidia").expect("nvidia probe");
-        assert_eq!(model, "openai/gpt-oss-20b");
+        assert_eq!(model, "nvidia/nemotron-3-ultra-550b-a55b");
         assert!(base.contains("nvidia.com"));
         // Upstreams without fallbacks probe their default model.
         let (_, ps_model) = chat_probe_for("poolside").expect("poolside probe");
@@ -4718,7 +5386,7 @@ mod tests {
         );
         let (base, model) = chat_probe_for("nvidia").expect("nvidia probe");
         assert_eq!(base, "http://127.0.0.1:9878/v1");
-        assert_eq!(model, "openai/gpt-oss-20b");
+        assert_eq!(model, "nvidia/nemotron-3-ultra-550b-a55b");
     }
 
     #[tokio::test]
@@ -5236,6 +5904,9 @@ mod tests {
             // Synthetic lanes are never ladder-ranked; ordinary is the neutral
             // value here (the ladder is Katban's, not this crate's).
             quick_task_lane: false,
+            training_policy: crate::providers::free::DataTrainingPolicy::NoTraining,
+            privacy_source: "https://example.test/privacy",
+            privacy_verified: "2026-12-15",
         }
     }
 
@@ -5258,6 +5929,84 @@ mod tests {
             }),
             effective_model: None,
         }
+    }
+
+    /// Test provider that always fails with a fixed typed error on both the
+    /// direct and streaming paths.
+    struct FixedErrorProvider {
+        id: ProviderId,
+        err: ProviderError,
+    }
+
+    #[async_trait]
+    impl LlmProvider for FixedErrorProvider {
+        fn id(&self) -> &ProviderId {
+            &self.id
+        }
+
+        fn name(&self) -> &str {
+            "fixed-error-stub"
+        }
+
+        async fn create_message(
+            &self,
+            _request: ProviderRequest,
+        ) -> Result<ProviderResponse, ProviderError> {
+            Err(self.err.clone())
+        }
+
+        async fn create_message_stream(
+            &self,
+            _request: ProviderRequest,
+        ) -> Result<
+            Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>,
+            ProviderError,
+        > {
+            Err(self.err.clone())
+        }
+
+        async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
+            Ok(ProviderStatus::Healthy)
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                streaming: true,
+                tool_calling: false,
+                thinking: false,
+                image_input: false,
+                pdf_input: false,
+                audio_input: false,
+                video_input: false,
+                caching: false,
+                structured_output: false,
+                system_prompt_style: SystemPromptStyle::SystemMessage,
+            }
+        }
+    }
+
+    fn fixed_error_entry(id: &'static str, err: ProviderError) -> FreeEntry {
+        let upstream = catalog_entry(id)
+            .copied()
+            .unwrap_or_else(|| synthetic_upstream(id));
+        FreeEntry {
+            upstream,
+            provider: Arc::new(FixedErrorProvider {
+                id: ProviderId::new(id),
+                err,
+            }),
+            effective_model: None,
+        }
+    }
+
+    fn rate_limited_entry(id: &'static str, retry_after: Option<u64>) -> FreeEntry {
+        fixed_error_entry(
+            id,
+            ProviderError::RateLimited {
+                provider: ProviderId::new(id),
+                retry_after,
+            },
+        )
     }
 
     /// Entry whose `create_message` fails with a distinguishable message,
@@ -5412,6 +6161,7 @@ mod tests {
             effort_level: None,
             provider_options: serde_json::Value::Null,
             strict_route: false,
+            routing_hints: Default::default(),
         }
     }
 
@@ -5755,7 +6505,7 @@ mod tests {
         let provider = FreeProvider::new(vec![
             entry("lane-b", true),
             entry("groq", true),
-            entry("cerebras", true),
+            entry("poolside", true),
         ]);
         let req = ProviderRequest {
             messages: vec![Message::user("write a parser module")],
@@ -5766,10 +6516,10 @@ mod tests {
             .iter()
             .map(|(idx, _)| provider.chain[*idx].upstream.id)
             .collect();
-        // CodeGeneration prefs include openrouter, cerebras, poolside, groq,
-        // cline, opencode-zen. Filtered to the chain: cerebras leads, groq
-        // follows (in prefs order), lane-b last.
-        assert_eq!(order, vec!["cerebras", "groq", "lane-b"]);
+        // CodeGeneration prefs include openrouter, poolside, groq, cline.
+        // Filtered to the chain: poolside leads, groq follows (in prefs
+        // order), lane-b last.
+        assert_eq!(order, vec!["poolside", "groq", "lane-b"]);
     }
 
     #[test]
@@ -5893,6 +6643,199 @@ mod tests {
     }
 
     #[test]
+    fn privacy_filter_removes_training_and_configurable_upstreams_from_plans() {
+        let provider = FreeProvider::with_routing(
+            vec![
+                entry("nvidia", true),     // free-tier-trains
+                entry("groq", true),       // no-training
+                entry("poolside", true),   // configurable
+                entry("cloudflare", true), // no-training
+            ],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                privacy_filter: PrivacyFilter::NoTraining,
+                ..Default::default()
+            },
+            false,
+        );
+        let ids = |plan: Vec<(usize, String)>| -> Vec<&'static str> {
+            plan.iter()
+                .map(|(idx, _)| provider.chain[*idx].upstream.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(provider.attempt_plan(&Route::Auto, None)),
+            vec!["groq", "cloudflare"]
+        );
+        assert_eq!(
+            ids(provider.attempt_plan(
+                &Route::Pinned {
+                    start_idx: 0,
+                    pinned_model: "custom-model".to_string(),
+                },
+                None
+            )),
+            vec!["groq", "cloudflare"]
+        );
+        assert!(provider
+            .attempt_plan(
+                &Route::Strict {
+                    idx: 0,
+                    model: "m".to_string(),
+                },
+                None
+            )
+            .is_empty());
+        assert_eq!(
+            ids(provider.attempt_plan(
+                &Route::Strict {
+                    idx: 1,
+                    model: "m".to_string(),
+                },
+                None
+            )),
+            vec!["groq"]
+        );
+    }
+
+    #[test]
+    fn privacy_hint_filters_and_config_filter_is_sticky() {
+        let provider = FreeProvider::with_routing(
+            vec![entry("nvidia", true), entry("groq", true)],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut req = dummy_request("free/auto");
+        req.routing_hints.privacy = Some(PrivacyFilter::NoTraining);
+        let plan = provider.attempt_plan(&Route::Auto, Some(&req));
+        assert_eq!(plan.len(), 1);
+        assert_eq!(provider.chain[plan[0].0].upstream.id, "groq");
+
+        let configured = FreeProvider::with_routing(
+            vec![entry("nvidia", true), entry("groq", true)],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                privacy_filter: PrivacyFilter::NoTraining,
+                ..Default::default()
+            },
+            false,
+        );
+        let plan = configured.attempt_plan(&Route::Auto, Some(&dummy_request("free/auto")));
+        assert_eq!(plan.len(), 1);
+        assert_eq!(configured.chain[plan[0].0].upstream.id, "groq");
+    }
+
+    #[test]
+    fn hedge_selection_honors_privacy_disabled_and_request_hint_gates() {
+        let chain = vec![
+            entry("nvidia", true),     // free-tier-trains
+            entry("groq", true),       // no-training
+            entry("cloudflare", true), // no-training
+        ];
+        let routing = RoutingConfig {
+            privacy_filter: PrivacyFilter::NoTraining,
+            ..Default::default()
+        };
+        let stream = retrying_stream(chain.clone(), routing.clone(), vec![]);
+        // Current upstream is groq: nvidia is excluded, cloudflare is the only
+        // eligible hedge candidate.
+        assert_eq!(stream.select_backup_provider(1), 2);
+        // With cloudflare disabled too, no backup exists and the primary is kept.
+        let disabled = RoutingConfig {
+            disabled_upstreams: vec!["cloudflare".to_string()],
+            ..routing
+        };
+        let stream = retrying_stream(chain.clone(), disabled, vec![]);
+        assert_eq!(stream.select_backup_provider(1), 1);
+        // A request-level no-training hint tightens an otherwise off config.
+        let two = vec![entry("nvidia", true), entry("groq", true)];
+        let mut hinted = retrying_stream(two, RoutingConfig::default(), vec![]);
+        hinted.request.routing_hints.privacy = Some(PrivacyFilter::NoTraining);
+        assert_eq!(hinted.select_backup_provider(0), 1);
+    }
+
+    #[test]
+    fn privacy_filter_block_reason_names_excluded_upstreams() {
+        let provider = FreeProvider::with_routing(
+            vec![entry("nvidia", true), entry("poolside", true)],
+            RoutingConfig {
+                privacy_filter: PrivacyFilter::NoTraining,
+                ..Default::default()
+            },
+            false,
+        );
+        let reason = provider
+            .privacy_block_reason(&dummy_request("free/auto"))
+            .expect("all enabled upstreams excluded");
+        assert!(reason.contains("privacy filter 'no-training'"), "{reason}");
+        assert!(reason.contains("nvidia (free-tier-trains)"), "{reason}");
+        assert!(reason.contains("poolside (configurable)"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn privacy_filter_dispatches_to_allowed_upstream_and_blocks_excluded() {
+        let nvidia_calls = Arc::new(Mutex::new(Vec::new()));
+        let groq_calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = FreeProvider::with_routing(
+            vec![
+                entry_with_log("nvidia", true, nvidia_calls.clone()),
+                entry_with_log("groq", true, groq_calls.clone()),
+            ],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                privacy_filter: PrivacyFilter::NoTraining,
+                ..Default::default()
+            },
+            false,
+        );
+        provider
+            .create_message(dummy_request("free/auto"))
+            .await
+            .expect("groq answers");
+        assert!(nvidia_calls.lock().unwrap().is_empty());
+        assert_eq!(groq_calls.lock().unwrap().len(), 1);
+
+        let mut strict_req = dummy_request("free/nvidia/openai/gpt-120b");
+        strict_req.strict_route = true;
+        let err = provider
+            .create_message(strict_req)
+            .await
+            .expect_err("strict excluded pin must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("privacy filter 'no-training' excludes the pinned upstream nvidia"),
+            "{message}"
+        );
+        assert!(nvidia_calls.lock().unwrap().is_empty());
+        assert_eq!(groq_calls.lock().unwrap().len(), 1);
+
+        let blocked = FreeProvider::with_routing(
+            vec![entry("nvidia", true)],
+            RoutingConfig {
+                privacy_filter: PrivacyFilter::NoTraining,
+                ..Default::default()
+            },
+            false,
+        );
+        let err = blocked
+            .create_message(dummy_request("free/auto"))
+            .await
+            .expect_err("no allowed upstream");
+        let message = err.to_string();
+        assert!(
+            message.contains("privacy filter 'no-training'"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("free/nvidia/"),
+            "must not suggest excluded model: {message}"
+        );
+    }
+
+    #[test]
     fn route_auto_for_free_aliases() {
         let provider = FreeProvider::new(vec![entry("lane-b", true), entry("cerebras", true)]);
         assert!(matches!(provider.resolve_route("free"), Route::Auto));
@@ -5903,8 +6846,8 @@ mod tests {
 
     #[test]
     fn route_pinned_for_prefix() {
-        let provider = FreeProvider::new(vec![entry("lane-b", true), entry("cerebras", true)]);
-        let route = provider.resolve_route("cerebras/qwen-3-235b");
+        let provider = FreeProvider::new(vec![entry("lane-b", true), entry("groq", true)]);
+        let route = provider.resolve_route("groq/qwen-3-235b");
         match route {
             Route::Pinned {
                 start_idx,
@@ -5968,8 +6911,11 @@ mod tests {
             plan[0],
             (0, "nvidia/nemotron-3.5-lightning-30b-a3b".to_string())
         );
-        assert_eq!(plan[1], (0, "openai/gpt-oss-20b".to_string()));
-        assert_eq!(plan[2], (1, "gpt-oss-120b".to_string()));
+        assert_eq!(
+            plan[1],
+            (0, "nvidia/nemotron-3-ultra-550b-a55b".to_string())
+        );
+        assert_eq!(plan[2], (1, "cerebras".to_string()));
         assert_eq!(plan[3], (2, "openai/gpt-oss-120b".to_string()));
         // Upstreams without fallbacks still contribute exactly one row.
         assert_eq!(plan.len(), 4);
@@ -6001,9 +6947,12 @@ mod tests {
             None,
         );
         assert_eq!(plan[0], (1, "openai/gpt-oss-120b".to_string()));
-        assert_eq!(plan[1], (1, "openai/gpt-oss-20b".to_string()));
+        assert_eq!(
+            plan[1],
+            (1, "nvidia/nemotron-3-ultra-550b-a55b".to_string())
+        );
         assert_eq!(plan[2], (0, "lane-b".to_string()));
-        assert_eq!(plan[3], (2, "gpt-oss-120b".to_string()));
+        assert_eq!(plan[3], (2, "cerebras".to_string()));
     }
 
     #[test]
@@ -6159,7 +7108,10 @@ mod tests {
             plan[0],
             (2, "nvidia/nemotron-3.5-lightning-30b-a3b".to_string())
         );
-        assert_eq!(plan[1], (2, "openai/gpt-oss-20b".to_string()));
+        assert_eq!(
+            plan[1],
+            (2, "nvidia/nemotron-3-ultra-550b-a55b".to_string())
+        );
         // The rest follow the family host with their own defaults. The order
         // *within* that tail is the capacity-bias behaviour owned by
         // `local_quota_estimate_softly_demotes_known_upstream`, so assert the
@@ -6169,7 +7121,7 @@ mod tests {
         tail.sort();
         let mut expected = vec![
             (0, "lane-b".to_string()),
-            (1, "gpt-oss-120b".to_string()),
+            (1, "cerebras".to_string()),
             (3, "openai/gpt-oss-120b".to_string()),
         ];
         expected.sort();
@@ -6179,13 +7131,12 @@ mod tests {
 
     #[test]
     fn family_route_reports_host_capabilities() {
-        let provider = FreeProvider::new(vec![entry("cerebras", true)]);
-        // The catalog's cerebras entry hosts gpt-oss-120b with tool calling and
-        // a max-tokens cap — the family route must surface those from the first
-        // matching host.
-        let tc = provider.tool_calling_for("free/family/gpt-oss-120b");
+        let provider = FreeProvider::new(vec![entry("poolside", true)]);
+        // Poolside hosts laguna-s-2.1 with tool calling and a max-tokens cap —
+        // the family route must surface those from the matching host.
+        let tc = provider.tool_calling_for("free/family/laguna-s-2.1");
         assert_eq!(tc, Some(true));
-        let cap = provider.max_tokens_cap_for("free/family/gpt-oss-120b");
+        let cap = provider.max_tokens_cap_for("free/family/laguna-s-2.1");
         assert!(cap.is_some());
     }
 
@@ -6193,14 +7144,303 @@ mod tests {
     fn attempt_plan_default_auto_routes_by_task_preference() {
         // The default strategy is Auto (task-based, spec §8.4). Both entries
         // contribute their default model; the order follows the
-        // code-generation preference list, so cerebras leads poolside.
-        let provider = FreeProvider::new(vec![entry("lane-b", true), entry("cerebras", true)]);
+        // code-generation preference list, so groq leads the synthetic lane.
+        let provider = FreeProvider::new(vec![entry("lane-b", true), entry("groq", true)]);
         let plan = provider.attempt_plan(&Route::Auto, None);
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0].0, 1);
-        assert_eq!(plan[0].1, "gpt-oss-120b");
+        assert_eq!(plan[0].1, "openai/gpt-oss-120b");
         assert_eq!(plan[1].0, 0);
         assert_eq!(plan[1].1, "lane-b");
+    }
+
+    #[test]
+    fn routing_presets_route_and_order_the_chain() {
+        let provider = FreeProvider::with_routing(
+            vec![
+                entry("nvidia", true),
+                entry("groq", true),
+                entry("poolside", true),
+            ],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(matches!(
+            provider.resolve_route("free/fast"),
+            Route::Preset(RoutingPreset::Fast)
+        ));
+        assert!(matches!(
+            provider.resolve_route("free/quality"),
+            Route::Preset(RoutingPreset::Quality)
+        ));
+        assert!(matches!(
+            provider.resolve_route("free/spread"),
+            Route::Preset(RoutingPreset::Spread)
+        ));
+
+        // Fast: groq has the lower observed latency, so it leads despite
+        // catalog order and the Sequential config.
+        {
+            let mut lat = provider.latencies.lock().unwrap();
+            lat.record(0, 5.0, 10);
+            lat.record(1, 0.5, 10);
+        }
+        let fast = provider.attempt_plan(&Route::Preset(RoutingPreset::Fast), None);
+        assert_eq!(fast[0].0, 1);
+        assert_eq!(fast[0].1, "openai/gpt-oss-120b");
+
+        // Quality: catalog order, ignoring task auto-pick and latency.
+        let quality = provider.attempt_plan(&Route::Preset(RoutingPreset::Quality), None);
+        assert_eq!(quality[0].0, 0);
+
+        // Spread: poolside has no recorded dispatches, so it leads.
+        {
+            let mut lat = provider.latencies.lock().unwrap();
+            lat.record_failure(0);
+            lat.record_failure(0);
+            lat.record_failure(1);
+        }
+        let spread = provider.attempt_plan(&Route::Preset(RoutingPreset::Spread), None);
+        assert_eq!(spread[0].0, 2);
+        assert_eq!(spread[0].1, "poolside/laguna-s-2.1");
+    }
+
+    #[tokio::test]
+    async fn discover_models_lists_routing_presets_with_upstreams() {
+        let provider = FreeProvider::new(vec![entry("groq", true)]);
+        let models = provider.discover_models().await.expect("discover models");
+        let ids: Vec<String> = models.iter().map(|m| m.id.to_string()).collect();
+        assert_eq!(
+            &ids[..4],
+            &["free/auto", "free/fast", "free/quality", "free/spread"],
+            "presets must be selectable from model discovery, got {ids:?}"
+        );
+        assert!(ids.iter().any(|id| id == "groq/openai/gpt-oss-120b"));
+        assert!(models.iter().all(|m| m.provider_id == "free"));
+    }
+
+    #[tokio::test]
+    async fn streamed_auto_success_updates_sticky_affinity() {
+        use futures::StreamExt;
+
+        let provider = FreeProvider::with_routing(
+            vec![
+                stream_entry("nvidia", false, None),
+                stream_entry("groq", true, Some("hello")),
+            ],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                fallback_retries: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        let request = dummy_request("free/auto");
+        let mut stream = provider
+            .create_message_stream(request.clone())
+            .await
+            .expect("groq should answer after nvidia fails");
+        while let Some(event) = stream.next().await {
+            event.expect("the groq stream should complete");
+        }
+
+        // The stream's success is credited to the sticky table; the next Auto
+        // plan for the same session puts groq ahead of catalog-first nvidia.
+        let plan = provider.attempt_plan(&Route::Auto, Some(&request));
+        assert_eq!(plan[0].0, 1);
+        assert_eq!(plan[0].1, "openai/gpt-oss-120b");
+    }
+
+    #[test]
+    fn sticky_session_affinity_leads_auto_but_not_pinned() {
+        let provider = FreeProvider::with_routing(
+            vec![entry("nvidia", true), entry("groq", true)],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                ..Default::default()
+            },
+            false,
+        );
+        let request = dummy_request("free/auto");
+        let plain = provider.attempt_plan(&Route::Auto, Some(&request));
+        assert_eq!(plain[0].0, 0, "catalog order leads before any success");
+
+        provider.record_session_affinity(&request, "groq", "openai/gpt-oss-120b");
+        let sticky = provider.attempt_plan(&Route::Auto, Some(&request));
+        assert_eq!(sticky[0].0, 1);
+        assert_eq!(sticky[0].1, "openai/gpt-oss-120b");
+
+        // A model alias change (unknown saved model) falls back to normal order.
+        provider.record_session_affinity(&request, "groq", "retired-model");
+        let fallback = provider.attempt_plan(&Route::Auto, Some(&request));
+        assert_eq!(fallback[0].0, 0);
+
+        // A pinned route ignores sticky affinity.
+        let pinned = provider.attempt_plan(
+            &Route::Pinned {
+                start_idx: 0,
+                pinned_model: "nvidia/nemotron-3.5-lightning-30b-a3b".to_string(),
+            },
+            Some(&request),
+        );
+        assert_eq!(pinned[0].0, 0);
+        assert_eq!(pinned[0].1, "nvidia/nemotron-3.5-lightning-30b-a3b");
+    }
+
+    #[test]
+    fn explicit_session_id_drives_sticky_affinity_across_prompts() {
+        let provider = FreeProvider::with_routing(
+            vec![entry("nvidia", true), entry("groq", true)],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut first = dummy_request("free/auto");
+        first.routing_hints.session_id = Some("gateway-session-1".to_string());
+        provider.record_session_affinity(&first, "groq", "openai/gpt-oss-120b");
+
+        // Same explicit session id, different prompt: the id wins and keeps
+        // the last successful upstream first.
+        let mut second = dummy_request("free/auto");
+        second.messages = vec![Message::user("a completely different question")];
+        second.routing_hints.session_id = Some("gateway-session-1".to_string());
+        let sticky = provider.attempt_plan(&Route::Auto, Some(&second));
+        assert_eq!(sticky[0].0, 1);
+        assert_eq!(sticky[0].1, "openai/gpt-oss-120b");
+
+        // A different session id starts at the normal catalog order.
+        let mut other = dummy_request("free/auto");
+        other.routing_hints.session_id = Some("gateway-session-2".to_string());
+        let fresh = provider.attempt_plan(&Route::Auto, Some(&other));
+        assert_eq!(fresh[0].0, 0);
+    }
+
+    #[test]
+    fn workload_hint_steers_free_plan() {
+        let provider = FreeProvider::with_routing(
+            vec![entry("poolside", true), entry("groq", true)],
+            RoutingConfig {
+                strategy: RoutingStrategy::Auto,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut request = dummy_request("free/auto");
+        request.messages = vec![Message::user("summarize the data")];
+        let default_plan = provider.attempt_plan(&Route::Auto, Some(&request));
+        assert_eq!(default_plan[0].0, 0, "code-generation prefs lead poolside");
+
+        request.routing_hints.workload = Some(crate::provider_types::WorkloadHint::Planning);
+        let planned = provider.attempt_plan(&Route::Auto, Some(&request));
+        assert_eq!(planned[0].0, 1, "planning hint leads groq");
+        assert_eq!(planned[0].1, "openai/gpt-oss-120b");
+    }
+
+    #[tokio::test]
+    async fn strict_route_uses_only_the_pinned_model_non_streaming() {
+        let groq_log = Arc::new(Mutex::new(Vec::new()));
+        let poolside_log = Arc::new(Mutex::new(Vec::new()));
+        let provider = FreeProvider::with_routing(
+            vec![
+                entry_with_log("groq", false, groq_log.clone()),
+                entry_with_log("poolside", true, poolside_log.clone()),
+            ],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                fallback_retries: 0,
+                ..Default::default()
+            },
+            false,
+        );
+
+        // Control: without strict, a failed pin falls through to poolside.
+        let mut request = dummy_request("free/groq/openai/gpt-oss-120b");
+        provider
+            .create_message(request.clone())
+            .await
+            .expect("non-strict pin falls through");
+        assert_eq!(poolside_log.lock().unwrap().len(), 1);
+        groq_log.lock().unwrap().clear();
+        poolside_log.lock().unwrap().clear();
+
+        // Strict: only groq's canonical wire model is attempted. Poolside is
+        // never called and the aggregate error names the exhaustion.
+        request.strict_route = true;
+        let err = provider
+            .create_message(request)
+            .await
+            .expect_err("strict route fails without fallback");
+        assert!(
+            err.to_string().contains("free-mode upstreams exhausted"),
+            "got: {err}"
+        );
+        assert_eq!(
+            groq_log.lock().unwrap().as_slice(),
+            &["openai/gpt-oss-120b".to_string()],
+            "strict dispatch uses the canonical wire model, not the pin prefix"
+        );
+        assert!(poolside_log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn strict_route_never_recovers_on_another_upstream() {
+        let provider = FreeProvider::with_routing(
+            vec![
+                stream_rate_limited_entry("groq", 1, 1),
+                stream_entry("poolside", true, Some("fallback answer")),
+            ],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                fallback_retries: 1,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut request = dummy_request("free/groq/openai/gpt-oss-120b");
+        request.strict_route = true;
+        match provider.create_message_stream(request).await {
+            Ok(_) => panic!("strict route must not fall back to poolside"),
+            Err(err) => assert!(
+                err.to_string().contains("free-mode upstreams exhausted"),
+                "got: {err}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_route_streams_the_canonical_wire_model() {
+        use futures::StreamExt;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = FreeProvider::with_routing(
+            vec![stream_recording_entry(
+                "groq",
+                "strict answer",
+                seen.clone(),
+            )],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                fallback_retries: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut request = dummy_request("free/groq/openai/gpt-oss-120b");
+        request.strict_route = true;
+        let mut stream = provider
+            .create_message_stream(request)
+            .await
+            .expect("strict pinned stream starts");
+        while let Some(event) = stream.next().await {
+            event.expect("strict pinned stream completes");
+        }
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].model, "openai/gpt-oss-120b");
     }
 
     #[test]
@@ -6925,13 +8165,122 @@ mod tests {
         assert!(text.contains("openrouter"), "got: {text}");
         assert!(text.contains("rate limited"), "got: {text}");
         assert!(text.contains("Model not found: unknown"), "got: {text}");
-        // The exhausted error is a ServerError carrying the joined message.
+        // The structured exhausted error carries the joined message, the tried
+        // upstreams, and the last genuine rejection (the openrouter ModelNotFound
+        // ServerError has no status, so it is not a real 4xx).
         match err {
-            ProviderError::ServerError { message, .. } => {
+            ProviderError::Exhausted {
+                message,
+                tried,
+                last_rejection,
+                ..
+            } => {
                 assert!(message.contains("groq"), "got: {message}");
                 assert!(message.contains("openrouter"), "got: {message}");
+                assert_eq!(
+                    tried.iter().map(String::as_str).collect::<Vec<_>>(),
+                    vec!["groq", "openrouter"]
+                );
+                assert!(last_rejection.is_none());
             }
-            other => panic!("expected ServerError, got {other:?}"),
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exhaustion_error_structured_when_chain_is_all_rate_limited() {
+        use crate::ProviderError;
+
+        let chain = vec![
+            rate_limited_entry("groq", Some(4)),
+            rate_limited_entry("cerebras", Some(9)),
+        ];
+        let provider = FreeProvider::with_routing(
+            chain,
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                fallback_retries: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        let err = provider
+            .create_message(dummy_request("free/auto"))
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("tried: groq, cerebras"), "got: {text}");
+        assert!(text.contains("retry after 4s"), "got: {text}");
+        assert!(text.contains("suggested model: free/groq/"), "got: {text}");
+        match err {
+            ProviderError::Exhausted {
+                tried,
+                retry_after_secs,
+                suggested_model,
+                rate_limited,
+                last_rejection,
+                ..
+            } => {
+                assert_eq!(
+                    tried.iter().map(String::as_str).collect::<Vec<_>>(),
+                    vec!["groq", "cerebras"]
+                );
+                assert_eq!(retry_after_secs, Some(4));
+                assert!(suggested_model
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("free/groq/")));
+                assert!(rate_limited);
+                assert!(last_rejection.is_none());
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exhaustion_error_preserves_last_real_4xx_rejection() {
+        use crate::ProviderError;
+
+        let provider = FreeProvider::with_routing(
+            vec![
+                rate_limited_entry("groq", Some(4)),
+                fixed_error_entry(
+                    "cerebras",
+                    ProviderError::InvalidRequest {
+                        provider: ProviderId::new("cerebras"),
+                        message: "unsupported parameter 'thinking'".into(),
+                    },
+                ),
+            ],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                fallback_retries: 0,
+                ..Default::default()
+            },
+            false,
+        );
+        let err = provider
+            .create_message(dummy_request("free/auto"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported parameter 'thinking'"));
+        match err {
+            ProviderError::Exhausted {
+                last_rejection,
+                tried,
+                ..
+            } => {
+                assert_eq!(
+                    tried.iter().map(String::as_str).collect::<Vec<_>>(),
+                    vec!["groq", "cerebras"]
+                );
+                match last_rejection.as_deref() {
+                    Some(ProviderError::InvalidRequest { message, .. }) => {
+                        assert!(message.contains("unsupported parameter"));
+                    }
+                    other => panic!("expected preserved InvalidRequest, got {other:?}"),
+                }
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
         }
     }
 
@@ -7108,7 +8457,7 @@ mod tests {
                 (
                     "free".to_string(),
                     "cerebras".to_string(),
-                    catalog_entry("cerebras").unwrap().default_model.to_string(),
+                    "cerebras".to_string(),
                 ),
             ]
         );
@@ -7183,7 +8532,10 @@ mod tests {
             "model".to_string(),
             remaining_plan.into_iter().collect(),
             true,
+            false,
             Vec::new(),
+            ExhaustionTracker::default(),
+            Arc::new(Mutex::new(VecDeque::new())),
         )
     }
 
@@ -7220,8 +8572,11 @@ mod tests {
             "model".to_string(),
             std::collections::VecDeque::from(vec![(1, "model".to_string())]),
             true,
+            false,
             Vec::new(),
+            ExhaustionTracker::default(),
             SameRetryDelay::RateLimited { wait_secs: 1 },
+            Arc::new(Mutex::new(VecDeque::new())),
         );
 
         let first = stream
@@ -7948,13 +9303,11 @@ mod tests {
         // the query loop's recovery budget performs one bounded re-sweep.
         let err = exhaustion.expect("empty sweep must surface the exhaustion error");
         assert!(
-            matches!(
-                err,
-                ProviderError::ServerError {
-                    is_retryable: true,
-                    ..
-                }
-            ),
+            matches!(err, ProviderError::Exhausted { .. }),
+            "exhaustion after empty sweep must be structured, got {err:?}"
+        );
+        assert!(
+            err.is_retryable(),
             "exhaustion after empty sweep must be retryable, got {err:?}"
         );
         assert!(
@@ -7966,8 +9319,8 @@ mod tests {
     #[tokio::test]
     async fn create_message_falls_back_to_next_upstream() {
         // Sequential explicitly so the failing poolside is genuinely first
-        // in the plan — the default Auto plan would prefer cerebras and
-        // never exercise the fallback.
+        // in the plan — the default Auto plan would prefer groq and never
+        // exercise the fallback.
         let provider = FreeProvider::with_routing(
             vec![entry("poolside", false), entry("cerebras", true)],
             RoutingConfig {
@@ -7980,7 +9333,7 @@ mod tests {
             .create_message(dummy_request("free/auto"))
             .await
             .expect("should succeed via cerebras");
-        assert_eq!(resp.model, "gpt-oss-120b");
+        assert_eq!(resp.model, "cerebras");
     }
 
     // ---- task-based dispatch through the real LlmProvider path -----------
@@ -8133,7 +9486,7 @@ mod tests {
     fn every_vision_arm_substitutes_and_drops_text_fallbacks() {
         // nvidia is the case with teeth: its arm id carries a slash
         // (`google/gemma-4-31b-it`) and the entry declares a text-only fallback
-        // (`openai/gpt-oss-20b`). An image turn must dispatch the arm and must
+        // (`nvidia/nemotron-3-ultra-550b-a55b`). An image turn must dispatch the arm and must
         // NOT also queue the fallback, which could only answer with a 400.
         for id in ["groq", "nvidia", "zai", "openrouter"] {
             let provider = FreeProvider::with_routing(
@@ -8344,7 +9697,7 @@ mod tests {
             .iter()
             .map(|(id, vision, ctx)| (id.as_str(), (*vision, *ctx)))
             .collect();
-        assert_eq!(caps.get("google"), Some(&(true, 128_000)));
+        assert_eq!(caps.get("google"), Some(&(true, 1_048_576)));
         assert_eq!(caps.get("github-copilot"), Some(&(true, 16_384)));
         // Text-only upstreams are flagged so the dialog can explain why an
         // image request routes away from them.
@@ -8437,7 +9790,7 @@ mod tests {
         // not leak into a later route attempt.
         assert!(!family_plan
             .iter()
-            .any(|(_, model)| model == "openai/gpt-oss-20b"));
+            .any(|(_, model)| model == "nvidia/nemotron-3-ultra-550b-a55b"));
     }
 
     #[tokio::test]
@@ -8569,7 +9922,7 @@ mod tests {
             .await
             .expect("should succeed via cerebras");
         assert_eq!(
-            resp.model, "gpt-oss-120b",
+            resp.model, "cerebras",
             "cooled-down upstream must be skipped even though it would succeed"
         );
     }
@@ -8719,13 +10072,43 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
 
         let lat = LatencyState::new(1).with_persistence(vec!["groq".to_string()], Some(path), 10);
-        assert!(lat.successes[0] < 100);
-        assert!(lat.failures[0] < 20);
+        assert!(lat.successes[0] < 100.0);
+        assert!(lat.failures[0] < 20.0);
         assert!(
             lat.samples[0].is_empty(),
             "old latency samples should expire"
         );
-        assert!(lat.task_successes[0]["code_generation"] < 80);
+        assert!(lat.task_successes[0]["code_generation"] < 80.0);
+    }
+
+    #[test]
+    fn reliability_counts_decay_in_memory_so_old_failures_do_not_stick() {
+        let mut lat = LatencyState::new(1);
+        for _ in 0..4 {
+            lat.record_failure(0);
+        }
+        assert_eq!(lat.success_rate(0), Some(0.0));
+        assert_eq!(lat.dispatches(0), 4);
+
+        // Age the recorded failures by four half-lives in memory (simulating a
+        // long-lived process): they decay to 0.25, below one effective sample.
+        let now = current_unix_secs();
+        lat.counts_decayed_at_unix = now.saturating_sub(4 * TELEMETRY_HALF_LIFE_SECS);
+        assert_eq!(
+            lat.dispatches(0),
+            0,
+            "old failures must leave the effective dispatch count"
+        );
+        assert_eq!(lat.success_rate(0), None);
+
+        // A fresh success should no longer be dragged down by the stale failure
+        // history: 1.0 success against 0.25 decayed failures is 80%.
+        lat.record_success(0);
+        let rate = lat.success_rate(0).expect("fresh success is a sample");
+        assert!(
+            (0.75..=0.85).contains(&rate),
+            "old failures must carry little weight, got {rate}"
+        );
     }
 
     #[cfg(unix)]
@@ -9117,10 +10500,13 @@ mod tests {
             plan[0],
             (1, "nvidia/nemotron-3.5-lightning-30b-a3b".to_string())
         );
-        assert_eq!(plan[1], (1, "openai/gpt-oss-20b".to_string()));
+        assert_eq!(
+            plan[1],
+            (1, "nvidia/nemotron-3-ultra-550b-a55b".to_string())
+        );
         // google (300ms), cerebras (500ms), poolside (800ms).
-        assert_eq!(plan[2], (3, "gemini-2.5-flash".to_string()));
-        assert_eq!(plan[3], (2, "gpt-oss-120b".to_string()));
+        assert_eq!(plan[2], (3, "gemini-3.5-flash-lite".to_string()));
+        assert_eq!(plan[3], (2, "cerebras".to_string()));
         assert_eq!(plan[4], (0, "lane-b".to_string()));
         assert_eq!(plan.len(), 5);
     }
@@ -10106,7 +11492,6 @@ fn free_catalog_and_core_predicate_agree_bidirectionally() {
         "cline",
         "openrouter",
         "poolside",
-        "cerebras",
         "nvidia",
         "groq",
         "google",
@@ -10299,5 +11684,340 @@ mod hedge_tests {
             stop_reason: None,
             usage: None,
         }));
+    }
+
+    use crate::provider_types::StopReason;
+    use clawde_core::types::UsageInfo;
+
+    fn synthetic_upstream(id: &'static str) -> FreeUpstream {
+        FreeUpstream {
+            id,
+            title: id,
+            key_url: "",
+            default_model: id,
+            model_family: id,
+            note: "synthetic test upstream",
+            tool_calling: true,
+            vision: false,
+            thinking: false,
+            max_tokens_cap: None,
+            context_window: 128_000,
+            fallback_models: &[],
+            specialty: "",
+            usage: "",
+            quick_task_lane: false,
+            training_policy: crate::providers::free::DataTrainingPolicy::NoTraining,
+            privacy_source: "https://example.test/privacy",
+            privacy_verified: "2026-12-15",
+        }
+    }
+
+    fn conformance_dummy_request(model: &str) -> ProviderRequest {
+        ProviderRequest {
+            model: model.to_string(),
+            messages: vec![Message::user("hi")],
+            system_prompt: None,
+            tools: Vec::new(),
+            max_tokens: 8,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: Vec::new(),
+            thinking: None,
+            effort_level: None,
+            provider_options: serde_json::Value::Null,
+            strict_route: false,
+            routing_hints: Default::default(),
+        }
+    }
+
+    fn conformance_tool_request(model: &str) -> ProviderRequest {
+        ProviderRequest {
+            tools: vec![clawde_core::types::ToolDefinition {
+                name: "Bash".to_string(),
+                description: "run".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+            ..conformance_dummy_request(model)
+        }
+    }
+
+    struct ConformanceStub {
+        id: ProviderId,
+        broken: bool,
+        tools_work: bool,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ConformanceStub {
+        fn id(&self) -> &ProviderId {
+            &self.id
+        }
+
+        fn name(&self) -> &str {
+            "conformance-stub"
+        }
+
+        async fn create_message(
+            &self,
+            request: ProviderRequest,
+        ) -> Result<ProviderResponse, ProviderError> {
+            if self.broken {
+                return Err(ProviderError::InvalidRequest {
+                    provider: self.id.clone(),
+                    message: format!("model {} does not exist", request.model),
+                });
+            }
+            let (content, stop_reason) = if let Some(tool) = request.tools.first() {
+                if self.tools_work {
+                    (
+                        vec![ContentBlock::ToolUse {
+                            id: "call_1".into(),
+                            name: tool.name.clone(),
+                            input: serde_json::json!({}),
+                            thought_signature: None,
+                        }],
+                        StopReason::ToolUse,
+                    )
+                } else {
+                    (
+                        vec![ContentBlock::Text {
+                            text: "I would call the tool.".into(),
+                        }],
+                        StopReason::EndTurn,
+                    )
+                }
+            } else {
+                (
+                    vec![ContentBlock::Text { text: "OK".into() }],
+                    StopReason::EndTurn,
+                )
+            };
+            Ok(ProviderResponse {
+                id: "conformance".into(),
+                model: request.model,
+                content,
+                stop_reason,
+                usage: UsageInfo::default(),
+                rate_limit: None,
+            })
+        }
+
+        async fn create_message_stream(
+            &self,
+            request: ProviderRequest,
+        ) -> Result<
+            Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>,
+            ProviderError,
+        > {
+            if self.broken {
+                return Err(ProviderError::InvalidRequest {
+                    provider: self.id.clone(),
+                    message: format!("model {} does not exist", request.model),
+                });
+            }
+            let events: Vec<Result<StreamEvent, ProviderError>> = vec![
+                Ok(StreamEvent::MessageStart {
+                    id: "conformance".into(),
+                    model: request.model,
+                    usage: UsageInfo::default(),
+                }),
+                Ok(StreamEvent::MessageStop),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        async fn discover_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
+            Ok(ProviderStatus::Healthy)
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                streaming: true,
+                tool_calling: true,
+                thinking: false,
+                image_input: true,
+                pdf_input: false,
+                audio_input: false,
+                video_input: false,
+                caching: false,
+                structured_output: false,
+                system_prompt_style: SystemPromptStyle::SystemMessage,
+            }
+        }
+    }
+
+    fn conformance_entry(id: &'static str, broken: bool, tools_work: bool) -> FreeEntry {
+        FreeEntry {
+            upstream: synthetic_upstream(id),
+            provider: Arc::new(ConformanceStub {
+                id: ProviderId::new(id),
+                broken,
+                tools_work,
+            }),
+            effective_model: None,
+        }
+    }
+
+    fn test_entry(id: &'static str) -> FreeEntry {
+        let upstream = catalog_entry(id)
+            .copied()
+            .unwrap_or_else(|| synthetic_upstream(id));
+        FreeEntry {
+            upstream,
+            provider: Arc::new(ConformanceStub {
+                id: ProviderId::new(id),
+                broken: false,
+                tools_work: true,
+            }),
+            effective_model: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_audit_passes_declared_surfaces() {
+        let provider = FreeProvider::new(vec![conformance_entry("audit-ok", false, true)]);
+        let results = provider.run_capability_audit().await;
+        assert_eq!(results.len(), 3, "chat, streaming, tools: {results:?}");
+        assert!(
+            results.iter().all(|result| result.verdict.is_pass()),
+            "all canaries pass: {results:?}"
+        );
+        assert!(
+            provider
+                .model_quarantine_remaining_secs("audit-ok", "audit-ok")
+                .is_none(),
+            "a passing audit must not quarantine a model"
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_audit_marks_missing_tool_call_unsupported_without_quarantine() {
+        let provider = FreeProvider::new(vec![conformance_entry("audit-text", false, false)]);
+        let results = provider.run_capability_audit().await;
+        let tools = results
+            .iter()
+            .find(|result| result.capability == ConformanceCapability::Tools)
+            .expect("tools canary");
+        assert!(tools.verdict.is_unsupported(), "{tools:?}");
+        assert!(provider
+            .model_quarantine_remaining_secs("audit-text", "audit-text")
+            .is_none());
+        let plan =
+            provider.attempt_plan(&Route::Auto, Some(&conformance_tool_request("free/auto")));
+        assert!(
+            !plan.is_empty(),
+            "an unsupported canary is reported, not quarantined"
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_audit_quarantines_broken_model_row() {
+        let provider = FreeProvider::new(vec![
+            conformance_entry("audit-broken", true, true),
+            conformance_entry("audit-healthy", false, true),
+        ]);
+        let results = provider.run_capability_audit().await;
+        let broken: Vec<_> = results
+            .iter()
+            .filter(|result| result.upstream_id == "audit-broken")
+            .collect();
+        assert!(
+            broken.iter().all(|result| result.verdict.is_fail()),
+            "{broken:?}"
+        );
+        assert!(
+            provider
+                .model_quarantine_remaining_secs("audit-broken", "audit-broken")
+                .is_some(),
+            "failed chat/streaming canaries quarantine the model"
+        );
+        let plan =
+            provider.attempt_plan(&Route::Auto, Some(&conformance_dummy_request("free/auto")));
+        assert!(
+            plan.iter()
+                .all(|(idx, _)| provider.chain[*idx].upstream.id != "audit-broken"),
+            "quarantined model is dropped from the plan: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|(idx, _)| provider.chain[*idx].upstream.id == "audit-healthy"),
+            "healthy sibling stays: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_model_rejections_quarantine_only_that_row_and_clear_on_success() {
+        let provider =
+            FreeProvider::with_routing(vec![test_entry("nvidia")], RoutingConfig::default(), false);
+        let primary = provider.chain[0].upstream.default_model.to_string();
+        let before =
+            provider.attempt_plan(&Route::Auto, Some(&conformance_dummy_request("free/auto")));
+        assert!(before.iter().any(|(_, model)| model == &primary));
+
+        let rejection = ProviderError::InvalidRequest {
+            provider: ProviderId::new("nvidia"),
+            message: "unsupported parameter".into(),
+        };
+        provider.observe_liveness(0, &primary, Some(&rejection));
+        assert!(
+            provider
+                .model_quarantine_remaining_secs("nvidia", &primary)
+                .is_none(),
+            "one rejection must not quarantine a model"
+        );
+        provider.observe_liveness(0, &primary, Some(&rejection));
+        let remaining = provider
+            .model_quarantine_remaining_secs("nvidia", &primary)
+            .expect("two rejections quarantine the model");
+        assert!(remaining > 0);
+        assert!(remaining <= crate::providers::free::MODEL_QUARANTINE_SECS);
+
+        let after =
+            provider.attempt_plan(&Route::Auto, Some(&conformance_dummy_request("free/auto")));
+        assert!(
+            after.iter().all(|(_, model)| model != &primary),
+            "quarantined primary row is dropped"
+        );
+        if before.len() > 1 {
+            assert!(
+                !after.is_empty(),
+                "nvidia's fallback model row must stay available"
+            );
+        }
+
+        provider.observe_liveness(0, &primary, None);
+        assert!(
+            provider
+                .model_quarantine_remaining_secs("nvidia", &primary)
+                .is_none(),
+            "a success clears the quarantine"
+        );
+    }
+
+    #[test]
+    fn expired_model_quarantine_returns_to_plan() {
+        let provider =
+            FreeProvider::with_routing(vec![test_entry("nvidia")], RoutingConfig::default(), false);
+        let primary = provider.chain[0].upstream.default_model.to_string();
+        provider.liveness.lock().unwrap().push(LivenessRecord {
+            upstream_id: "nvidia".into(),
+            model: primary.clone(),
+            state: Liveness::Quarantined { until_unix: 1 },
+            observed_at_unix: 1,
+        });
+        assert!(
+            provider
+                .model_quarantine_remaining_secs("nvidia", &primary)
+                .is_none(),
+            "expired quarantine is ignored"
+        );
+        let plan =
+            provider.attempt_plan(&Route::Auto, Some(&conformance_dummy_request("free/auto")));
+        assert!(plan.iter().any(|(_, model)| model == &primary));
     }
 }

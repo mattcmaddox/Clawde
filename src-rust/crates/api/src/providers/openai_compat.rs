@@ -1673,6 +1673,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         let messages = provider.build_messages(&request);
@@ -1740,6 +1741,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         let messages = provider.build_messages(&request);
@@ -1821,6 +1823,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         let messages = provider.build_messages(&request);
@@ -1901,6 +1904,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         // Sanity-check the fixture really overflows: tools bytes must exceed
@@ -1969,6 +1973,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         let messages = provider.build_messages(&request);
@@ -2015,6 +2020,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         let messages = provider.build_messages(&request);
@@ -2059,6 +2065,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         let messages = provider.build_messages(&request);
@@ -2095,6 +2102,7 @@ mod tests {
             stop_sequences: vec![],
             provider_options: Default::default(),
             strict_route: false,
+            routing_hints: Default::default(),
         };
 
         let messages = provider.build_messages(&request);

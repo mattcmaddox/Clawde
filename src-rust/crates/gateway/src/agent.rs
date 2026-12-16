@@ -296,7 +296,13 @@ pub async fn run_agent_loop(
                     if failure.context_overflow {
                         if let Some(c) = compactor.as_mut() {
                             match c
-                                .compact(messages.clone(), provider.clone(), cancel.clone())
+                                .compact(
+                                    messages.clone(),
+                                    provider.clone(),
+                                    cancel.clone(),
+                                    request.strict_route,
+                                    request.routing_hints.clone(),
+                                )
                                 .await
                             {
                                 Ok(Some(new_messages)) => {
@@ -1266,6 +1272,7 @@ mod tests {
             effort_level: None,
             provider_options: json!({}),
             strict_route: false,
+            routing_hints: Default::default(),
         }
     }
 

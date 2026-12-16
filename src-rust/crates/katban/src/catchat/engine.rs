@@ -387,6 +387,7 @@ impl ChatEngine {
             effort_level: None,
             provider_options: serde_json::Value::Object(Default::default()),
             strict_route: false,
+            routing_hints: Default::default(),
         };
         let response = self
             .backend
@@ -429,6 +430,7 @@ impl ChatEngine {
             effort_level: session.effort,
             provider_options: serde_json::Value::Object(Default::default()),
             strict_route: false,
+            routing_hints: Default::default(),
         }
     }
 }

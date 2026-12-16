@@ -115,6 +115,7 @@ fn request() -> ProviderRequest {
         effort_level: None,
         provider_options: serde_json::Value::Null,
         strict_route: false,
+        routing_hints: Default::default(),
     }
 }
 

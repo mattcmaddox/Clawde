@@ -46,8 +46,10 @@ use serde::{Deserialize, Serialize}; // Sub-modules split out of this file to ke
                                      // like `CLOUDFLARE_PROBE_MODEL` don't leak into the public API.
 mod capacity;
 mod catalog;
+mod conformance;
 mod discovery;
 mod tool_gate;
+mod usage;
 
 use capacity::CapacityState;
 use tool_gate::ToolDialectState;
@@ -60,7 +62,12 @@ use catalog::CLOUDFLARE_PROBE_MODEL;
 pub use catalog::{
     catalog_entry, store_free_last_route, store_free_model_defaults, store_free_model_lists,
     take_free_last_route, take_free_model_defaults, take_free_model_lists, vision_model_for,
-    FreeLastRoute, FreeModelListEntry, FreeUpstream, LocalQuota, LocalQuotaWindow, FREE_CATALOG,
+    DataTrainingPolicy, FreeLastRoute, FreeModelListEntry, FreeUpstream, LocalQuota,
+    LocalQuotaWindow, FREE_CATALOG,
+};
+pub use conformance::{
+    canary_request, verdict_for_error, CapabilityConformance, ConformanceAudit,
+    ConformanceCapability, ConformanceTarget, ConformanceVerdict, CONFORMANCE_TOOL_NAME,
 };
 pub use discovery::{
     discovery_for, fetch_cline_free_model, fetch_cline_free_models,
@@ -78,6 +85,10 @@ mod modelsdev;
 mod task_classifier;
 pub use modelsdev::{fetch_best_free_models_from_modelsdev, modelsdev_free_model_ids};
 pub use task_classifier::{classify_request, classify_text, task_preference_ids, TaskType};
+pub use usage::{
+    free_usage_snapshot, FreeUsageBaseline, FreeUsageCounters, FreeUsageRow, FreeUsageSnapshot,
+    FREE_USAGE_BASELINE_MODEL,
+};
 
 /// Select the first configured vision-capable free upstream in catalog order.
 ///
@@ -207,6 +218,53 @@ const TELEMETRY_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 impl Default for LatencyConfig {
     fn default() -> Self {
         Self { max_samples: 10 }
+    }
+}
+
+/// Minimum privacy posture for free-mode routing.
+///
+/// `NoTraining` is a hard filter: it removes every upstream whose free tier
+/// trains on requests or depends on an account setting that is not guaranteed
+/// off. It is opt-in (`Off` by default) and can only be tightened by a request
+/// hint, never loosened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrivacyFilter {
+    /// No privacy filter; every enabled upstream is eligible.
+    #[default]
+    Off,
+    /// Only upstreams with a `no-training` (or `local`) policy are eligible.
+    NoTraining,
+}
+
+impl PrivacyFilter {
+    /// Canonical wire and display token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrivacyFilter::Off => "off",
+            PrivacyFilter::NoTraining => "no-training",
+        }
+    }
+
+    /// Whether no filter is active.
+    pub fn is_off(&self) -> bool {
+        matches!(self, PrivacyFilter::Off)
+    }
+}
+
+impl std::str::FromStr for PrivacyFilter {
+    type Err = String;
+
+    /// Parse a request header value. Only `no-training` is accepted; an
+    /// absent header leaves the setting unchanged, and an explicit header
+    /// cannot turn a configured filter off.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "no-training" | "no_training" => Ok(PrivacyFilter::NoTraining),
+            other => Err(format!(
+                "invalid privacy filter '{other}' (expected no-training)"
+            )),
+        }
     }
 }
 
@@ -440,6 +498,17 @@ fn write_private_json_locked(
         return;
     }
 
+    write_private_json_contents(path, json);
+    drop(file_lock);
+}
+
+/// Write already-serialized private JSON to `path` atomically. The caller must
+/// hold [`acquire_persistence_file_lock`] for `path` when doing a
+/// read-modify-write, so concurrent processes cannot lose each other's update.
+pub(super) fn write_private_json_contents(path: &std::path::Path, json: &str) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -450,19 +519,28 @@ fn write_private_json_locked(
         .create_new(true)
         .open(&tmp)
     else {
-        drop(file_lock);
         return;
     };
     if file.write_all(json.as_bytes()).is_err() {
         let _ = std::fs::remove_file(&tmp);
-        drop(file_lock);
         return;
     }
     set_private_file_permissions(&tmp);
     if replace_file_atomically(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    drop(file_lock);
+}
+
+/// Run `f` while holding the cross-process lock for `path`'s sidecar lock file.
+/// Returns `None` when the parent directory or lock cannot be acquired.
+pub(super) fn with_state_file_lock<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> Option<T> {
+    let parent = path.parent()?;
+    if std::fs::create_dir_all(parent).is_err() {
+        return None;
+    }
+    set_private_dir_permissions(parent);
+    let _file_lock = acquire_persistence_file_lock(path)?;
+    Some(f())
 }
 
 struct PersistenceFileLock {
@@ -912,12 +990,20 @@ pub enum Liveness {
     /// distinct from `Gone`: an unreachable network is not evidence that a
     /// model is retired and must never disable an upstream.
     Indeterminate,
+    /// Model-scoped temporary quarantine (repeated request rejections or a
+    /// failed capability canary). Stored in the same liveness store as the
+    /// upstream verdicts, keyed by `(upstream_id, model)`; it drops only that
+    /// model row from the plan until `until_unix`.
+    Quarantined { until_unix: u64 },
 }
 
 impl Liveness {
     /// Whether the upstream may be used at all.
     pub fn is_usable(&self) -> bool {
-        !matches!(self, Self::Gone | Self::Unauthorized)
+        !matches!(
+            self,
+            Self::Gone | Self::Unauthorized | Self::Quarantined { .. }
+        )
     }
 
     /// Short label for the TUI / logs.
@@ -928,6 +1014,7 @@ impl Liveness {
             Self::RateLimited { .. } => "rate-limited",
             Self::Gone => "retired",
             Self::Unauthorized => "blocked",
+            Self::Quarantined { .. } => "quarantined",
         }
     }
 
@@ -975,6 +1062,15 @@ fn now_unix() -> u64 {
 /// model on every plan build would be its own waste. `--refresh` clears it.
 const TERMINAL_TTL_SECS: u64 = 6 * 60 * 60;
 
+/// How long a broken-model quarantine lasts before the model row returns to
+/// the plan. Long enough to stop repeated 400/404 walks, short enough that a
+/// recovered or fixed upstream is retried without a restart.
+pub const MODEL_QUARANTINE_SECS: u64 = 10 * 60;
+
+fn is_model_quarantine(state: Liveness) -> bool {
+    matches!(state, Liveness::Quarantined { .. })
+}
+
 /// Record a probe result. Terminal states (`Gone`, `Unauthorized`) are sticky
 /// for [`TERMINAL_TTL_SECS`]; anything else is replaced immediately.
 pub fn record_liveness(upstream_id: &str, model: &str, state: Liveness) {
@@ -984,7 +1080,10 @@ pub fn record_liveness(upstream_id: &str, model: &str, state: Liveness) {
         Err(poisoned) => poisoned.into_inner(),
     };
     let now = now_unix();
-    if let Some(existing) = store.iter_mut().find(|r| r.upstream_id == upstream_id) {
+    if let Some(existing) = store
+        .iter_mut()
+        .find(|r| r.upstream_id == upstream_id && !is_model_quarantine(r.state))
+    {
         let still_valid = matches!(existing.state, Liveness::Gone | Liveness::Unauthorized)
             && now.saturating_sub(existing.observed_at_unix) < TERMINAL_TTL_SECS
             && !matches!(state, Liveness::Dispatchable);
@@ -1004,7 +1103,9 @@ pub fn record_liveness(upstream_id: &str, model: &str, state: Liveness) {
     });
 }
 
-/// The cached state for an upstream, or [`Liveness::Unknown`] when unprobed.
+/// The cached upstream-level state for an upstream, or [`Liveness::Unknown`]
+/// when unprobed. Model quarantine records are skipped here; consult
+/// [`model_quarantine_remaining_secs`] for those.
 pub fn liveness_of(upstream_id: &str) -> Liveness {
     let store = match liveness_store().lock() {
         Ok(store) => store,
@@ -1012,9 +1113,94 @@ pub fn liveness_of(upstream_id: &str) -> Liveness {
     };
     store
         .iter()
-        .find(|r| r.upstream_id == upstream_id)
+        .find(|r| r.upstream_id == upstream_id && !is_model_quarantine(r.state))
         .map(|r| r.state)
         .unwrap_or(Liveness::Unknown)
+}
+
+/// Record a temporary `(upstream_id, model)` quarantine in a liveness store.
+pub(crate) fn record_model_quarantine_in(
+    store: &Mutex<Vec<LivenessRecord>>,
+    upstream_id: &str,
+    model: &str,
+) {
+    let mut records = match store.lock() {
+        Ok(records) => records,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let now = now_unix();
+    let until_unix = now.saturating_add(MODEL_QUARANTINE_SECS);
+    records.retain(
+        |record| !matches!(record.state, Liveness::Quarantined { until_unix } if until_unix <= now),
+    );
+    if let Some(existing) = records.iter_mut().find(|record| {
+        record.upstream_id == upstream_id
+            && record.model == model
+            && is_model_quarantine(record.state)
+    }) {
+        existing.state = Liveness::Quarantined { until_unix };
+        existing.observed_at_unix = now;
+        return;
+    }
+    records.push(LivenessRecord {
+        upstream_id: upstream_id.to_string(),
+        model: model.to_string(),
+        state: Liveness::Quarantined { until_unix },
+        observed_at_unix: now,
+    });
+}
+
+/// Remaining model quarantine time in seconds, if `(upstream_id, model)` is
+/// currently quarantined.
+pub(crate) fn model_quarantine_remaining_secs_in(
+    store: &Mutex<Vec<LivenessRecord>>,
+    upstream_id: &str,
+    model: &str,
+) -> Option<u64> {
+    let records = match store.lock() {
+        Ok(records) => records,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let now = now_unix();
+    records.iter().find_map(|record| {
+        if record.upstream_id != upstream_id || record.model != model {
+            return None;
+        }
+        match record.state {
+            Liveness::Quarantined { until_unix } if until_unix > now => {
+                Some(until_unix.saturating_sub(now))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Clear a model quarantine immediately (for example after a successful
+/// dispatch or a passing conformance canary).
+pub(crate) fn clear_model_quarantine_in(
+    store: &Mutex<Vec<LivenessRecord>>,
+    upstream_id: &str,
+    model: &str,
+) {
+    let mut records = match store.lock() {
+        Ok(records) => records,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    records.retain(|record| {
+        !(record.upstream_id == upstream_id
+            && record.model == model
+            && is_model_quarantine(record.state))
+    });
+}
+
+/// Record a broken-model quarantine in the process-wide liveness store.
+pub fn record_model_quarantine(upstream_id: &str, model: &str) {
+    record_model_quarantine_in(liveness_store(), upstream_id, model);
+}
+
+/// Remaining quarantine time in seconds in the process-wide liveness store.
+pub fn model_quarantine_remaining_secs(upstream_id: &str, model: &str) -> Option<u64> {
+    model_quarantine_remaining_secs_in(liveness_store(), upstream_id, model)
 }
 
 /// Every cached record, for the TUI.
@@ -1060,6 +1246,10 @@ pub struct RoutingConfig {
     pub upstream_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_upstreams: Vec<String>,
+    /// Opt-in privacy filter. `no-training` hard-skips upstreams whose free
+    /// tier trains on requests or depends on a configurable account setting.
+    #[serde(default, skip_serializing_if = "PrivacyFilter::is_off")]
+    pub privacy_filter: PrivacyFilter,
     #[serde(default, skip_serializing_if = "EmptyCooldownConfig::is_default")]
     pub empty_cooldown: EmptyCooldownConfig,
     #[serde(
@@ -1151,6 +1341,7 @@ impl Default for RoutingConfig {
             latency: None,
             upstream_timeout_secs: default_upstream_timeout(),
             disabled_upstreams: Vec::new(),
+            privacy_filter: PrivacyFilter::Off,
             empty_cooldown: EmptyCooldownConfig::default(),
             first_byte_timeout_secs: default_first_byte_timeout(),
             staggered_probe: default_staggered_probe(),
@@ -1613,6 +1804,11 @@ impl CooldownState {
 /// Per-upstream performance state: latency samples plus dispatch success /
 /// failure counters for the routing dialog's model-performance view
 /// (spec §8.6).
+///
+/// Reliability counters are stored as fractional values and decay with
+/// [`TELEMETRY_HALF_LIFE_SECS`]: `counts_decayed_at_unix` is the timestamp
+/// their current values describe, so an old failure fades even in a long-lived
+/// process instead of sticking in ordering forever.
 struct LatencyState {
     /// Sliding window of request durations (seconds) per upstream index.
     samples: Vec<VecDeque<f64>>,
@@ -1621,15 +1817,17 @@ struct LatencyState {
     /// responsiveness, not total wall time. Tracked separately so routing
     /// can prefer upstreams that start producing quickly.
     ttft_samples: Vec<VecDeque<f64>>,
-    /// Successful dispatches per upstream index.
-    successes: Vec<u32>,
-    /// Failed dispatches per upstream index.
-    failures: Vec<u32>,
+    /// Time-decayed successful dispatches per upstream index.
+    successes: Vec<f64>,
+    /// Time-decayed failed dispatches per upstream index.
+    failures: Vec<f64>,
     /// Per-upstream per-task dispatch counters (task key → count), for the
     /// routing dialog's per-task model-performance view (spec §8.6): an
     /// upstream can be 100% on verification tasks yet 0% on code generation.
-    task_successes: Vec<HashMap<String, u32>>,
-    task_failures: Vec<HashMap<String, u32>>,
+    task_successes: Vec<HashMap<String, f64>>,
+    task_failures: Vec<HashMap<String, f64>>,
+    /// Unix time at which the stored reliability counters were last decayed.
+    counts_decayed_at_unix: u64,
     /// Last recorded failure reason per upstream (e.g. `[groq] Rate limited`)
     /// so `/keys health` can explain WHY an upstream's success rate is down
     /// without needing a live failing request. `None` before the first
@@ -1654,8 +1852,8 @@ impl LatencyState {
         for _ in 0..n {
             samples.push(VecDeque::with_capacity(10));
             ttft_samples.push(VecDeque::with_capacity(10));
-            successes.push(0);
-            failures.push(0);
+            successes.push(0.0);
+            failures.push(0.0);
             task_successes.push(HashMap::new());
             task_failures.push(HashMap::new());
             last_failure_reasons.push(None);
@@ -1667,6 +1865,7 @@ impl LatencyState {
             failures,
             task_successes,
             task_failures,
+            counts_decayed_at_unix: current_unix_secs(),
             last_failure_reasons,
             upstream_ids: Vec::new(),
             persist_path: None,
@@ -1713,17 +1912,91 @@ impl LatencyState {
         q.push_back(ttft_secs);
     }
 
+    /// Decay the reliability counters to `now_unix` in place. Called before a
+    /// new dispatch is counted so a fresh sample is not aged by the time since
+    /// the previous one.
+    fn decay_counts_to(&mut self, now_unix: u64) {
+        let age = now_unix.saturating_sub(self.counts_decayed_at_unix);
+        if age == 0 {
+            return;
+        }
+        let decay = 0.5_f64.powf(age as f64 / TELEMETRY_HALF_LIFE_SECS as f64);
+        for count in &mut self.successes {
+            *count *= decay;
+        }
+        for count in &mut self.failures {
+            *count *= decay;
+        }
+        for counts in &mut self.task_successes {
+            for count in counts.values_mut() {
+                *count *= decay;
+            }
+        }
+        for counts in &mut self.task_failures {
+            for count in counts.values_mut() {
+                *count *= decay;
+            }
+        }
+        self.counts_decayed_at_unix = now_unix;
+    }
+
+    /// Factor by which stored reliability counters have decayed since
+    /// `counts_decayed_at_unix`, evaluated at `now_unix`.
+    fn decay_factor_at(&self, now_unix: u64) -> f64 {
+        let age = now_unix.saturating_sub(self.counts_decayed_at_unix);
+        if age == 0 {
+            1.0
+        } else {
+            0.5_f64.powf(age as f64 / TELEMETRY_HALF_LIFE_SECS as f64)
+        }
+    }
+
+    /// Effective `(successes, failures)` for upstream `idx` at `now_unix`.
+    fn effective_counts_at(&self, idx: usize, now_unix: u64) -> Option<(f64, f64)> {
+        let decay = self.decay_factor_at(now_unix);
+        let successes = *self.successes.get(idx)? * decay;
+        let failures = *self.failures.get(idx)? * decay;
+        Some((successes, failures))
+    }
+
+    /// Effective `(successes, failures)` for one task at `now_unix`.
+    fn effective_task_counts_at(
+        &self,
+        idx: usize,
+        task: TaskType,
+        now_unix: u64,
+    ) -> Option<(f64, f64)> {
+        let decay = self.decay_factor_at(now_unix);
+        let successes = self
+            .task_successes
+            .get(idx)?
+            .get(task.key())
+            .copied()
+            .unwrap_or(0.0)
+            * decay;
+        let failures = self
+            .task_failures
+            .get(idx)?
+            .get(task.key())
+            .copied()
+            .unwrap_or(0.0)
+            * decay;
+        Some((successes, failures))
+    }
+
     /// Record a successful dispatch at `idx` (success-rate view).
     fn record_success(&mut self, idx: usize) {
+        self.decay_counts_to(current_unix_secs());
         if let Some(s) = self.successes.get_mut(idx) {
-            *s = s.saturating_add(1);
+            *s += 1.0;
         }
     }
 
     /// Record a failed dispatch at `idx` (success-rate view).
     fn record_failure(&mut self, idx: usize) {
+        self.decay_counts_to(current_unix_secs());
         if let Some(f) = self.failures.get_mut(idx) {
-            *f = f.saturating_add(1);
+            *f += 1.0;
         }
     }
 
@@ -1750,37 +2023,29 @@ impl LatencyState {
 
     /// Record a successful dispatch of `task` at `idx` (per-task view).
     fn record_task_success(&mut self, idx: usize, task: TaskType) {
+        self.decay_counts_to(current_unix_secs());
         if let Some(m) = self.task_successes.get_mut(idx) {
-            let e = m.entry(task.key().to_string()).or_insert(0);
-            *e = e.saturating_add(1);
+            let e = m.entry(task.key().to_string()).or_insert(0.0);
+            *e += 1.0;
         }
     }
 
     /// Record a failed dispatch of `task` at `idx` (per-task view).
     fn record_task_failure(&mut self, idx: usize, task: TaskType) {
+        self.decay_counts_to(current_unix_secs());
         if let Some(m) = self.task_failures.get_mut(idx) {
-            let e = m.entry(task.key().to_string()).or_insert(0);
-            *e = e.saturating_add(1);
+            let e = m.entry(task.key().to_string()).or_insert(0.0);
+            *e += 1.0;
         }
     }
 
     /// Per-task dispatch success rate (0.0–1.0) for upstream `idx`, or
-    /// `None` when no dispatch of that task has been recorded.
+    /// `None` when no recent dispatch of that task has been recorded.
     fn task_success_rate(&self, idx: usize, task: TaskType) -> Option<f64> {
-        let successes = self
-            .task_successes
-            .get(idx)
-            .and_then(|m| m.get(task.key()))
-            .copied()
-            .unwrap_or(0);
-        let failures = self
-            .task_failures
-            .get(idx)
-            .and_then(|m| m.get(task.key()))
-            .copied()
-            .unwrap_or(0);
+        let (successes, failures) =
+            self.effective_task_counts_at(idx, task, current_unix_secs())?;
         let total = successes + failures;
-        (total > 0).then(|| successes as f64 / total as f64)
+        (total.round() >= 1.0).then(|| successes / total)
     }
 
     /// Average latency for upstream `idx`, or `f64::MAX` if no samples.
@@ -1843,45 +2108,42 @@ impl LatencyState {
     }
 
     /// Dispatch success rate (0.0–1.0) for upstream `idx`, or `None` when
-    /// no dispatch has been recorded yet.
+    /// no recent dispatch has been recorded.
     fn success_rate(&self, idx: usize) -> Option<f64> {
-        let successes = *self.successes.get(idx)?;
-        let failures = *self.failures.get(idx)?;
+        let (successes, failures) = self.effective_counts_at(idx, current_unix_secs())?;
         let total = successes + failures;
-        (total > 0).then(|| successes as f64 / total as f64)
+        (total.round() >= 1.0).then(|| successes / total)
     }
 
-    /// Total recorded dispatches (successes + failures) for upstream `idx`.
-    /// Used to gate trust in a success rate: a couple of samples are noise.
+    /// Time-decayed total dispatch count for upstream `idx`. Used to gate
+    /// trust in a success rate: a couple of samples are noise, and old history
+    /// fades below the threshold.
     fn dispatches(&self, idx: usize) -> u32 {
-        let successes = *self.successes.get(idx).unwrap_or(&0);
-        let failures = *self.failures.get(idx).unwrap_or(&0);
-        successes.saturating_add(failures)
+        let now = current_unix_secs();
+        let Some((successes, failures)) = self.effective_counts_at(idx, now) else {
+            return 0;
+        };
+        (successes + failures).round().clamp(0.0, u32::MAX as f64) as u32
     }
 
-    /// Total dispatches recorded for one task. Unlike the aggregate counter,
-    /// this keeps the router from treating unrelated task history as proof
-    /// that an upstream is reliable for the current request.
+    /// Time-decayed dispatches recorded for one task. Unlike the aggregate
+    /// counter, this keeps the router from treating unrelated task history as
+    /// proof that an upstream is reliable for the current request.
     fn task_dispatches(&self, idx: usize, task: TaskType) -> u32 {
-        let successes = self
-            .task_successes
-            .get(idx)
-            .and_then(|m| m.get(task.key()))
-            .copied()
-            .unwrap_or(0);
-        let failures = self
-            .task_failures
-            .get(idx)
-            .and_then(|m| m.get(task.key()))
-            .copied()
-            .unwrap_or(0);
-        successes.saturating_add(failures)
+        let Some((successes, failures)) =
+            self.effective_task_counts_at(idx, task, current_unix_secs())
+        else {
+            return 0;
+        };
+        (successes + failures).round().clamp(0.0, u32::MAX as f64) as u32
     }
 
     /// Build a disk snapshot while holding only the in-memory state lock.
     /// The returned JSON is written after the caller releases the mutex.
     fn snapshot(&self) -> Option<(std::path::PathBuf, String)> {
         let path = self.persist_path.as_ref()?.clone();
+        let now_unix = current_unix_secs();
+        let decay = self.decay_factor_at(now_unix);
         let entries: Vec<UpstreamTelemetrySnapshot> = self
             .upstream_ids
             .iter()
@@ -1894,10 +2156,35 @@ impl LatencyState {
                     .iter()
                     .copied()
                     .collect::<Vec<_>>();
-                let successes = self.successes.get(idx).copied().unwrap_or(0);
-                let failures = self.failures.get(idx).copied().unwrap_or(0);
-                let task_successes = self.task_successes.get(idx).cloned().unwrap_or_default();
-                let task_failures = self.task_failures.get(idx).cloned().unwrap_or_default();
+                let to_u32 = |value: f64| value.round().clamp(0.0, u32::MAX as f64) as u32;
+                let successes = to_u32(self.successes.get(idx).copied().unwrap_or(0.0) * decay);
+                let failures = to_u32(self.failures.get(idx).copied().unwrap_or(0.0) * decay);
+                let task_successes: HashMap<String, u32> = self
+                    .task_successes
+                    .get(idx)
+                    .map(|counts| {
+                        counts
+                            .iter()
+                            .filter_map(|(task, count)| {
+                                let value = to_u32(*count * decay);
+                                (value > 0).then(|| (task.clone(), value))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let task_failures: HashMap<String, u32> = self
+                    .task_failures
+                    .get(idx)
+                    .map(|counts| {
+                        counts
+                            .iter()
+                            .filter_map(|(task, count)| {
+                                let value = to_u32(*count * decay);
+                                (value > 0).then(|| (task.clone(), value))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let last_failure_reason = self.last_failure_reasons.get(idx).cloned().flatten();
                 if samples.is_empty()
                     && ttft_samples.is_empty()
@@ -1918,7 +2205,7 @@ impl LatencyState {
                     task_successes,
                     task_failures,
                     last_failure_reason,
-                    saved_at_unix: current_unix_secs(),
+                    saved_at_unix: now_unix,
                     saved_at_unix_nanos: current_unix_nanos(),
                 })
             })
@@ -1946,6 +2233,7 @@ impl LatencyState {
             return;
         };
         let now = current_unix_secs();
+        self.counts_decayed_at_unix = now;
         let file_saved_at = std::fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -1962,29 +2250,40 @@ impl LatencyState {
             if age > TELEMETRY_MAX_AGE_SECS {
                 continue;
             }
-            if age > 0 {
-                let decay = 0.5_f64.powf(age as f64 / TELEMETRY_HALF_LIFE_SECS as f64);
-                entry.successes = (entry.successes as f64 * decay).round() as u32;
-                entry.failures = (entry.failures as f64 * decay).round() as u32;
-                for count in entry.task_successes.values_mut() {
-                    *count = (*count as f64 * decay).round() as u32;
-                }
-                for count in entry.task_failures.values_mut() {
-                    *count = (*count as f64 * decay).round() as u32;
-                }
-                if age > TELEMETRY_HALF_LIFE_SECS {
-                    entry.samples.clear();
-                    entry.ttft_samples.clear();
-                    // The counters that motivated a failure reason have decayed
-                    // to noise — drop the reason too so /keys health does not
-                    // show a stale failure after the window passes.
-                    entry.last_failure_reason = None;
-                }
+            let decay = if age > 0 {
+                0.5_f64.powf(age as f64 / TELEMETRY_HALF_LIFE_SECS as f64)
+            } else {
+                1.0
+            };
+            if age > TELEMETRY_HALF_LIFE_SECS {
+                entry.samples.clear();
+                entry.ttft_samples.clear();
+                // The counters that motivated a failure reason have decayed
+                // to noise — drop the reason too so /keys health does not
+                // show a stale failure after the window passes.
+                entry.last_failure_reason = None;
             }
-            if entry.successes == 0
-                && entry.failures == 0
-                && entry.task_successes.values().all(|count| *count == 0)
-                && entry.task_failures.values().all(|count| *count == 0)
+            let successes = entry.successes as f64 * decay;
+            let failures = entry.failures as f64 * decay;
+            let task_successes: HashMap<String, f64> = entry
+                .task_successes
+                .into_iter()
+                .filter_map(|(task, count)| {
+                    let value = count as f64 * decay;
+                    (value.round() > 0.0).then_some((task, value))
+                })
+                .collect();
+            let task_failures: HashMap<String, f64> = entry
+                .task_failures
+                .into_iter()
+                .filter_map(|(task, count)| {
+                    let value = count as f64 * decay;
+                    (value.round() > 0.0).then_some((task, value))
+                })
+                .collect();
+            if (successes + failures).round() < 1.0
+                && task_successes.is_empty()
+                && task_failures.is_empty()
                 && entry.samples.is_empty()
                 && entry.ttft_samples.is_empty()
                 && entry.last_failure_reason.is_none()
@@ -2008,10 +2307,10 @@ impl LatencyState {
                 ttft_samples.pop_front();
             }
             self.ttft_samples[idx] = ttft_samples;
-            self.successes[idx] = entry.successes;
-            self.failures[idx] = entry.failures;
-            self.task_successes[idx] = entry.task_successes;
-            self.task_failures[idx] = entry.task_failures;
+            self.successes[idx] = successes;
+            self.failures[idx] = failures;
+            self.task_successes[idx] = task_successes;
+            self.task_failures[idx] = task_failures;
             self.last_failure_reasons[idx] = entry.last_failure_reason;
         }
     }
@@ -2657,6 +2956,11 @@ pub fn probe_upstream_key(upstream_id: &str, key: &str) -> UpstreamKeyProbe {
     }
 
     if upstream_id == "cloudflare" {
+        // A bare token or swapped composite cannot be routed anywhere; do not
+        // spend a network probe to learn what the shape already proves.
+        if let Err(error) = split_cloudflare_key(key) {
+            return UpstreamKeyProbe::Invalid(error);
+        }
         let response = match probe_cloudflare_chat(key) {
             Ok(response) => response,
             Err(error) => return UpstreamKeyProbe::Transient(error),
@@ -2779,7 +3083,8 @@ pub struct FreeProvider {
     /// actually emit structured calls.
     tool_dialect: Arc<Mutex<ToolDialectState>>,
     /// Per-upstream model liveness: `Gone` / `Unauthorized` drop the upstream
-    /// from the plan, `RateLimited` demotes just the capped model row.
+    /// from the plan, `RateLimited` demotes just the capped model row, and
+    /// `Quarantined` drops just that `(upstream, model)` row for a TTL.
     ///
     /// Instance-scoped rather than purely process-global. Every other signal
     /// here is instance-scoped too, and a global would make one test's verdict
@@ -2787,6 +3092,9 @@ pub struct FreeProvider {
     /// Production shares one store via [`Self::share_liveness`] so the TUI can
     /// read it; a freshly constructed provider starts empty.
     liveness: Arc<Mutex<Vec<LivenessRecord>>>,
+    /// Consecutive model/request rejections per `(upstream_id, model)`; two in
+    /// a row quarantine that model row for [`MODEL_QUARANTINE_SECS`].
+    model_failure_streaks: Arc<Mutex<HashMap<(String, String), u32>>>,
     /// Short-lived ordering penalties for upstreams that ended a turn at their
     /// own tool-call cap: `(upstream_id, expires_at_unix)`. Ordering-only — a
     /// cap means the request's batch was too big, not that the lane is dead, so
@@ -2795,7 +3103,18 @@ pub struct FreeProvider {
     /// global would let one test's penalty reorder another test's plan under
     /// the parallel runner.
     tool_caps: Arc<Mutex<Vec<(String, u64)>>>,
+    /// Sticky `free/auto` affinity: `(session_hash, upstream_id, model)` in
+    /// least-recently-used order (first entry is oldest). Shared with the
+    /// returned stream so a streamed success updates the same table. Small and
+    /// in-memory on purpose: losing it on restart only costs one model switch,
+    /// and it is never persisted with prompt content.
+    session_affinity: Arc<Mutex<VecDeque<(u64, String, String)>>>,
 }
+
+/// Maximum remembered `free/auto` sessions. Bounds memory without needing a
+/// TTL: each success moves its session to the back, and the oldest entry is
+/// dropped first.
+const SESSION_AFFINITY_MAX_ENTRIES: usize = 128;
 
 /// How long an upstream stays demoted after its own tool-call cap. Short on
 /// purpose: the penalty exists so the rest of *this* run tries another lane,
@@ -2813,6 +3132,9 @@ enum PinKind<'a> {
     /// order. The pin names no specific route, but it is a valid label — the
     /// router and the label already agree.
     Auto,
+    /// A named free routing preset (`free/fast`, `free/quality`, `free/spread`)
+    /// that overrides the configured strategy for this request.
+    Preset(RoutingPreset),
     /// A catalog upstream, pinned first with its own wire model, then the rest
     /// of the chain on a transient failure.
     Upstream { id: &'static str, model: &'a str },
@@ -2836,6 +3158,12 @@ fn classify_pin(model: &str) -> PinKind<'_> {
     let trimmed = model.trim();
     if matches!(trimmed, "" | "free" | "auto" | "free/auto") {
         return PinKind::Auto;
+    }
+    match trimmed {
+        "free/fast" => return PinKind::Preset(RoutingPreset::Fast),
+        "free/quality" => return PinKind::Preset(RoutingPreset::Quality),
+        "free/spread" => return PinKind::Preset(RoutingPreset::Spread),
+        _ => {}
     }
 
     // Legacy alias: `zen/<model>` was the old Free-mode pin prefix and now means
@@ -2902,7 +3230,7 @@ fn classify_pin(model: &str) -> PinKind<'_> {
 fn catalog_serves_pin(model: &str) -> bool {
     matches!(
         classify_pin(model),
-        PinKind::Upstream { .. } | PinKind::Family(_)
+        PinKind::Upstream { .. } | PinKind::Family(_) | PinKind::Preset(_)
     )
 }
 
@@ -2988,6 +3316,14 @@ mod free_pin_resolution {
     /// they normalize to the one canonical spelling so a session records the
     /// same id regardless of how the user spelled auto.
     #[test]
+    fn routing_presets_survive_resolution() {
+        for preset in ["free/fast", "free/quality", "free/spread"] {
+            assert!(catalog_serves_pin(preset), "{preset} is a route");
+            assert_eq!(resolve_free_model(preset), preset);
+        }
+    }
+
+    #[test]
     fn auto_sentinels_normalize_to_free_auto() {
         for sentinel in ["", " ", "free", "auto", "free/auto", " free/auto "] {
             assert_eq!(
@@ -3021,20 +3357,24 @@ enum Route {
     /// explicitly specifies a provider/model pair — the intent is
     /// "use THIS model, period".
     Strict { idx: usize, model: String },
+    /// Named routing preset that overrides the configured strategy for this
+    /// request. Still applies capability, cooldown, liveness and capacity
+    /// gates, so a preset only changes ordering, never safety.
+    Preset(RoutingPreset),
 }
 
-impl Route {
-    /// If this is a `Pinned` route, return `(start_idx, pinned_model)`.
-    /// Used by the strict-route path to extract the upstream index.
-    fn into_pinned(self) -> Option<(usize, String)> {
-        match self {
-            Route::Pinned {
-                start_idx,
-                pinned_model,
-            } => Some((start_idx, pinned_model)),
-            _ => None,
-        }
-    }
+/// Named routing presets accepted as free-mode model aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingPreset {
+    /// Order upstreams by observed time-to-first-token (then total latency),
+    /// with untried upstreams last. Best for short interactive turns.
+    Fast,
+    /// Keep catalog (priority) order, ignoring task classification. Best when
+    /// a task auto-pick chose a weaker lane.
+    Quality,
+    /// Order upstreams by fewest recorded dispatches first, spreading load
+    /// across limited free quotas.
+    Spread,
 }
 
 // ---------------------------------------------------------------------------

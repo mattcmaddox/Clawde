@@ -1317,6 +1317,7 @@ async fn try_compact(
         effort_level: effort,
         provider_options: serde_json::Value::Object(Default::default()),
         strict_route: false,
+        routing_hints: Default::default(),
     };
 
     let response =
@@ -3565,6 +3566,51 @@ mod tests {
         let mut ctx = make_ctx();
         ctx.test_provider = Some(std::sync::Arc::new(CannedProvider::new()));
         ctx
+    }
+
+    #[tokio::test]
+    async fn stats_json_slash_command_emits_free_usage_ledger() {
+        let _home = crate::keys::tests::TestHome::new();
+        let mut ctx = make_ctx();
+        ctx.cost_tracker.add_usage(120, 30, 4, 6);
+        let ledger_path = clawde_core::config::Settings::state_dir().join("free-usage.json");
+        std::fs::write(
+            &ledger_path,
+            serde_json::json!({
+                "version": 1,
+                "baseline": "anthropic/claude-sonnet-4-6",
+                "upstreams": {
+                    "groq": {
+                        "requests": 1,
+                        "input_tokens": 1000,
+                        "output_tokens": 500
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let result = execute_command("/stats --json", &mut ctx)
+            .await
+            .expect("/stats --json resolves to the stats command");
+        let CommandResult::Message(msg) = result else {
+            panic!("expected JSON message, got {result:?}");
+        };
+        let payload: serde_json::Value = serde_json::from_str(&msg).expect("valid JSON");
+        assert_eq!(payload["session_id"], "test-session");
+        assert_eq!(payload["tokens"]["input"], 120);
+        assert_eq!(payload["tokens"]["output"], 30);
+        assert_eq!(payload["tokens"]["cache_creation"], 4);
+        assert_eq!(payload["tokens"]["cache_read"], 6);
+        assert_eq!(payload["tokens"]["total"], 160);
+        assert_eq!(payload["free_usage"]["totals"]["requests"], 1);
+        assert_eq!(payload["free_usage"]["totals"]["total_tokens"], 1500);
+        assert_eq!(payload["free_usage"]["upstreams"]["groq"]["requests"], 1);
+        assert_eq!(
+            payload["free_usage"]["baseline"]["model"],
+            "anthropic/claude-sonnet-4-6"
+        );
     }
 
     /// A deterministic [`clawde_api::LlmProvider`] returning a fixed text

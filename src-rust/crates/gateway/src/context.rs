@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use clawde_api::provider_types::{ProviderRequest, SystemPrompt};
+use clawde_api::provider_types::{ProviderRequest, RoutingHints, SystemPrompt};
 use clawde_api::{LlmProvider, ProviderError};
 use clawde_core::types::{ContentBlock, Message, MessageContent, Role, ToolResultContent};
 use tokio_util::sync::CancellationToken;
@@ -73,6 +73,8 @@ impl OverflowCompactor {
         messages: Vec<Message>,
         provider: Arc<dyn LlmProvider>,
         cancel: CancellationToken,
+        strict_route: bool,
+        routing_hints: RoutingHints,
     ) -> Result<Option<Vec<Message>>, AgentFailure> {
         let mut messages = messages;
         while self.stage < Self::MAX_STAGES {
@@ -85,6 +87,10 @@ impl OverflowCompactor {
                         self.model.clone(),
                         self.max_summary_tokens,
                         self.timeout_secs,
+                        SummariserRouting {
+                            strict_route,
+                            routing_hints,
+                        },
                         cancel.clone(),
                     )
                     .await?;
@@ -143,6 +149,13 @@ fn truncate_oldest_tool_results(messages: &mut [Message]) -> bool {
 // Stage 1: summarise the transcript head via the provider
 // ---------------------------------------------------------------------------
 
+/// Routing controls carried from the active gateway request into the
+/// summariser dispatch, so strict routing and privacy hints survive compaction.
+struct SummariserRouting {
+    strict_route: bool,
+    routing_hints: RoutingHints,
+}
+
 /// Summarise everything older than the recent tail (token-budgeted, snapped
 /// to a tool_use↔tool_result-safe boundary) into one `<compact-summary>` user
 /// message. Returns `Ok(Some(new_messages))` when the transcript was
@@ -153,6 +166,7 @@ async fn summarise_head(
     model: String,
     max_summary_tokens: u32,
     timeout_secs: u64,
+    routing: SummariserRouting,
     cancel: CancellationToken,
 ) -> Result<Option<Vec<Message>>, AgentFailure> {
     if cancel.is_cancelled() {
@@ -199,7 +213,8 @@ async fn summarise_head(
         thinking: None,
         effort_level: None,
         provider_options: Default::default(),
-        strict_route: false,
+        strict_route: routing.strict_route,
+        routing_hints: routing.routing_hints,
     };
 
     // Cancellation is checked before and after the summariser call (D16); the
@@ -580,6 +595,7 @@ mod tests {
         id: clawde_core::provider_id::ProviderId,
         calls: std::sync::atomic::AtomicUsize,
         summary: String,
+        seen_request: std::sync::Mutex<Option<ProviderRequest>>,
     }
 
     #[async_trait::async_trait]
@@ -594,9 +610,10 @@ mod tests {
 
         async fn create_message(
             &self,
-            _request: ProviderRequest,
+            request: ProviderRequest,
         ) -> Result<clawde_api::provider_types::ProviderResponse, ProviderError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.seen_request.lock().expect("seen_request lock") = Some(request);
             Ok(clawde_api::provider_types::ProviderResponse {
                 id: "sum_1".to_string(),
                 content: vec![ContentBlock::Text {
@@ -658,6 +675,7 @@ mod tests {
             id: clawde_core::provider_id::ProviderId::new("mock"),
             calls: std::sync::atomic::AtomicUsize::new(0),
             summary: "<summary>\n1. Request: build the thing\n</summary>".to_string(),
+            seen_request: std::sync::Mutex::new(None),
         });
         let msgs = vec![
             Message::user("request"),
@@ -670,6 +688,10 @@ mod tests {
             "free/auto".to_string(),
             1024,
             0,
+            SummariserRouting {
+                strict_route: false,
+                routing_hints: RoutingHints::default(),
+            },
             CancellationToken::new(),
         )
         .await
@@ -687,6 +709,7 @@ mod tests {
             id: clawde_core::provider_id::ProviderId::new("mock"),
             calls: std::sync::atomic::AtomicUsize::new(0),
             summary: String::new(),
+            seen_request: std::sync::Mutex::new(None),
         });
         let msgs = vec![Message::user("hi"), Message::assistant("hello")];
         let progress = summarise_head(
@@ -695,6 +718,10 @@ mod tests {
             "free/auto".to_string(),
             1024,
             0,
+            SummariserRouting {
+                strict_route: false,
+                routing_hints: RoutingHints::default(),
+            },
             CancellationToken::new(),
         )
         .await
@@ -703,11 +730,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summariser_carries_request_routing_controls() {
+        let provider = Arc::new(SummariserMock {
+            id: clawde_core::provider_id::ProviderId::new("mock"),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            summary: "<summary>summary text</summary>".to_string(),
+            seen_request: std::sync::Mutex::new(None),
+        });
+        let hints = RoutingHints {
+            session_id: Some("gateway-session".to_string()),
+            workload: Some(clawde_api::provider_types::WorkloadHint::Coding),
+            privacy: Some(clawde_api::providers::free::PrivacyFilter::NoTraining),
+        };
+        let msgs = vec![
+            Message::user("request"),
+            Message::user("x".repeat(200_000)),
+            Message::assistant("working"),
+        ];
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        summarise_head(
+            provider_dyn,
+            msgs,
+            "free/auto".to_string(),
+            1024,
+            0,
+            SummariserRouting {
+                strict_route: true,
+                routing_hints: hints.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("transcript should be rewritten");
+        let seen = provider
+            .seen_request
+            .lock()
+            .expect("seen_request lock")
+            .clone()
+            .expect("summariser request was sent");
+        assert!(seen.strict_route);
+        assert_eq!(seen.routing_hints, hints);
+    }
+
+    #[tokio::test]
     async fn compact_advances_stages_on_repeated_overflow() {
         let provider: Arc<dyn LlmProvider> = Arc::new(SummariserMock {
             id: clawde_core::provider_id::ProviderId::new("mock"),
             calls: std::sync::atomic::AtomicUsize::new(0),
             summary: "<summary>summary text</summary>".to_string(),
+            seen_request: std::sync::Mutex::new(None),
         });
         let mut c = OverflowCompactor::new("free/auto".to_string(), 1024, 0);
         let cancel = CancellationToken::new();
@@ -718,7 +790,13 @@ mod tests {
             Message::assistant("ok"),
         ];
         let out = c
-            .compact(msgs, provider.clone(), cancel.clone())
+            .compact(
+                msgs,
+                provider.clone(),
+                cancel.clone(),
+                false,
+                RoutingHints::default(),
+            )
             .await
             .unwrap();
         let msgs = out.expect("truncation should make progress");
@@ -732,7 +810,13 @@ mod tests {
             Message::assistant("ok"),
         ];
         let out = c
-            .compact(msgs2, provider.clone(), cancel.clone())
+            .compact(
+                msgs2,
+                provider.clone(),
+                cancel.clone(),
+                false,
+                RoutingHints::default(),
+            )
             .await
             .unwrap();
         let msgs2 = out.expect("summarise should make progress");
@@ -741,6 +825,10 @@ mod tests {
 
         // Overflow 3: exhausted -> no progress.
         let msgs3 = vec![Message::user("hi"), Message::assistant("ok")];
-        assert!(c.compact(msgs3, provider, cancel).await.unwrap().is_none());
+        assert!(c
+            .compact(msgs3, provider, cancel, false, RoutingHints::default(),)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

@@ -11,6 +11,24 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Lower bound for an accepted `Retry-After` hint (seconds).
+///
+/// Upstreams send `0` or tiny values that would otherwise make a tight retry
+/// loop on a shared free tier.
+pub const MIN_RETRY_AFTER_SECS: u64 = 1;
+
+/// Upper bound for an accepted `Retry-After` hint (10 minutes).
+///
+/// Upstreams sometimes send days or bogus epoch-sized values; waiting that long
+/// stalls the turn. One clamp point keeps key rotation, cooldowns and retry
+/// advice from disagreeing.
+pub const MAX_RETRY_AFTER_SECS: u64 = 600;
+
+/// Clamp a parsed retry delay into the accepted 1-second to 10-minute range.
+pub fn clamp_retry_after_secs(secs: u64) -> u64 {
+    secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS)
+}
+
 /// Confidence level for a cooldown estimate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confidence {
@@ -150,7 +168,7 @@ pub fn estimate_cooldown(
     if let Some(header_val) = retry_after_header {
         if let Some(secs) = extract_retry_after_header(header_val) {
             return ExtractedCooldown {
-                retry_after_secs: Some(secs),
+                retry_after_secs: Some(clamp_retry_after_secs(secs)),
                 confidence: Confidence::High,
                 source: "Retry-After header",
             };
@@ -162,7 +180,7 @@ pub fn estimate_cooldown(
     let body_to_scan = raw_body.unwrap_or(err_message);
     if let Some(secs) = extract_cooldown_from_body(body_to_scan) {
         return ExtractedCooldown {
-            retry_after_secs: Some(secs),
+            retry_after_secs: Some(clamp_retry_after_secs(secs)),
             confidence: Confidence::Medium,
             source: "error body text",
         };
@@ -172,7 +190,7 @@ pub fn estimate_cooldown(
     if raw_body.is_some() {
         if let Some(secs) = extract_cooldown_from_body(err_message) {
             return ExtractedCooldown {
-                retry_after_secs: Some(secs),
+                retry_after_secs: Some(clamp_retry_after_secs(secs)),
                 confidence: Confidence::Medium,
                 source: "error message text",
             };
@@ -531,6 +549,31 @@ mod tests {
         let result = estimate_cooldown(None, "something broke", None);
         assert!(result.retry_after_secs.is_none());
         assert_eq!(result.confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn retry_after_is_clamped_to_one_second_through_ten_minutes() {
+        assert_eq!(clamp_retry_after_secs(0), 1);
+        assert_eq!(clamp_retry_after_secs(1), 1);
+        assert_eq!(clamp_retry_after_secs(600), 600);
+        assert_eq!(clamp_retry_after_secs(601), 600);
+        assert_eq!(clamp_retry_after_secs(u64::MAX), 600);
+    }
+
+    #[test]
+    fn estimate_cooldown_clamps_header_and_body_hints() {
+        assert_eq!(
+            estimate_cooldown(Some("0"), "", None).retry_after_secs,
+            Some(1)
+        );
+        assert_eq!(
+            estimate_cooldown(Some("86400"), "", None).retry_after_secs,
+            Some(600)
+        );
+        assert_eq!(
+            estimate_cooldown(None, "Try again in 2 hours.", None).retry_after_secs,
+            Some(600)
+        );
     }
 
     #[test]

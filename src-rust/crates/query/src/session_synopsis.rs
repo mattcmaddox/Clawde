@@ -35,6 +35,7 @@ pub(crate) fn empty_request_defaults() -> ProviderRequest {
         effort_level: None,
         provider_options: serde_json::Value::Object(serde_json::Map::new()),
         strict_route: false,
+        routing_hints: Default::default(),
     }
 }
 

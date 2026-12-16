@@ -547,11 +547,18 @@ fn cline_model_entry(reg: &clawde_api::ModelRegistry, model_id: &str) -> ModelEn
     }
 }
 
+/// Whether `id` is one of the named free routing presets
+/// (`free/fast`, `free/quality`, `free/spread`).
+pub fn is_free_preset_id(id: &str) -> bool {
+    matches!(id, "free/fast" | "free/quality" | "free/spread")
+}
+
 /// Curated free-mode model list used by `models_for_provider_from_registry`.
-/// Always shows `free/auto` first, then one entry per **model family**
-/// (model-first selection — `free/family/<slug>` round-robins across every
-/// provider hosting that family), and finally one pin entry per catalog
-/// upstream for users who want to target a specific provider.
+/// Always shows `free/auto` first, then the named routing presets, then one
+/// entry per **model family** (model-first selection —
+/// `free/family/<slug>` round-robins across every provider hosting that
+/// family), and finally one pin entry per catalog upstream for users who want
+/// to target a specific provider.
 pub fn free_provider_models() -> Vec<ModelEntry> {
     let reg = picker_registry();
 
@@ -565,6 +572,35 @@ pub fn free_provider_models() -> Vec<ModelEntry> {
         specialty: None,
         usage: String::new(),
     }];
+
+    for (id, name, description) in [
+        (
+            "free/fast",
+            "Fast",
+            "orders by observed time-to-first-token · free",
+        ),
+        (
+            "free/quality",
+            "Quality",
+            "keeps catalog priority order · free",
+        ),
+        (
+            "free/spread",
+            "Spread",
+            "fewest recorded dispatches first · free",
+        ),
+    ] {
+        entries.push(ModelEntry {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            description: description.to_string(),
+            is_current: false,
+            reasoning: false,
+            capabilities: Vec::new(),
+            specialty: None,
+            usage: String::new(),
+        });
+    }
 
     // --- Model-first section: group catalog entries by model family ---
     // Preserve catalog order; the first upstream in each family supplies the
@@ -594,6 +630,13 @@ pub fn free_provider_models() -> Vec<ModelEntry> {
             .collect::<Vec<_>>()
             .join(", ");
         let host_count = upstreams.len();
+        let mut policies: Vec<&str> = Vec::new();
+        for upstream in upstreams {
+            let policy = upstream.training_policy.as_str();
+            if !policies.contains(&policy) {
+                policies.push(policy);
+            }
+        }
         entries.push(ModelEntry {
             id: format!("free/family/{}", family),
             // The short family slug (e.g. "gpt-4o", "llama-3.3-70b") as the
@@ -602,7 +645,7 @@ pub fn free_provider_models() -> Vec<ModelEntry> {
             // "gpt-4o-2024-11-20"). The description line carries the host list.
             display_name: family.to_string(),
             description: format!(
-                "{} · {} {}· {}",
+                "{} · {} {}· {} · privacy: {}",
                 first.specialty,
                 hosts,
                 if host_count > 1 {
@@ -611,6 +654,7 @@ pub fn free_provider_models() -> Vec<ModelEntry> {
                     String::new()
                 },
                 first.usage,
+                policies.join("/"),
             ),
             is_current: false,
             reasoning,
@@ -638,8 +682,11 @@ pub fn free_provider_models() -> Vec<ModelEntry> {
             id: format!("{}/{}", upstream.id, upstream.default_model),
             display_name: format!("{} \u{2014} {}", upstream.title, upstream.default_model),
             description: format!(
-                "{} · {} · {}",
-                upstream.specialty, upstream.note, upstream.usage
+                "{} · {} · {} · privacy: {}",
+                upstream.specialty,
+                upstream.note,
+                upstream.usage,
+                upstream.training_policy.as_str()
             ),
             is_current: false,
             reasoning,
@@ -1204,28 +1251,33 @@ impl ModelPickerState {
                 .collect()
         };
 
-        // Free-picker task sort: keep `free/auto` pinned first, stable-sort
-        // the model-family rows by how well they fit the selected task, and
-        // leave the provider-pin section in catalog order.
+        // Free-picker task sort: keep `free/auto` and the routing presets
+        // pinned first, stable-sort the model-family rows by how well they fit
+        // the selected task, and leave the provider-pin section in catalog
+        // order. Presets are pinned with Auto because they change ordering,
+        // not a specific model — task sorting would only move them around.
         if self.task_sort != FreeTask::All {
             let is_free = list.first().map(|m| m.id == "free/auto").unwrap_or(false);
             if is_free && list.len() > 1 {
-                let head = &list[..1];
-                let mut families: Vec<&ModelEntry> = list
+                let head: Vec<&ModelEntry> = list
                     .iter()
-                    .skip(1)
+                    .take_while(|m| m.id == "free/auto" || is_free_preset_id(&m.id))
+                    .copied()
+                    .collect();
+                let rest = &list[head.len()..];
+                let mut families: Vec<&ModelEntry> = rest
+                    .iter()
                     .copied()
                     .filter(|m| m.id.starts_with("free/family/"))
                     .collect();
-                let pins: Vec<&ModelEntry> = list
+                let pins: Vec<&ModelEntry> = rest
                     .iter()
-                    .skip(1)
                     .copied()
                     .filter(|m| !m.id.starts_with("free/family/"))
                     .collect();
                 families.sort_by_key(|m| self.task_sort.rank(m));
                 let mut out = Vec::with_capacity(list.len());
-                out.extend_from_slice(head);
+                out.extend(head);
                 out.extend(families);
                 out.extend(pins);
                 list = out;
@@ -1526,6 +1578,8 @@ pub fn render_model_picker(
 
             let section = if !is_free_picker_list || model.id == "free/auto" {
                 None
+            } else if is_free_preset_id(&model.id) {
+                Some("Routing presets")
             } else if model.id.starts_with("free/family/") {
                 Some("Model families")
             } else {
@@ -2126,17 +2180,17 @@ mod tests {
     }
 
     // 15b. The free picker renders a sticky "MODEL FAMILIES · N" header
-    //      at the top of the body when the user scrolls past the Auto row.
-    //      `p.open` places the cursor on a pin row far enough down that
+    //      at the top of the body when the user scrolls past the Auto and preset
+    //      rows. `p.open` places the cursor on a pin row far enough down that
     //      scrolling is forced and the family-section header sticks.
     #[test]
     fn render_free_picker_shows_sticky_section_headers() {
         let mut p = ModelPickerState::new();
         p.set_models(free_provider_models());
-        // The Cerebras pin row sits at index ~15; with an area this short
-        // the body overflows and scroll_y is forced > 0, pinning the sticky
-        // header at the top.
-        p.open("cerebras/gpt-oss-120b");
+        // The Groq pin row sits deep in the pin section; with an area this
+        // short the body overflows and scroll_y is forced > 0, pinning the
+        // sticky header at the top.
+        p.open("groq/openai/gpt-oss-120b");
         let area = Rect::new(0, 0, 120, 30);
         let mut buf = Buffer::empty(area);
         render_model_picker(&p, area, &mut buf, None);
@@ -2150,11 +2204,11 @@ mod tests {
 
         assert!(
             joined.contains("MODEL FAMILIES") && joined.contains(" · "),
-            "free picker must render the MODEL FAMILIES · N sticky header"
+            "free picker must render the MODEL FAMILIES · N sticky header; got:\n{joined}"
         );
         // Pin row provider + model id split both present.
         assert!(
-            joined.contains("Cerebras") && joined.contains("gpt-oss-120b"),
+            joined.contains("Groq") && joined.contains("gpt-oss-120b"),
             "pin row should show both provider and model id"
         );
     }
@@ -2495,9 +2549,21 @@ mod tests {
         // First entry is "free/auto" which has no capabilities.
         assert!(models[0].id == "free/auto");
         assert!(models[0].capabilities.is_empty());
+        // Named routing presets follow Auto and carry no model capabilities.
+        assert_eq!(
+            models[1..4]
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["free/fast", "free/quality", "free/spread"]
+        );
+        assert!(models[1..4].iter().all(|m| m.capabilities.is_empty()));
 
-        // Every upstream entry should at least have "tools" capability.
-        let upstream_entries: Vec<&ModelEntry> = models[1..].iter().collect();
+        // Every model/family entry should at least have "tools" capability.
+        let upstream_entries: Vec<&ModelEntry> = models
+            .iter()
+            .filter(|m| m.id != "free/auto" && !is_free_preset_id(&m.id))
+            .collect();
         assert!(!upstream_entries.is_empty(), "must have upstream entries");
 
         for entry in &upstream_entries {
@@ -2537,6 +2603,37 @@ mod tests {
             assert!(
                 google_entry.capabilities.contains(&"tools".to_string()),
                 "Google upstream must have at least 'tools' capability"
+            );
+        }
+    }
+
+    #[test]
+    fn free_provider_models_show_privacy_policy() {
+        let models = free_provider_models();
+        let groq = models
+            .iter()
+            .find(|m| m.id.starts_with("groq/"))
+            .expect("groq pin entry");
+        assert!(
+            groq.description.contains("privacy: no-training"),
+            "{}",
+            groq.description
+        );
+        let nvidia = models
+            .iter()
+            .find(|m| m.id.starts_with("nvidia/"))
+            .expect("nvidia pin entry");
+        assert!(
+            nvidia.description.contains("privacy: free-tier-trains"),
+            "{}",
+            nvidia.description
+        );
+        for family in models.iter().filter(|m| m.id.starts_with("free/family/")) {
+            assert!(
+                family.description.contains("privacy: "),
+                "family '{}' must show its hosts' privacy policy: {}",
+                family.id,
+                family.description
             );
         }
     }
@@ -2624,19 +2721,28 @@ mod tests {
         let original_ids: Vec<String> = p.models.iter().map(|m| m.id.clone()).collect();
         p.task_sort = FreeTask::Reasoning;
         let filtered = p.filtered_models();
-        // free_provider_models() only ever emits `free/auto` + `free/family/*`
-        // + `<upstream>/<model>` pins, so both exclusion predicates below pick
-        // out exactly the pin rows (and nothing else).
+        // free_provider_models() emits `free/auto` + routing presets +
+        // `free/family/*` + `<upstream>/<model>` pins, so both exclusion
+        // predicates below pick out exactly the pin rows (and nothing else).
         let original_pins: Vec<&str> = original_ids
             .iter()
             .map(|s| s.as_str())
-            .filter(|id| !id.starts_with("free/") && *id != "free/auto")
+            .filter(|id| !id.starts_with("free/"))
             .collect();
         let filtered_pins: Vec<&str> = filtered
             .iter()
             .map(|m| m.id.as_str())
-            .filter(|id| !id.starts_with("free/family/") && *id != "free/auto")
+            .filter(|id| {
+                !id.starts_with("free/family/") && !is_free_preset_id(id) && *id != "free/auto"
+            })
             .collect();
+        // Auto and the presets stay pinned at the top in their original order.
+        let head: Vec<&str> = filtered.iter().take(4).map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            head,
+            vec!["free/auto", "free/fast", "free/quality", "free/spread"],
+            "presets stay pinned ahead of task-sorted families"
+        );
         assert_eq!(
             filtered_pins, original_pins,
             "provider pins must keep catalog order under task sort"

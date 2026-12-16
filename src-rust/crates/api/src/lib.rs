@@ -80,7 +80,7 @@ pub use streaming::{AnthropicStreamEvent, StreamHandler};
 pub use types::*;
 
 // Phase 1A re-exports — provider-agnostic layer.
-pub use provider_error::{ProviderError, RecoveryClass};
+pub use provider_error::{ErrorCause, ProviderError, RecoveryClass};
 pub use provider_types::*;
 
 // Phase 1B re-exports — provider abstraction traits.

@@ -620,19 +620,18 @@ Level 1: FreeProvider (across providers) — order is FREE_CATALOG order
   ├── upstream[0]:  GitHub Copilot
   ├── upstream[1]:  Poolside
   ├── upstream[2]:  NVIDIA NIM
-  ├── upstream[3]:  Cerebras
-  ├── upstream[4]:  Google Gemini
-  ├── upstream[5]:  Cloudflare Workers AI
-  ├── upstream[6]:  Groq
-  ├── upstream[7]:  Cline
-  ├── upstream[8]:  Z.AI
-  └── upstream[9]:  OpenRouter
+  ├── upstream[3]:  Google Gemini
+  ├── upstream[4]:  Cloudflare Workers AI
+  ├── upstream[5]:  Groq
+  ├── upstream[6]:  Cline
+  ├── upstream[7]:  Z.AI
+  └── upstream[8]:  OpenRouter
 
 Level 2: KeyRotatingProvider (within each upstream, 2+ keys)
   └── key[0], key[1], key[2], ...  (round-robins on exhaustion)
 ```
 
-The list above is a snapshot (2026-10-11). `FREE_CATALOG` in
+The list above is a snapshot (2026-12-15). `FREE_CATALOG` in
 `crates/api/src/providers/free/catalog.rs` is authoritative; when it changes,
 change this diagram in the same commit.
 
@@ -736,9 +735,10 @@ string. Two probes pin that against the real binary instead of a Rust mock:
   that mock with a scratch `CLAWDE_HOME`, then asserts the reply rendered, no
   rate-limit wording reached the pane, the throttled key was tried once and
   benched, and every attempt carried the same model. `UPSTREAM`/`WIRE_MODEL`
-  switch it to any other upstream; three are exercised and all pass:
-  `nvidia` (per-key bench, auth-lax probe), `groq` and `cerebras` (per-model
-  bench, auth-validating probe).
+  switch it to any other upstream currently in `FREE_CATALOG`; two are
+  exercised and all pass: `nvidia` (per-key bench, auth-lax probe) and `groq`
+  (per-model bench, auth-validating probe). The old `cerebras` leg was retired
+  with its catalog entry (its free tier ended).
 
 The persisted bench's *scope* is asserted against
 `provider-cooldown-profiles.json`, the same file the runtime profile loader
@@ -927,8 +927,8 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
 
 ### Chain Assembly (`build_free_provider`)
 
-- `FREE_CATALOG` in `crates/api/src/providers/free/catalog.rs` defines the upstreams by priority (11 as of 2026-10-11)
-- Each `FreeUpstream` has: id, title, key_url, default_model, fallback_models, model_family, note, specialty, usage, tool_calling, vision, thinking, context_window, max_tokens_cap, quick_task_lane
+- `FREE_CATALOG` in `crates/api/src/providers/free/catalog.rs` defines the upstreams by priority (9 as of 2026-12-15)
+- Each `FreeUpstream` has: id, title, key_url, default_model, fallback_models, model_family, note, specialty, usage, tool_calling, vision, thinking, context_window, max_tokens_cap, quick_task_lane, training_policy, privacy_source, privacy_verified. The last three are the dated training-policy metadata; `providers.free.options.routing.privacy_filter = "no-training"` (or gateway `X-Clawde-Privacy: no-training`) hard-filters free plans to `no-training`/`local` rows only, and a request hint can never loosen the configured filter.
 - `quick_task_lane` marks a constrained free tier (poolside's preview, groq's
   token cap): fine for a short turn, wrong to *lead* a long agentic run. The
   Katban attempts ladder fills its rungs with ordinary upstreams first and
@@ -950,5 +950,7 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
 - Catalog order = fallback priority (GitHub Copilot first). Retired upstreams
   are removed, not commented out: GitHub Models (2026-07-30), Hugging Face,
   Cohere, Mistral (2026-10-05 — the free tier for direct API inference was
-  disabled upstream), and SambaNova (2026-10-11 — its free tier is gone, so no
-  permanently usable free endpoint remains) are no longer in the catalog.
+  disabled upstream), SambaNova (2026-10-11 — its free tier is gone, so no
+  permanently usable free endpoint remains), and Cerebras (2026-12-15 — its
+  free tier ended and became a card-gated trial; the paid/trial provider
+  factory stays) are no longer in the catalog.

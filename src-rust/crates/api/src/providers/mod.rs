@@ -42,8 +42,8 @@ pub use metadata::{env_var_for, key_url_for, provider_metadata, MetaLookup, Prov
 pub mod free;
 pub use free::{
     catalog_entry, fetch_cline_free_model, fetch_cline_free_models, CircuitBreakerConfig,
-    FreeEntry, FreeProvider, FreeUpstream, LatencyConfig, RoutingConfig, RoutingStrategy,
-    FREE_CATALOG,
+    DataTrainingPolicy, FreeEntry, FreeProvider, FreeUpstream, LatencyConfig, PrivacyFilter,
+    RoutingConfig, RoutingStrategy, FREE_CATALOG,
 };
 
 pub mod azure;

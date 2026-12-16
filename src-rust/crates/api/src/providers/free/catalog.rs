@@ -6,6 +6,8 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
+
 /// One locally declared quota window. These values are used only when a
 /// provider does not expose usable response headers; unknown limits remain
 /// unestimated rather than being guessed.
@@ -60,6 +62,49 @@ pub(crate) fn local_quota_for(id: &str) -> Option<LocalQuota> {
         // Poolside free tier: 200 requests/hour.
         "poolside" => Some(LocalQuota::requests(200, 60 * 60)),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Privacy metadata
+// ---------------------------------------------------------------------------
+
+/// How an upstream's free API tier handles prompts and responses for model
+/// training. Each catalog row names its official source and the date the
+/// policy was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DataTrainingPolicy {
+    /// The provider states it does not train on API prompts or responses
+    /// (normal safety, abuse and troubleshooting exceptions may apply).
+    NoTraining,
+    /// Prompts or responses on the free tier may be used to train or improve
+    /// models.
+    FreeTierTrains,
+    /// Whether training happens depends on an account or provider setting,
+    /// so it is not guaranteed to be off by default.
+    Configurable,
+    /// Runs locally; prompts never leave the machine.
+    Local,
+}
+
+impl DataTrainingPolicy {
+    /// Canonical wire and display token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DataTrainingPolicy::NoTraining => "no-training",
+            DataTrainingPolicy::FreeTierTrains => "free-tier-trains",
+            DataTrainingPolicy::Configurable => "configurable",
+            DataTrainingPolicy::Local => "local",
+        }
+    }
+
+    /// Whether the upstream satisfies the strict `no-training` filter.
+    pub fn allows_no_training(self) -> bool {
+        matches!(
+            self,
+            DataTrainingPolicy::NoTraining | DataTrainingPolicy::Local
+        )
     }
 }
 
@@ -125,12 +170,19 @@ pub struct FreeUpstream {
     /// these still runs. Catalog order still decides the `free/auto` chain;
     /// this only orders ladder rungs.
     pub quick_task_lane: bool,
+    /// Training/privacy policy of this upstream's free API tier.
+    pub training_policy: DataTrainingPolicy,
+    /// Official terms, privacy or data-use page the policy was checked
+    /// against.
+    pub privacy_source: &'static str,
+    /// Date the policy was checked, ISO `YYYY-MM-DD`.
+    pub privacy_verified: &'static str,
 }
 
 /// Ordered priority of providers we stack into Free mode. Order matters —
 /// `free/auto` tries each in turn, so put the highest-quality, most reliable
-/// tiers first. The chain starts with the best models (Llama 3.3 70B-class)
-/// and falls through to lighter fallbacks.
+/// tiers first. Only providers with a dated free tier belong here; credit-only
+/// offers and card-gated trials stay out.
 pub const FREE_CATALOG: &[FreeUpstream] = &[
     // Tier 0: GPT-4o-class models (the crown jewel)
     FreeUpstream {
@@ -159,6 +211,12 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         specialty: "best overall",
         usage: "OAuth · 16K",
         quick_task_lane: false,
+        // Free/Pro interactions may train models unless the user opts out in
+        // GitHub Copilot settings.
+        training_policy: DataTrainingPolicy::Configurable,
+        privacy_source:
+            "https://docs.github.com/en/copilot/how-tos/manage-your-account/manage-policies",
+        privacy_verified: "2026-12-15",
     },
     // Tier 1: Best-quality open-weight models
     FreeUpstream {
@@ -182,16 +240,20 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         // discovering the 200-requests/hour preview was throttled. It is still
         // a strong coding model and a fine later rung.
         quick_task_lane: true,
+        // Terms of Use §4: content may train models unless the user opts out.
+        training_policy: DataTrainingPolicy::Configurable,
+        privacy_source: "https://poolside.ai/legal/eula",
+        privacy_verified: "2026-12-15",
     },
     FreeUpstream {
         id: "nvidia",
         title: "NVIDIA NIM",
         key_url: "build.nvidia.com",
         // NVIDIA retired `openai/gpt-oss-120b` (HTTP 410, EOL 2026-09-03 —
-        // verified by live probe). `nvidia/nemotron-3.5-lightning-30b-a3b` is
-        // the current free flagship; `openai/gpt-oss-20b` is the same
-        // strong-generalist family Clawde pins elsewhere and answers as a
-        // fallback when the lightning worker is capacity-starved.
+        // verified by live probe); `openai/gpt-oss-20b` is also absent from
+        // the active-project lists checked 2026-12-05/15. Lightning stays the
+        // default; Nemotron 3 Ultra is the current free sibling on the same
+        // key. Proxy-router lists Lightning at 256K context.
         default_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
         model_family: "nemotron-lightning",
         note: "Nemotron 3.5 Lightning 30B — free endpoint (catalog PREVIEW)",
@@ -199,7 +261,7 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         vision: false,
         thinking: true,
         max_tokens_cap: Some(8_192),
-        context_window: 128_000,
+        context_window: 262_144,
         specialty: "strong generalist",
         // NVIDIA publishes no per-model rate numbers for this endpoint and the
         // chat API returns no limit headers, so a request count here would be a
@@ -207,66 +269,66 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         usage: "free endpoint",
         // The lightning worker is the fast lane and is routinely
         // capacity-starved (503 "ResourceExhausted" or 25-75s responses vs the
-        // 30s upstream timeout). Fall back to the always-warm 20B sibling on the
-        // same key before giving up on NVIDIA entirely.
-        fallback_models: &["openai/gpt-oss-20b"],
+        // 30s upstream timeout). Fall back to a current same-key sibling
+        // before giving up on NVIDIA entirely.
+        fallback_models: &["nvidia/nemotron-3-ultra-550b-a55b"],
         quick_task_lane: false,
+        // API Trial Terms §3.3: User Content and Generated Content may
+        // improve NVIDIA products and services, including AI models.
+        training_policy: DataTrainingPolicy::FreeTierTrains,
+        privacy_source: "https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf",
+        privacy_verified: "2026-12-15",
     },
-    FreeUpstream {
-        id: "cerebras",
-        title: "Cerebras",
-        key_url: "cloud.cerebras.ai",
-        default_model: "gpt-oss-120b",
-        model_family: "gpt-oss-120b",
-        // Account-level quota exhaustion presents as 402 payment_required on
-        // EVERY model (probed 2026-09-06, incl. gemma-4-31b) — the classifier
-        // maps it to QuotaExhausted (1h cooldown), which is correct: time or
-        // billing fixes it, no catalog change can.
-        note: "GPT-OSS 120B (65K ctx) · Gemma 4 31B",
-        tool_calling: true,
-        vision: false,
-        thinking: true,
-        max_tokens_cap: Some(8_192),
-        context_window: 65_536,
-        fallback_models: &[],
-        specialty: "large context",
-        usage: "65K ctx",
-        quick_task_lane: false,
-    },
+    // Cerebras is intentionally absent: its free tier ended (freellm 2026-12-05,
+    // freelm 2026-12-07; FreeRide documents a card-gated $5/30-day trial).
+    // The provider stays as a paid/trial factory outside FREE_CATALOG.
     // Tier 2: Very good models (some currently rate-limited)
     FreeUpstream {
         id: "google",
         title: "Google Gemini",
         key_url: "aistudio.google.com/app/apikey",
-        default_model: "gemini-2.5-flash",
-        model_family: "gemini-2.5-flash",
-        note: "Gemini 2.5 Flash",
+        // Gemini 2.x is deprecated/404 for new free keys (2026-10-16/12-07
+        // active-project checks). The free list now starts at 3.5 Flash-Lite,
+        // which carries a 1M-token context window.
+        default_model: "gemini-3.5-flash-lite",
+        model_family: "gemini-3.5-flash-lite",
+        note: "Gemini 3.5 Flash-Lite — free tier may train on prompts",
         tool_calling: true,
         vision: true,
         thinking: true,
         max_tokens_cap: Some(8_192),
-        context_window: 128_000,
+        context_window: 1_048_576,
         fallback_models: &[],
         specialty: "multimodal",
-        usage: "free tier · 8K",
+        usage: "free tier · 1M",
         quick_task_lane: false,
+        // Unpaid Gemini API terms: content is used to improve and develop
+        // products and ML technologies; EEA/CH/UK users get paid-tier terms.
+        training_policy: DataTrainingPolicy::FreeTierTrains,
+        privacy_source: "https://ai.google.dev/gemini-api/terms",
+        privacy_verified: "2026-12-15",
     },
     FreeUpstream {
         id: "cloudflare",
         title: "Cloudflare Workers AI",
         key_url: "dash.cloudflare.com",
         default_model: CLOUDFLARE_PROBE_MODEL,
-        model_family: "qwen3-30b",
-        note: "10K neurons/day — key format ACCOUNT_ID:API_TOKEN",
+        model_family: "gemma-4-26b",
+        note: "Gemma 4 26B — 10K neurons/day; key format ACCOUNT_ID:API_TOKEN",
         tool_calling: true,
-        vision: false,
+        vision: true,
         thinking: true,
         max_tokens_cap: Some(8_192),
-        context_window: 128_000,
+        context_window: 262_144,
         fallback_models: &[],
         specialty: "coding",
         usage: "10K/day · 8K",
         quick_task_lane: false,
+        // Workers AI data usage: Cloudflare does not use Customer Content
+        // processed by Workers AI to train AI models.
+        training_policy: DataTrainingPolicy::NoTraining,
+        privacy_source: "https://developers.cloudflare.com/workers-ai/platform/data-usage/",
+        privacy_verified: "2026-12-15",
     },
     FreeUpstream {
         id: "groq",
@@ -274,7 +336,7 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         key_url: "console.groq.com/keys",
         default_model: "openai/gpt-oss-120b",
         model_family: "gpt-oss-120b",
-        note: "GPT-OSS 120B · Llama 3.3 70B — 1K req/day",
+        note: "GPT-OSS 120B · Qwen3.8 27B (vision) — 1K req/day",
         tool_calling: true,
         vision: false,
         thinking: true,
@@ -289,6 +351,11 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         // AGENTS.md's own judgement: "fast but token-capped … a quick-task
         // lane, not a daily driver". A card run is the daily-driver case.
         quick_task_lane: true,
+        // Services Agreement §4.2: Inputs and Outputs are not used to train
+        // or fine-tune models without explicit permission.
+        training_policy: DataTrainingPolicy::NoTraining,
+        privacy_source: "https://console.groq.com/docs/legal/services-agreement",
+        privacy_verified: "2026-12-15",
     },
     // Tier 3: Decent fallbacks
     FreeUpstream {
@@ -324,6 +391,11 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         specialty: "fast",
         usage: "auto-pick · 8K",
         quick_task_lane: false,
+        // Free-model docs: free usage may be used to help improve model
+        // performance and quality.
+        training_policy: DataTrainingPolicy::FreeTierTrains,
+        privacy_source: "https://docs.cline.bot/getting-started/free-models",
+        privacy_verified: "2026-12-15",
     },
     // OpenCode Zen is intentionally absent: Console admits its free (`-free`)
     // models only to the OpenCode client, so every dispatch from here answered
@@ -334,28 +406,34 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         title: "Z.AI",
         key_url: "z.ai/manage-apikey/apikey-list",
         // GLM-4.7 is paid ($0.60/$2.20 per 1M); the actually-free models are
-        // GLM-4.7-Flash / GLM-4.5-Flash / GLM-4.6V-Flash (docs.z.ai pricing).
+        // GLM-4.7-Flash / GLM-4.5-Flash / GLM-4.6V-Flash (docs.z.ai pricing,
+        // re-checked against 2026-10/12 project lists). GLM-5 is paid.
         default_model: "glm-4.7-flash",
         model_family: "glm-4.7-flash",
-        note: "GLM-4.7-Flash (free) · GLM-4.5-Flash · GLM-5 — Zhipu AI international",
+        note: "GLM-4.7-Flash (free) · GLM-4.5-Flash · GLM-4.6V-Flash (vision)",
         tool_calling: true,
         vision: false,
         thinking: true,
         max_tokens_cap: Some(8_192),
-        context_window: 128_000,
+        context_window: 200_000,
         fallback_models: &[],
         specialty: "reasoning",
         usage: "free · 8K",
         quick_task_lane: false,
+        // Terms of Use (API Services are Business Services): no training on
+        // User Content except safety, abuse and troubleshooting exceptions.
+        training_policy: DataTrainingPolicy::NoTraining,
+        privacy_source: "https://docs.z.ai/legal-agreement/terms-of-use",
+        privacy_verified: "2026-12-15",
     },
-    // Tier 4: Paywalled — kept as last resort
+    // Tier 4: Free-model router with a low per-day quota
     FreeUpstream {
         id: "openrouter",
         title: "OpenRouter",
         key_url: "openrouter.ai/keys",
         default_model: "openrouter/free",
         model_family: "openrouter-free",
-        note: "19 free-tier models — requires $10 prepaid credits",
+        note: "free models — 20 RPM, 50 req/day (1K/day after a one-time $10 credit purchase)",
         tool_calling: true,
         vision: false,
         thinking: false,
@@ -363,8 +441,13 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         context_window: 128_000,
         fallback_models: &[],
         specialty: "variety pack",
-        usage: "$10 credits · varies",
+        usage: "free · 50 req/day",
         quick_task_lane: false,
+        // Free endpoints may train on prompts; account privacy settings let
+        // the user opt out of training or restrict requests to ZDR providers.
+        training_policy: DataTrainingPolicy::Configurable,
+        privacy_source: "https://openrouter.ai/docs/guides/privacy/provider-logging",
+        privacy_verified: "2026-12-15",
     },
 ];
 
@@ -423,7 +506,7 @@ pub fn vision_model_for(upstream_id: &str) -> Option<&'static str> {
         // `meta/llama-3.2-11b-vision-instruct` timed out, so the omni model is
         // the arm that actually serves images on the free endpoint.
         "nvidia" => Some("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
-        "openrouter" => Some("minimax/minimax-m3.1-flash:free"),
+        "openrouter" => Some("nvidia/nemotron-3.5-super-vl:free"),
         _ => None,
     }
 }
@@ -455,7 +538,7 @@ mod vision_model_tests {
             ("groq", "qwen/qwen3.8-27b"),
             ("nvidia", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
             ("zai", "glm-4.6v-flash"),
-            ("openrouter", "minimax/minimax-m3.1-flash:free"),
+            ("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
         ] {
             let upstream = catalog_entry(id).expect("upstream is in the catalog");
             assert_eq!(vision_model_for(id), Some(expected), "{id} arm");
@@ -476,9 +559,82 @@ mod vision_model_tests {
             );
         }
         // A text-only upstream must stay text-only.
-        assert!(!catalog_entry("cerebras")
-            .expect("cerebras")
+        assert!(!catalog_entry("poolside")
+            .expect("poolside")
             .supports_images());
+    }
+
+    #[test]
+    fn catalog_privacy_metadata_is_dated_and_sourced() {
+        for upstream in FREE_CATALOG {
+            assert!(
+                upstream.privacy_source.starts_with("https://"),
+                "{} needs an https privacy source",
+                upstream.id
+            );
+            assert!(
+                upstream.privacy_verified.len() == 10
+                    && upstream.privacy_verified.as_bytes()[4] == b'-'
+                    && upstream.privacy_verified.as_bytes()[7] == b'-',
+                "{} needs an ISO YYYY-MM-DD verification date",
+                upstream.id
+            );
+            assert!(
+                upstream
+                    .privacy_verified
+                    .chars()
+                    .enumerate()
+                    .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()),
+                "{} has a malformed verification date: {}",
+                upstream.id,
+                upstream.privacy_verified
+            );
+        }
+        let policy = |id: &str| catalog_entry(id).expect(id).training_policy;
+        for id in ["cloudflare", "groq", "zai"] {
+            assert_eq!(policy(id), DataTrainingPolicy::NoTraining, "{id}");
+            assert!(policy(id).allows_no_training(), "{id}");
+        }
+        for id in ["github-copilot", "poolside", "openrouter"] {
+            assert_eq!(policy(id), DataTrainingPolicy::Configurable, "{id}");
+            assert!(!policy(id).allows_no_training(), "{id}");
+        }
+        for id in ["nvidia", "google", "cline"] {
+            assert_eq!(policy(id), DataTrainingPolicy::FreeTierTrains, "{id}");
+            assert!(!policy(id).allows_no_training(), "{id}");
+        }
+        assert!(catalog_entry("google")
+            .expect("google row")
+            .note
+            .contains("may train"));
+        assert!(!catalog_entry("zai")
+            .expect("zai row")
+            .note
+            .contains("may train"));
+    }
+
+    #[test]
+    fn catalog_drops_retired_and_non_free_rows() {
+        // Cerebras free tier ended (card-gated trial); the provider stays as a
+        // paid/trial factory but must not sit in the free chain.
+        assert!(catalog_entry("cerebras").is_none());
+        for retired in ["mistral", "sambanova", "huggingface", "cohere"] {
+            assert!(catalog_entry(retired).is_none(), "{retired} must stay out");
+        }
+        let google = catalog_entry("google").expect("google row");
+        assert_eq!(google.default_model, "gemini-3.5-flash-lite");
+        assert!(google.context_window >= 1_000_000);
+        let cloudflare = catalog_entry("cloudflare").expect("cloudflare row");
+        assert_eq!(cloudflare.default_model, "@cf/google/gemma-4-26b-a4b-it");
+        assert!(cloudflare.vision);
+        let zai = catalog_entry("zai").expect("zai row");
+        assert!(!zai.note.contains("GLM-5"));
+        assert_eq!(zai.context_window, 200_000);
+        let openrouter = catalog_entry("openrouter").expect("openrouter row");
+        assert!(!openrouter.note.contains("requires $10"));
+        assert!(!openrouter.usage.contains("$10"));
+        let groq = catalog_entry("groq").expect("groq row");
+        assert!(!groq.note.contains("Llama"));
     }
 }
 
@@ -536,6 +692,7 @@ fn recent_free_last_route() -> &'static Mutex<Option<FreeLastRoute>> {
 
 /// Record the upstream/model/usage of a successful free dispatch.
 pub fn store_free_last_route(route: FreeLastRoute) {
+    super::usage::record_free_usage(&route.upstream_id, &route.usage);
     if let Ok(mut guard) = recent_free_last_route().lock() {
         *guard = Some(route);
     }
@@ -586,7 +743,7 @@ pub fn take_free_model_lists() -> Vec<FreeModelListEntry> {
 
 /// Default model used for Cloudflare chat probes (must match the catalog's
 /// `default_model` so validation exercises the same endpoint the chain uses).
-pub(crate) const CLOUDFLARE_PROBE_MODEL: &str = "@cf/qwen/qwen3-30b-a3b-fp8";
+pub(crate) const CLOUDFLARE_PROBE_MODEL: &str = "@cf/google/gemma-4-26b-a4b-it";
 
 #[cfg(test)]
 mod tests {

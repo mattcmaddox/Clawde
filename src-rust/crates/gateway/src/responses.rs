@@ -165,6 +165,7 @@ pub fn parse_responses_request(body: &Value) -> Result<ParsedResponsesRequest, G
             effort_level,
             provider_options,
             strict_route: false,
+            routing_hints: Default::default(),
         },
         stream,
         store,

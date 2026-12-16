@@ -12,6 +12,82 @@ use std::fmt;
 // ProviderError
 // ---------------------------------------------------------------------------
 
+/// Actionable failure cause split built on top of [`RecoveryClass`].
+///
+/// [`RecoveryClass`] answers "what may the router do next?". This split
+/// answers "what is broken?" — bad key, bad model, bad request, quota, or one
+/// of the operational retry classes — so diagnostics and routing can explain
+/// the failure without matching provider-specific strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCause {
+    BadKey,
+    BadModel,
+    BadRequest,
+    Quota,
+    RateLimited,
+    Transient,
+    ContextOverflow,
+    ContentFiltered,
+    VisibleStreamFailure,
+    Unknown,
+}
+
+impl ErrorCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BadKey => "bad_key",
+            Self::BadModel => "bad_model",
+            Self::BadRequest => "bad_request",
+            Self::Quota => "quota",
+            Self::RateLimited => "rate_limited",
+            Self::Transient => "transient",
+            Self::ContextOverflow => "context_overflow",
+            Self::ContentFiltered => "content_filtered",
+            Self::VisibleStreamFailure => "visible_stream_failure",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn looks_like_model_unavailable(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "model not found",
+        "model_not_found",
+        "unknown model",
+        "invalid model",
+        "unsupported model",
+        "no such model",
+        "does not exist",
+        "is not a valid model",
+        "model is not available",
+        "model has been retired",
+        "end of life",
+        "model not available",
+        "no endpoints found for",
+        "model_decommissioned",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn looks_like_quota(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "insufficient_quota",
+        "insufficient quota",
+        "quota exceeded",
+        "quota_exceeded",
+        "creditserror",
+        "credits_error",
+        "insufficient_credits",
+        "insufficient credit",
+        "billing_not_active",
+        "out of credits",
+        "credit balance",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// The operational class that determines how an error may be recovered.
 ///
 /// This is intentionally separate from [`ProviderError`]'s wire/provider
@@ -93,6 +169,24 @@ impl RecoveryClass {
     pub const fn replay_safe(self) -> bool {
         !matches!(self, Self::VisibleStreamFailure)
     }
+
+    /// Actionable failure cause for this recovery class. Callers with richer
+    /// error detail use [`ProviderError::cause`], which can refine an untyped
+    /// client error into bad key/model/request/quota.
+    pub const fn cause(self) -> ErrorCause {
+        match self {
+            Self::InvalidCredential => ErrorCause::BadKey,
+            Self::ModelUnavailable => ErrorCause::BadModel,
+            Self::QuotaExhausted => ErrorCause::Quota,
+            Self::MalformedRequest | Self::UnsupportedCapability => ErrorCause::BadRequest,
+            Self::RateLimited => ErrorCause::RateLimited,
+            Self::TransientProvider => ErrorCause::Transient,
+            Self::ContextOverflow => ErrorCause::ContextOverflow,
+            Self::ContentFiltered => ErrorCause::ContentFiltered,
+            Self::VisibleStreamFailure => ErrorCause::VisibleStreamFailure,
+            Self::Unknown => ErrorCause::Unknown,
+        }
+    }
 }
 
 /// A structured error produced by any provider adapter.
@@ -172,6 +266,26 @@ pub enum ProviderError {
         /// Raw response body, if available.
         body: Option<String>,
     },
+
+    /// Every upstream in a fallback chain failed before any output reached
+    /// the caller. Carries the tried upstream ids, the soonest recovery wait,
+    /// a suggested next model, and the last real 4xx rejection if one happened
+    /// so callers can surface a useful 429/503 instead of a generic server
+    /// error.
+    Exhausted {
+        provider: ProviderId,
+        message: String,
+        /// Distinct upstream ids tried, in attempt order.
+        tried: Box<[String]>,
+        /// Soonest expected recovery wait in seconds, if known.
+        retry_after_secs: Option<u64>,
+        /// Model id worth trying next, if one can be suggested.
+        suggested_model: Option<Box<str>>,
+        /// The last genuine 4xx rejection seen during the walk.
+        last_rejection: Option<Box<ProviderError>>,
+        /// True when every attempted failure was a rate-limit/quota signal.
+        rate_limited: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -179,14 +293,19 @@ pub enum ProviderError {
 // ---------------------------------------------------------------------------
 
 impl ProviderError {
-    /// Server-provided retry hint in seconds, when the error carries one.
+    /// Server-provided or estimated retry hint in seconds, when the error
+    /// carries one.
     ///
-    /// Currently only [`ProviderError::RateLimited`] transports it (from the
-    /// `Retry-After` header or the error body). Callers pace a same-upstream
-    /// retry with it instead of guessing a backoff schedule.
+    /// [`ProviderError::RateLimited`] transports it from the `Retry-After`
+    /// header or the error body; [`ProviderError::Exhausted`] carries the
+    /// soonest chain recovery wait. Callers pace a retry with it instead of
+    /// guessing a backoff schedule.
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
             ProviderError::RateLimited { retry_after, .. } => *retry_after,
+            ProviderError::Exhausted {
+                retry_after_secs, ..
+            } => *retry_after_secs,
             _ => None,
         }
     }
@@ -202,6 +321,8 @@ impl ProviderError {
             Self::InvalidRequest { message, .. } => {
                 if crate::error_handling::is_context_overflow(message) {
                     RecoveryClass::ContextOverflow
+                } else if looks_like_model_unavailable(message) {
+                    RecoveryClass::ModelUnavailable
                 } else {
                     RecoveryClass::MalformedRequest
                 }
@@ -215,6 +336,15 @@ impl ProviderError {
                 partial_response: None,
                 ..
             } => RecoveryClass::TransientProvider,
+            Self::Exhausted {
+                last_rejection,
+                rate_limited,
+                ..
+            } => match last_rejection {
+                Some(inner) => inner.recovery_class(),
+                None if *rate_limited => RecoveryClass::RateLimited,
+                None => RecoveryClass::TransientProvider,
+            },
             Self::Other {
                 status,
                 message,
@@ -222,14 +352,25 @@ impl ProviderError {
                 ..
             } => {
                 let body_text = body.as_deref().unwrap_or("");
+                let combined = if body_text.is_empty() {
+                    message.as_str()
+                } else {
+                    body_text
+                };
                 if crate::error_handling::is_context_overflow(message)
                     || crate::error_handling::is_context_overflow(body_text)
                 {
                     RecoveryClass::ContextOverflow
+                } else if matches!(status, Some(401 | 403)) {
+                    RecoveryClass::InvalidCredential
+                } else if matches!(status, Some(402)) || looks_like_quota(combined) {
+                    RecoveryClass::QuotaExhausted
+                } else if matches!(status, Some(404 | 410))
+                    || looks_like_model_unavailable(combined)
+                {
+                    RecoveryClass::ModelUnavailable
                 } else {
                     match status {
-                        Some(401 | 403) => RecoveryClass::InvalidCredential,
-                        Some(402) => RecoveryClass::QuotaExhausted,
                         Some(413) => RecoveryClass::ContextOverflow,
                         Some(429) => RecoveryClass::RateLimited,
                         Some(408 | 425 | 500..=599) => RecoveryClass::TransientProvider,
@@ -249,12 +390,96 @@ impl ProviderError {
         }
     }
 
+    /// Actionable cause split for this error. The four client-side buckets are
+    /// bad key, bad model, bad request, and quota; operational classes stay
+    /// distinct so retry policy and diagnostics do not conflate them.
+    pub fn cause(&self) -> ErrorCause {
+        match self {
+            Self::AuthFailed { .. } => ErrorCause::BadKey,
+            Self::ModelNotFound { .. } => ErrorCause::BadModel,
+            Self::QuotaExceeded { .. } => ErrorCause::Quota,
+            Self::ContextOverflow { .. } => ErrorCause::ContextOverflow,
+            Self::RateLimited { .. } => ErrorCause::RateLimited,
+            Self::ServerError { .. } => ErrorCause::Transient,
+            Self::ContentFiltered { .. } => ErrorCause::ContentFiltered,
+            Self::InvalidRequest { message, .. } => {
+                if crate::error_handling::is_context_overflow(message) {
+                    ErrorCause::ContextOverflow
+                } else if looks_like_model_unavailable(message) {
+                    ErrorCause::BadModel
+                } else {
+                    ErrorCause::BadRequest
+                }
+            }
+            Self::StreamError {
+                partial_response: Some(_),
+                ..
+            } => ErrorCause::VisibleStreamFailure,
+            Self::StreamError {
+                partial_response: None,
+                ..
+            } => ErrorCause::Transient,
+            Self::Exhausted {
+                last_rejection,
+                rate_limited,
+                ..
+            } => match last_rejection {
+                Some(inner) => inner.cause(),
+                None if *rate_limited => ErrorCause::RateLimited,
+                None => ErrorCause::Transient,
+            },
+            Self::Other {
+                message,
+                status,
+                body,
+                ..
+            } => {
+                let body_text = body.as_deref().unwrap_or("");
+                let combined = if body_text.is_empty() {
+                    message.as_str()
+                } else {
+                    body_text
+                };
+                if crate::error_handling::is_context_overflow(message)
+                    || crate::error_handling::is_context_overflow(body_text)
+                {
+                    return ErrorCause::ContextOverflow;
+                }
+                match status {
+                    Some(401 | 403) => ErrorCause::BadKey,
+                    Some(402) => ErrorCause::Quota,
+                    Some(404 | 410) => ErrorCause::BadModel,
+                    Some(408 | 425 | 500..=599) => ErrorCause::Transient,
+                    Some(413) => ErrorCause::ContextOverflow,
+                    Some(429) => {
+                        if looks_like_quota(combined) {
+                            ErrorCause::Quota
+                        } else {
+                            ErrorCause::RateLimited
+                        }
+                    }
+                    Some(400..=499) => {
+                        if looks_like_quota(combined) {
+                            ErrorCause::Quota
+                        } else if looks_like_model_unavailable(combined) {
+                            ErrorCause::BadModel
+                        } else {
+                            ErrorCause::BadRequest
+                        }
+                    }
+                    _ => self.recovery_class().cause(),
+                }
+            }
+        }
+    }
+
     /// Returns `true` if the caller should retry the request after a delay.
     pub fn is_retryable(&self) -> bool {
         match self {
             ProviderError::RateLimited { .. } => true,
             ProviderError::ServerError { is_retryable, .. } => *is_retryable,
             ProviderError::StreamError { .. } => true,
+            ProviderError::Exhausted { .. } => true,
             _ => false,
         }
     }
@@ -282,6 +507,7 @@ impl ProviderError {
             ProviderError::ContentFiltered { provider, .. } => provider,
             ProviderError::StreamError { provider, .. } => provider,
             ProviderError::Other { provider, .. } => provider,
+            ProviderError::Exhausted { provider, .. } => provider,
         }
     }
 }
@@ -360,6 +586,7 @@ impl fmt::Display for ProviderError {
                 Some(s) => write!(f, "[{}] Error {}: {}", provider, s, message),
                 None => write!(f, "[{}] Error: {}", provider, message),
             },
+            ProviderError::Exhausted { message, .. } => write!(f, "{}", message),
         }
     }
 }
@@ -388,6 +615,10 @@ impl From<ProviderError> for ClaudeError {
                 status: *s,
                 message: message.clone(),
             },
+            ProviderError::Exhausted {
+                last_rejection: Some(inner),
+                ..
+            } => (**inner).clone().into(),
             _ => ClaudeError::Api(err.to_string()),
         }
     }
@@ -395,7 +626,7 @@ impl From<ProviderError> for ClaudeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProviderError, RecoveryClass};
+    use super::{ErrorCause, ProviderError, RecoveryClass};
     use clawde_core::provider_id::ProviderId;
 
     fn provider() -> ProviderId {
@@ -541,5 +772,141 @@ mod tests {
             };
             assert_eq!(error.recovery_class(), expected);
         }
+    }
+
+    #[test]
+    fn error_cause_splits_bad_key_model_request_and_quota() {
+        let cases: Vec<(ProviderError, ErrorCause)> = vec![
+            (
+                ProviderError::AuthFailed {
+                    provider: provider(),
+                    message: "invalid key".into(),
+                },
+                ErrorCause::BadKey,
+            ),
+            (
+                ProviderError::ModelNotFound {
+                    provider: provider(),
+                    model: "retired-model".into(),
+                    suggestions: vec![],
+                },
+                ErrorCause::BadModel,
+            ),
+            (
+                ProviderError::InvalidRequest {
+                    provider: provider(),
+                    message: "invalid tool schema".into(),
+                },
+                ErrorCause::BadRequest,
+            ),
+            (
+                ProviderError::QuotaExceeded {
+                    provider: provider(),
+                    message: "no credits".into(),
+                },
+                ErrorCause::Quota,
+            ),
+            (
+                ProviderError::InvalidRequest {
+                    provider: provider(),
+                    message: "model foo does not exist".into(),
+                },
+                ErrorCause::BadModel,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "not found".into(),
+                    status: Some(404),
+                    body: None,
+                },
+                ErrorCause::BadModel,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "unknown model".into(),
+                    status: Some(400),
+                    body: None,
+                },
+                ErrorCause::BadModel,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "unsupported field".into(),
+                    status: Some(400),
+                    body: None,
+                },
+                ErrorCause::BadRequest,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "payment required".into(),
+                    status: Some(402),
+                    body: None,
+                },
+                ErrorCause::Quota,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "quota exceeded".into(),
+                    status: Some(400),
+                    body: Some("{\"code\":\"insufficient_quota\"}".into()),
+                },
+                ErrorCause::Quota,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "slow down".into(),
+                    status: Some(429),
+                    body: None,
+                },
+                ErrorCause::RateLimited,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "bad gateway".into(),
+                    status: Some(502),
+                    body: None,
+                },
+                ErrorCause::Transient,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.cause(), expected, "error: {error:?}");
+            assert!(!expected.as_str().is_empty());
+        }
+        // An exhausted chain inherits the actionable cause of its last real
+        // rejection instead of collapsing every failure into one bucket.
+        let exhausted = ProviderError::Exhausted {
+            provider: provider(),
+            message: "exhausted".into(),
+            tried: Box::new(["groq".into()]),
+            retry_after_secs: None,
+            suggested_model: None,
+            last_rejection: Some(Box::new(ProviderError::AuthFailed {
+                provider: provider(),
+                message: "bad key".into(),
+            })),
+            rate_limited: false,
+        };
+        assert_eq!(exhausted.cause(), ErrorCause::BadKey);
+    }
+
+    #[test]
+    fn untyped_bad_model_is_model_unavailable_not_malformed() {
+        let error = ProviderError::Other {
+            provider: provider(),
+            message: "model foo does not exist".into(),
+            status: Some(400),
+            body: Some("{\"error\":{\"message\":\"model foo does not exist\"}}".into()),
+        };
+        assert_eq!(error.recovery_class(), RecoveryClass::ModelUnavailable);
+        assert_eq!(error.cause(), ErrorCause::BadModel);
     }
 }

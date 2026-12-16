@@ -330,12 +330,18 @@ pub fn render_context_viz(
             // Fallback models (secondary models tried on the same upstream
             // before the chain moves on) — surfaced so users can see which
             // providers auto-recover from a slow primary.
-            let fallback_note = clawde_api::FREE_CATALOG
+            let catalog_upstream = clawde_api::FREE_CATALOG
                 .iter()
-                .find(|u| u.id == upstream_id)
-                .map(|u| u.fallback_models)
-                .unwrap_or(&[]);
+                .find(|u| u.id == upstream_id);
+            let fallback_note = catalog_upstream.map(|u| u.fallback_models).unwrap_or(&[]);
             let mut detail = format!("     priority #{} \u{00b7} {}", position + 1, keys_detail);
+            if let Some(upstream) = catalog_upstream {
+                detail.push_str(&format!(
+                    " \u{00b7} privacy: {} (verified {})",
+                    upstream.training_policy.as_str(),
+                    upstream.privacy_verified
+                ));
+            }
             if !fallback_note.is_empty() {
                 // Truncate each fallback ID like the primary model above so
                 // the note can't overflow the modal on narrow terminals.

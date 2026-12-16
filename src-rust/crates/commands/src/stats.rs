@@ -684,14 +684,51 @@ fn render_scope_line(agg: &Aggregated, ctx: &CommandContext) -> String {
     )
 }
 
+fn render_free_usage_section(usage: &clawde_api::providers::free::FreeUsageSnapshot) -> String {
+    if usage.totals.requests == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str("\nFree mode (lifetime)\n───────────────────\n");
+    out.push_str(&format!(
+        "  Requests:           {:>10}\n",
+        fmt_num(usage.totals.requests)
+    ));
+    out.push_str(&format!(
+        "  Tokens:             {:>10}\n",
+        fmt_num(usage.totals.total_tokens)
+    ));
+    out.push_str(&format!(
+        "  Saved:              {:>10}  vs {} list price\n",
+        fmt_cost(usage.estimated_savings_usd),
+        usage.baseline.model
+    ));
+    for (upstream, row) in &usage.upstreams {
+        if row.requests == 0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "  {:<18} {:>8} req  {:>10} tok  {}\n",
+            truncate(upstream, 18),
+            fmt_num(row.requests),
+            fmt_num(row.total_tokens),
+            fmt_cost(row.estimated_savings_usd)
+        ));
+    }
+    out
+}
+
 fn render_summary(agg: &Aggregated, ctx: &CommandContext) -> String {
+    let free_usage = clawde_api::providers::free::free_usage_snapshot();
+    let free_section = render_free_usage_section(&free_usage);
     if agg.sessions.is_empty() {
         return format!(
             "{}\n\n{}\n\nNo sessions found.\n\nLooked under {}.\n\
-             Try `clawde stats --all-projects` to widen the scope.",
+             Try `clawde stats --all-projects` to widen the scope.{}",
             header("Clawde Session Stats"),
             render_scope_line(agg, ctx),
             projects_dir().display(),
+            free_section,
         );
     }
 
@@ -830,6 +867,7 @@ fn render_summary(agg: &Aggregated, ctx: &CommandContext) -> String {
         }
     }
 
+    out.push_str(&free_section);
     out.push_str("\nTry: clawde stats sessions · clawde stats tools · clawde stats daily\n");
     out
 }
@@ -1183,6 +1221,7 @@ struct JsonOutput<'a> {
     scope: JsonScope,
     totals: &'a SessionStats,
     sessions: &'a [SessionStats],
+    free_usage: clawde_api::providers::free::FreeUsageSnapshot,
 }
 
 #[derive(Debug, Serialize)]
@@ -1202,6 +1241,7 @@ fn render_json(agg: &Aggregated, ctx: &CommandContext) -> String {
         },
         totals: &totals,
         sessions: &agg.sessions,
+        free_usage: clawde_api::providers::free::free_usage_snapshot(),
     };
     serde_json::to_string_pretty(&payload)
         .unwrap_or_else(|_| "{\"error\":\"failed to serialise stats\"}".to_string())
@@ -1252,6 +1292,75 @@ mod tests {
     };
     use clawde_core::types::{Message, MessageContent, MessageCost, Role};
     use tempfile::TempDir;
+
+    #[test]
+    fn free_usage_section_reports_saved_amount_baseline_and_upstreams() {
+        let mut usage = clawde_api::providers::free::FreeUsageSnapshot::default();
+        usage.totals.requests = 2;
+        usage.totals.total_tokens = 1_500;
+        usage.estimated_savings_usd = 1.25;
+        usage.upstreams.insert(
+            "groq".to_string(),
+            clawde_api::providers::free::FreeUsageRow {
+                requests: 2,
+                total_tokens: 1_500,
+                estimated_savings_usd: 1.25,
+                ..Default::default()
+            },
+        );
+        let out = render_free_usage_section(&usage);
+        assert!(out.contains("anthropic/claude-sonnet-4-6"));
+        assert!(out.contains("$1.25"));
+        assert!(out.contains("groq"));
+        assert!(out.contains("1.5K") || out.contains("1,500"));
+    }
+
+    #[test]
+    fn run_json_includes_free_usage_ledger() {
+        let _home = crate::keys::tests::TestHome::new();
+        let ledger_path = clawde_core::config::Settings::state_dir().join("free-usage.json");
+        std::fs::create_dir_all(ledger_path.parent().expect("ledger parent")).unwrap();
+        std::fs::write(
+            &ledger_path,
+            serde_json::json!({
+                "version": 1,
+                "baseline": "anthropic/claude-sonnet-4-6",
+                "upstreams": {
+                    "groq": {
+                        "requests": 1,
+                        "input_tokens": 1_000_000,
+                        "output_tokens": 500_000
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let project = TempDir::new().unwrap();
+        let ctx = run_ctx(project.path().to_path_buf());
+        let out = run_message(&["--json"], &ctx);
+        let payload: serde_json::Value =
+            serde_json::from_str(&out).expect("stats --json emits valid JSON");
+
+        assert!(payload["totals"].is_object());
+        assert!(payload["sessions"].is_array());
+        assert_eq!(
+            payload["free_usage"]["baseline"]["model"],
+            "anthropic/claude-sonnet-4-6"
+        );
+        assert_eq!(payload["free_usage"]["totals"]["requests"], 1);
+        assert_eq!(payload["free_usage"]["totals"]["total_tokens"], 1_500_000);
+        assert_eq!(payload["free_usage"]["upstreams"]["groq"]["requests"], 1);
+        assert_eq!(
+            payload["free_usage"]["upstreams"]["groq"]["total_tokens"],
+            1_500_000
+        );
+        let saved = payload["free_usage"]["estimated_savings_usd"]
+            .as_f64()
+            .expect("savings number");
+        assert!((saved - 10.5).abs() < 1e-9, "saved={saved}");
+    }
 
     fn make_assistant_with_cost(
         tokens_in: u64,

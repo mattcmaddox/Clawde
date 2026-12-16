@@ -1073,7 +1073,7 @@ async fn summarise_head(
         thinking: None,
         effort_level: effort,
         provider_options: Default::default(),
-        strict_route: false,
+        strict_route: false, routing_hints: Default::default(),
     };
 
     let response = tokio::select! {
@@ -1679,6 +1679,7 @@ pub async fn context_collapse(
         effort_level: config.effort_level,
         provider_options: Default::default(),
         strict_route: false,
+        routing_hints: Default::default(),
     };
 
     let response = tokio::select! {

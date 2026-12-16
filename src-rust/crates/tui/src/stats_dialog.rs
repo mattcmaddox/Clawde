@@ -234,6 +234,8 @@ pub struct StatsDialogState {
     live_probe_picks: Vec<(String, String)>,
     /// Bounded, session-local completion telemetry keyed by provider/model.
     provider_activity: Vec<ProviderActivityRow>,
+    /// Lifetime free-mode usage read from `state_dir()/free-usage.json`.
+    pub free_usage: clawde_api::providers::free::FreeUsageSnapshot,
 }
 
 impl StatsDialogState {
@@ -250,6 +252,7 @@ impl StatsDialogState {
             live_provider_health: Vec::new(),
             live_probe_picks: Vec::new(),
             provider_activity: Vec::new(),
+            free_usage: clawde_api::providers::free::FreeUsageSnapshot::default(),
         }
     }
 
@@ -345,6 +348,7 @@ impl StatsDialogState {
                 picks
             })
             .unwrap_or_default();
+        self.free_usage = clawde_api::providers::free::free_usage_snapshot();
 
         // Performance rows for every configured upstream, even those without a
         // key ring (single-key setups report no rings, so the key-health loop
@@ -442,6 +446,7 @@ impl StatsDialogState {
         self.current_streak_days = current;
         self.longest_streak_days = longest;
         self.data = Some(stats);
+        self.free_usage = clawde_api::providers::free::free_usage_snapshot();
         self.live_provider_health.clear();
         self.live_probe_picks.clear();
         self.visible = true;
@@ -866,6 +871,53 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
                     Style::default().fg(Color::Cyan),
                 ),
                 Span::styled(detail, Style::default().fg(Color::White)),
+            ]));
+        }
+    }
+
+    if state.free_usage.totals.requests > 0 {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![Span::styled(
+            "Free mode (lifetime):",
+            Style::default().fg(Color::DarkGray),
+        )]));
+        lines.push(Line::from(vec![
+            Span::styled("  Saved:    ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("${:.4}", state.free_usage.estimated_savings_usd),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" vs {} list price", state.free_usage.baseline.model),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  Requests: ", Style::default().fg(Color::DarkGray)),
+            Span::raw(state.free_usage.totals.requests.to_string()),
+            Span::styled("   Tokens: ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format_tokens(state.free_usage.totals.total_tokens)),
+        ]));
+        for (upstream, row) in state
+            .free_usage
+            .upstreams
+            .iter()
+            .filter(|(_, row)| row.requests > 0)
+            .take(6)
+        {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<16}", upstream),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::raw(format!(
+                    "{} req  {} tokens  ${:.4}",
+                    row.requests,
+                    format_tokens(row.total_tokens),
+                    row.estimated_savings_usd
+                )),
             ]));
         }
     }

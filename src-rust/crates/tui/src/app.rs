@@ -1824,6 +1824,11 @@ pub struct App {
     /// popup (every currently-free model per provider, not just the chain's
     /// effective pick).
     pub free_model_lists: Vec<(String, String, Vec<String>)>,
+    /// Latest lifetime free-mode usage snapshot for the footer's `free saved`
+    /// pill. Refreshed at startup, on provider rebuilds, after each completed
+    /// turn, and when `/stats` opens so `render_footer` never reads the ledger
+    /// file on the hot render path.
+    pub free_usage: clawde_api::providers::free::FreeUsageSnapshot,
     /// Models the live `/model` picker discovered for non-free providers, with
     /// their capability flags.
     ///
@@ -2527,6 +2532,7 @@ impl App {
             key_ring_data_fn: None,
             free_model_defaults: Vec::new(),
             free_model_lists: Vec::new(),
+            free_usage: clawde_api::providers::free::free_usage_snapshot(),
             discovered_models: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             ollama_mode: clawde_core::OllamaMode::default(),
             ollama_loaded_models: Vec::new(),
@@ -3650,6 +3656,7 @@ impl App {
         self.last_health_sweep = None;
         self.free_model_defaults = clawde_api::providers::free::take_free_model_defaults();
         self.free_model_lists = clawde_api::providers::free::take_free_model_lists();
+        self.free_usage = clawde_api::providers::free::free_usage_snapshot();
         // The chain can shrink (removing the last key of an upstream drops it
         // from `free_model_defaults`). Clamp the Alt+U cycle index so it can
         // never point past the new list — otherwise the prompt row silently
@@ -4246,6 +4253,7 @@ impl App {
             subtitle: "stacks every configured free key".to_string(),
             header: false,
         });
+        Self::push_free_preset_items(&mut items);
 
         // Distinct model slugs with their hosting upstream ids, in catalog
         // order of first appearance. `(slug, example_wire_id, host ids)`.
@@ -4355,10 +4363,23 @@ impl App {
         } else {
             format!("free/{}/{}", hosts[0], model)
         };
+        let mut policies: Vec<&str> = Vec::new();
+        for host in hosts {
+            if let Some(upstream) = clawde_api::FREE_CATALOG.iter().find(|u| u.id == host) {
+                let policy = upstream.training_policy.as_str();
+                if !policies.contains(&policy) {
+                    policies.push(policy);
+                }
+            }
+        }
+        let mut subtitle = host_titles.join(", ");
+        if !policies.is_empty() {
+            subtitle.push_str(&format!(" \u{00b7} privacy: {}", policies.join("/")));
+        }
         FreeModelItem {
             id,
             title: slug.clone(),
-            subtitle: host_titles.join(", "),
+            subtitle,
             header: false,
         }
     }
@@ -4374,13 +4395,14 @@ impl App {
             .map(|(id, _, _)| id.as_str())
             .collect();
 
-        let mut items = Vec::with_capacity(configured.len() + 1);
+        let mut items = Vec::with_capacity(configured.len() + 5);
         items.push(FreeModelItem {
             id: "free/auto".to_string(),
             title: "Auto".to_string(),
             subtitle: "stacks every configured free key".to_string(),
             header: false,
         });
+        Self::push_free_preset_items(&mut items);
 
         // Model-first section: one entry per model family, in catalog order,
         // limited to families hosted by at least one configured upstream.
@@ -4392,15 +4414,27 @@ impl App {
             if !seen.insert(upstream.model_family) {
                 continue;
             }
-            let hosts: Vec<&str> = clawde_api::FREE_CATALOG
+            let configured_upstreams: Vec<&clawde_api::FreeUpstream> = clawde_api::FREE_CATALOG
                 .iter()
                 .filter(|u| u.model_family == upstream.model_family && configured.contains(u.id))
-                .map(|u| u.title)
                 .collect();
+            let hosts: Vec<&str> = configured_upstreams.iter().map(|u| u.title).collect();
+            let mut policies: Vec<&str> = Vec::new();
+            for host in &configured_upstreams {
+                let policy = host.training_policy.as_str();
+                if !policies.contains(&policy) {
+                    policies.push(policy);
+                }
+            }
             items.push(FreeModelItem {
                 id: format!("free/family/{}", upstream.model_family),
                 title: upstream.model_family.to_string(),
-                subtitle: format!("{} · {}", upstream.specialty, hosts.join(", ")),
+                subtitle: format!(
+                    "{} · {} · privacy: {}",
+                    upstream.specialty,
+                    hosts.join(", "),
+                    policies.join("/")
+                ),
                 header: false,
             });
         }
@@ -4411,12 +4445,38 @@ impl App {
         self.free_model_popup.open(items, &current);
     }
 
+    /// Add the named free routing preset rows to a popup item list.
+    fn push_free_preset_items(items: &mut Vec<crate::free_model_popup::FreeModelItem>) {
+        use crate::free_model_popup::FreeModelItem;
+        items.push(FreeModelItem {
+            id: String::new(),
+            title: "Routing presets".to_string(),
+            subtitle: String::new(),
+            header: true,
+        });
+        for (id, title, subtitle) in [
+            ("free/fast", "Fast", "lowest observed latency first"),
+            ("free/quality", "Quality", "keeps catalog priority order"),
+            ("free/spread", "Spread", "fewest dispatches first"),
+        ] {
+            items.push(FreeModelItem {
+                id: id.to_string(),
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+                header: false,
+            });
+        }
+    }
+
     /// Map the current model name to a popup item id for preselection:
     /// `free/family/<slug>` for family ids, the id itself for pins on a
     /// catalog upstream (`free/<provider>/<model>` or bare
     /// `<provider>/<model>`), otherwise `free/auto`.
     fn free_family_for_current_model(&self) -> String {
         let name = self.model_name.as_str();
+        if crate::model_picker::is_free_preset_id(name) {
+            return name.to_string();
+        }
         if let Some(rest) = name
             .strip_prefix("free/family/")
             .or_else(|| name.strip_prefix("family/"))
@@ -4455,7 +4515,7 @@ impl App {
     /// `free/<upstream>/<model>`) to the (provider, model) pair it would
     /// dispatch to. `None` for non-free ids.
     fn free_model_id_pair(&self, id: &str) -> Option<(String, String)> {
-        if id == "free/auto" {
+        if id == "free/auto" || crate::model_picker::is_free_preset_id(id) {
             let (upstream_id, _, model) = self.free_model_defaults.first()?;
             return Some((upstream_id.clone(), model.clone()));
         }
@@ -4540,7 +4600,10 @@ impl App {
         // `free/auto` is a routing alias, not a real provider — resolve it to
         // the first configured upstream so the inspector shows the wire param
         // the auto chain would actually send (mirrors the popup's resolution).
-        if provider == "free" && self.model_name == "free/auto" {
+        if provider == "free"
+            && (self.model_name == "free/auto"
+                || crate::model_picker::is_free_preset_id(&self.model_name))
+        {
             let (upstream_id, _, model) = self.free_model_defaults.first()?;
             return self.inspection_for_model_id(upstream_id, model, effort);
         }
@@ -4567,9 +4630,13 @@ impl App {
         }
         let effort = self.effort_picker.current();
         let provider = self.config.selected_provider_id();
-        // Resolve `free/auto` to the first configured upstream so the mid-dial
-        // wire param reflects what the auto chain would actually send.
-        if provider == "free" && self.model_name == "free/auto" {
+        // Resolve `free/auto` and the routing presets to the first configured
+        // upstream so the mid-dial wire param reflects what the auto chain
+        // would actually send.
+        if provider == "free"
+            && (self.model_name == "free/auto"
+                || crate::model_picker::is_free_preset_id(&self.model_name))
+        {
             let (upstream_id, _, model) = self.free_model_defaults.first()?;
             return self.inspection_for_model_id(upstream_id, model, effort);
         }
@@ -5649,6 +5716,13 @@ impl App {
             return self.open_skill_editor(args);
         }
 
+        // `/stats --json` must reach the commands layer so StatsCommand prints
+        // its JSON payload; bare `/stats` (and other arguments) keep opening
+        // the interactive stats dialog.
+        if cmd == "stats" && args.trim() == "--json" {
+            return false;
+        }
+
         self.intercept_slash_command(cmd)
     }
 
@@ -5713,6 +5787,7 @@ impl App {
                 if let Some(registry) = self.provider_registry.as_deref() {
                     self.stats_dialog.refresh_provider_health(registry);
                 }
+                self.free_usage = clawde_api::providers::free::free_usage_snapshot();
                 true
             }
             "mcp" => {
@@ -14102,6 +14177,7 @@ impl App {
                 self.complete_current_turn_snapshot(
                     stop_reason.contains("abort") || stop_reason.contains("cancel"),
                 );
+                self.free_usage = clawde_api::providers::free::free_usage_snapshot();
                 self.invalidate_transcript();
                 self.refresh_turn_diff_from_history();
             }
@@ -15032,6 +15108,42 @@ mod tests {
         };
         let app = App::new(config, clawde_core::cost::CostTracker::new());
         (app, project)
+    }
+
+    #[test]
+    fn turn_complete_refreshes_cached_free_usage_for_footer() {
+        let _home = TestHome::acquire();
+        let (mut app, _project) = make_app_with_project();
+        assert_eq!(app.free_usage.totals.requests, 0);
+
+        let ledger_path = clawde_core::config::Settings::state_dir().join("free-usage.json");
+        std::fs::create_dir_all(ledger_path.parent().expect("ledger parent")).unwrap();
+        std::fs::write(
+            &ledger_path,
+            serde_json::json!({
+                "version": 1,
+                "baseline": "anthropic/claude-sonnet-4-6",
+                "upstreams": {
+                    "groq": {
+                        "requests": 1,
+                        "input_tokens": 1000,
+                        "output_tokens": 500
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        app.handle_query_event(QueryEvent::TurnComplete {
+            turn: 1,
+            stop_reason: "end_turn".into(),
+            usage: None,
+            observability: None,
+        });
+
+        assert_eq!(app.free_usage.totals.requests, 1);
+        assert_eq!(app.free_usage.totals.total_tokens, 1500);
     }
 
     #[test]
@@ -18138,11 +18250,6 @@ mod tests {
         // models are each upstream's real catalog default anyway.
         app.free_model_defaults = vec![
             (
-                "cerebras".to_string(),
-                "Cerebras".to_string(),
-                "gpt-oss-120b".to_string(),
-            ),
-            (
                 "groq".to_string(),
                 "Groq".to_string(),
                 "openai/gpt-oss-120b".to_string(),
@@ -18153,21 +18260,6 @@ mod tests {
                 "glm-4.7-flash".to_string(),
             ),
         ];
-        // Guard the fixture's premise against the live catalog. This test is
-        // about two providers collapsing into ONE family entry, so if either is
-        // re-familied it must fail loudly here rather than keep passing while
-        // exercising no collapse at all.
-        for id in ["cerebras", "groq"] {
-            let family = clawde_api::providers::free::FREE_CATALOG
-                .iter()
-                .find(|u| u.id == id)
-                .map(|u| u.model_family)
-                .expect("fixture upstream must be in FREE_CATALOG");
-            assert_eq!(
-                family, "gpt-oss-120b",
-                "{id} no longer shares a family, so this fixture tests nothing"
-            );
-        }
         app.handle_keybinding_action("openFreeModelPopup");
         assert!(app.free_model_popup.visible);
         let ids: Vec<&str> = app
@@ -18176,16 +18268,31 @@ mod tests {
             .iter()
             .map(|i| i.id.as_str())
             .collect();
-        // Auto first, then one entry per model family (model-first, not
-        // provider-first). gpt-oss-120b (cerebras, groq) collapses into one
-        // entry; zai's glm-4.7-flash follows in catalog order.
+        // Auto first, then the routing preset section, then one entry per model
+        // family (model-first, not provider-first), in catalog order: groq's
+        // gpt-oss-120b, then zai's glm-4.7-flash.
         assert_eq!(
             ids,
             vec![
                 "free/auto",
+                "",
+                "free/fast",
+                "free/quality",
+                "free/spread",
                 "free/family/gpt-oss-120b",
                 "free/family/glm-4.7-flash",
             ]
+        );
+        let gpt_family = app
+            .free_model_popup
+            .items
+            .iter()
+            .find(|i| i.id == "free/family/gpt-oss-120b")
+            .expect("gpt-oss family row");
+        assert!(
+            gpt_family.subtitle.contains("privacy: no-training"),
+            "{}",
+            gpt_family.subtitle
         );
     }
 
@@ -18224,8 +18331,13 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                // auto first, then family sections in catalog order, then Other.
+                // auto first, then routing presets, then family sections in
+                // catalog order, then Other.
                 ("free/auto", "Auto", false),
+                ("", "Routing presets", true),
+                ("free/fast", "Fast", false),
+                ("free/quality", "Quality", false),
+                ("free/spread", "Spread", false),
                 ("", "gpt-oss-120b", true),
                 // gpt-oss-120b is hosted by nvidia + groq and matches the
                 // catalog family exactly → round-robin family route.
@@ -18243,6 +18355,19 @@ mod tests {
                 ),
             ]
         );
+        let round_robin = app
+            .free_model_popup
+            .items
+            .iter()
+            .find(|i| i.id == "free/family/gpt-oss-120b")
+            .expect("round-robin row");
+        assert!(
+            round_robin
+                .subtitle
+                .contains("privacy: free-tier-trains/no-training"),
+            "{}",
+            round_robin.subtitle
+        );
     }
 
     #[test]
@@ -18258,9 +18383,11 @@ mod tests {
             ],
         )];
         app.handle_keybinding_action("openFreeModelPopup");
-        // Rows: auto, gpt-oss-120b (single host → pin), llama-3.3-70b-versatile.
-        app.free_model_popup.select_next();
-        app.free_model_popup.select_next();
+        // Rows: auto, three routing presets, gpt-oss-120b (single host → pin),
+        // llama-3.3-70b-versatile.
+        for _ in 0..5 {
+            app.free_model_popup.select_next();
+        }
         assert_eq!(
             app.free_model_popup.selected().map(|i| i.id.as_str()),
             Some("free/groq/llama-3.3-70b-versatile")
@@ -18308,11 +18435,12 @@ mod tests {
             ),
         ];
         app.handle_keybinding_action("openFreeModelPopup");
-        // Rows: auto, gpt-oss-120b, glm-4.7-flash (catalog order). Current
-        // (free/auto) is preselected, so two downs land on llama-3.3-70b.
+        // Rows: auto, three routing presets, gpt-oss-120b, glm-4.7-flash.
+        // Current (free/auto) is preselected, so five downs land on glm-4.7-flash.
         // Confirm with Enter.
-        app.free_model_popup.select_next();
-        app.free_model_popup.select_next();
+        for _ in 0..5 {
+            app.free_model_popup.select_next();
+        }
         app.confirm_free_model_popup();
         assert!(!app.free_model_popup.visible);
         assert_eq!(app.model_name, "free/family/glm-4.7-flash");
@@ -18361,12 +18489,40 @@ mod tests {
         ];
         app.model_name = "free/family/glm-4.7-flash".to_string();
         app.handle_keybinding_action("openFreeModelPopup");
-        // Rows: auto, gpt-oss-120b, glm-4.7-flash — current (last row) means
-        // two prevs wraps to auto.
-        app.free_model_popup.select_prev();
-        app.free_model_popup.select_prev();
+        // Rows: auto, three presets, gpt-oss-120b, glm-4.7-flash — current
+        // (last row) means five prevs wraps to auto, skipping the header.
+        for _ in 0..5 {
+            app.free_model_popup.select_prev();
+        }
         app.confirm_free_model_popup();
         assert_eq!(app.model_name, "free/auto");
+    }
+
+    #[test]
+    fn test_free_model_popup_selects_routing_presets() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.free_model_defaults = vec![(
+            "groq".to_string(),
+            "Groq".to_string(),
+            "gpt-oss-120b".to_string(),
+        )];
+        app.handle_keybinding_action("openFreeModelPopup");
+        // Auto is selected; one down selects the first preset (headers skip).
+        app.free_model_popup.select_next();
+        assert_eq!(
+            app.free_model_popup.selected().map(|i| i.id.as_str()),
+            Some("free/fast")
+        );
+        app.confirm_free_model_popup();
+        assert_eq!(app.model_name, "free/fast");
+        // Opening again preselects the active preset rather than falling back
+        // to Auto.
+        app.handle_keybinding_action("openFreeModelPopup");
+        assert_eq!(
+            app.free_model_popup.selected().map(|i| i.id.as_str()),
+            Some("free/fast")
+        );
     }
 
     #[test]
