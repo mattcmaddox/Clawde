@@ -580,6 +580,19 @@ mod tests {
             .expect("router responds");
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
+        let wrong_key = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", "Bearer wrong-metrics-key")
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(wrong_key.status(), StatusCode::UNAUTHORIZED);
+
         let models = router
             .clone()
             .oneshot(
@@ -611,6 +624,10 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(content_type.starts_with("text/plain"));
+        assert!(
+            content_type.contains("version=0.0.4"),
+            "unexpected content type: {content_type}"
+        );
         let bytes = to_bytes(response.into_body(), 1024 * 1024)
             .await
             .expect("body reads");

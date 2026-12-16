@@ -418,3 +418,25 @@ knobs: `GATEWAY_PORT`, `GATEWAY_KEY`, `SKIP_BUILD=1`. The free cascade is
 nondeterministic, so the script retries transient empty completions;
 tool-round behavior itself is pinned deterministically by the integration
 tests under `src-rust/crates/gateway/tests/`.
+
+## Metrics probe
+
+`scripts/probes/gateway-metrics-probe.py` starts the standalone gateway on a
+loopback port with a scratch home and a temporary key, then checks:
+
+- `GET /metrics` returns `401` without a key and with a wrong key.
+- With the bearer key it returns `200` and Prometheus `0.0.4` content type.
+- Endpoint labels stay within the allowlist, including `/v1/models/{id}` and
+  `other`.
+- Raw paths, model ids, and bearer keys never appear in the scrape body.
+
+Build the gateway, then run the probe:
+
+```bash
+(cd src-rust && cargo build -p clawde-gateway)
+python3 scripts/probes/gateway-metrics-probe.py
+```
+
+To probe an already running gateway, pass `--url <base-url> --key <bearer-key>`
+(the key is never printed). CI runs the probe after building the gateway debug
+binary.

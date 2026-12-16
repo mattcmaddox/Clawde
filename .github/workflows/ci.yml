@@ -11,6 +11,7 @@ on:
       - 'scripts/probes/katban-board-ux-probe.py'
       - 'scripts/probes/katban-docker-card-probe.py'
       - 'scripts/probes/catchat-ux-probe.py'
+      - 'scripts/probes/gateway-metrics-probe.py'
       - 'scripts/audit-env-tests.py'
       - 'scripts/audit-tokio-file-flush.py'
       - 'scripts/audits/feature-gate-scan.py'
@@ -34,6 +35,7 @@ on:
       - 'scripts/probes/katban-board-ux-probe.py'
       - 'scripts/probes/katban-docker-card-probe.py'
       - 'scripts/probes/catchat-ux-probe.py'
+      - 'scripts/probes/gateway-metrics-probe.py'
       - 'scripts/audit-env-tests.py'
       - 'scripts/audit-tokio-file-flush.py'
       - 'scripts/audits/feature-gate-scan.py'
@@ -242,6 +244,19 @@ jobs:
       - name: Image-mode probe
         run: |
           bash scripts/probes/image-mode-probe.sh src-rust/target/debug/clawde
+
+      - name: Build gateway binary for metrics probe
+        working-directory: src-rust
+        run: cargo build --locked --package clawde-gateway
+
+      # Metrics probe: starts the gateway with a scratch home and a temporary
+      # key, then checks that /metrics is auth-gated and that endpoint labels
+      # stay normalized with no raw path or bearer key in the scrape body.
+      - name: Gateway metrics probe
+        run: |
+          python3 scripts/probes/gateway-metrics-probe.py \
+            --binary src-rust/target/debug/clawde-gateway \
+            --timeout-secs 20
 
       # Container-tier plumbing (`board runtime docker`). The card phase runs a
       # real free-tier agent, so it stays a dev-machine probe; what CI can prove
