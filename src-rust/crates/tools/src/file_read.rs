@@ -170,6 +170,25 @@ impl Tool for FileReadTool {
             ));
         }
 
+        // Per-file instructions: reading a file below the working directory
+        // adds nested AGENTS.md files (once per session) that the startup
+        // walk did not load.
+        for (instructions_path, instructions) in clawde_core::context::nested_agents_md_for_read(
+            &ctx.session_id,
+            &path,
+            &ctx.working_dir,
+        ) {
+            let instructions = instructions.trim();
+            if instructions.is_empty() {
+                continue;
+            }
+            output.push_str(&format!(
+                "\n\n<system-reminder>\nInstructions from {}:\n{}\n</system-reminder>\n",
+                instructions_path.display(),
+                instructions
+            ));
+        }
+
         ToolResult::success(output)
     }
 }
@@ -195,6 +214,37 @@ mod tests {
         assert!(res.content.contains("line one"));
         assert!(res.content.contains("line two"));
         assert!(res.content.contains("line three"));
+    }
+
+    #[tokio::test]
+    async fn nested_agents_md_is_injected_once_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "root rules").unwrap();
+        std::fs::write(src.join("AGENTS.md"), "nested rules").unwrap();
+        let file = src.join("lib.rs");
+        std::fs::write(&file, "pub fn x() {}\n").unwrap();
+
+        let ctx = allow_all_context(dir.path().to_path_buf());
+        let first = FileReadTool
+            .execute(json!({"file_path": file.to_string_lossy()}), &ctx)
+            .await;
+        assert!(!first.is_error, "{}", first.content);
+        assert!(first.content.contains("nested rules"));
+        assert!(
+            !first.content.contains("root rules"),
+            "working-dir AGENTS.md belongs to startup context"
+        );
+
+        let second = FileReadTool
+            .execute(json!({"file_path": file.to_string_lossy()}), &ctx)
+            .await;
+        assert!(!second.is_error, "{}", second.content);
+        assert!(
+            !second.content.contains("nested rules"),
+            "nested instructions inject once per session"
+        );
     }
 
     #[tokio::test]

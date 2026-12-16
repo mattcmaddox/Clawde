@@ -130,6 +130,49 @@ impl Default for ProviderQuirks {
     }
 }
 
+/// Mutable system-message content, when the first message is a system string.
+fn system_message_content_mut(messages: &mut [Value]) -> Option<&mut String> {
+    let first = messages.first_mut()?;
+    if first.get("role").and_then(|r| r.as_str()) != Some("system") {
+        return None;
+    }
+    match first.get_mut("content") {
+        Some(Value::String(content)) => Some(content),
+        _ => None,
+    }
+}
+
+/// Remove the first `<open>...</open>` block from `content`. Returns whether a
+/// block was removed; text outside the tags is left byte-for-byte intact.
+fn remove_tagged_block(content: &mut String, open: &str, close: &str) -> bool {
+    let Some(start) = content.find(open) else {
+        return false;
+    };
+    let after_open = start + open.len();
+    let Some(relative_end) = content[after_open..].find(close) else {
+        return false;
+    };
+    let end = after_open + relative_end + close.len();
+    content.replace_range(start..end, "");
+    true
+}
+
+/// Remove a markdown `## heading` section up to the next `## ` heading. Returns
+/// whether the section was removed; a heading with no following section is kept
+/// intact rather than cutting everything after it.
+fn remove_section(content: &mut String, heading: &str) -> bool {
+    let Some(start) = content.find(heading) else {
+        return false;
+    };
+    let after_heading = start + heading.len();
+    let Some(relative_next) = content[after_heading..].find("\n## ") else {
+        return false;
+    };
+    let end = after_heading + relative_next + 1;
+    content.replace_range(start..end, "");
+    true
+}
+
 // ---------------------------------------------------------------------------
 // OpenAiCompatProvider
 // ---------------------------------------------------------------------------
@@ -332,10 +375,11 @@ impl OpenAiCompatProvider {
             Self::ensure_content_not_null(&mut messages);
         }
 
-        // Max-total-tokens truncation: when `max_total_tokens` is set, estimate
-        // the total token count (prompt + max_tokens) using a simple byte heuristic
-        // and truncate the system message to fit within the budget.
-        // Rough estimate: 1 token ≈ 4 bytes for typical text.
+        // Max-total-tokens fitting: when `max_total_tokens` is set, fit the
+        // request within the provider budget with a priority order instead of
+        // slicing the system prompt from the end. Keep the core system prompt
+        // and the current task; drop old history first, then optional system
+        // blocks (`<memory>`, then optional tool-use guidelines).
         if let Some(total_limit) = self.quirks.max_total_tokens {
             let max_tokens = self.quirks.max_tokens_cap.unwrap_or(request.max_tokens);
             let budget_prompt_tokens = total_limit.saturating_sub(max_tokens) as usize;
@@ -344,19 +388,14 @@ impl OpenAiCompatProvider {
                 return messages;
             }
             // Convert the token budget to a byte budget using the provider's
-            // configured bytes-per-token ratio. Code-heavy content (Clawde
-            // system prompt, AGENTS.md, git context) tokenizes at ~1.4-1.5
-            // bytes/token, much denser than the 4.0 default for English prose.
+            // configured bytes-per-token ratio. Code-heavy content tokenizes
+            // more densely than the 4.0 default for English prose.
             let ratio = self.quirks.bytes_per_token;
             let budget_bytes = (budget_prompt_tokens as f64 * ratio) as usize;
 
-            // The tools array is a separate request-body field and its JSON
-            // bytes count against the provider's token budget too (Groq's TPM
-            // limit is enforced on the whole request). Reserve it out of the
-            // prompt budget so truncation accounts for the full request size.
-            // When the tools array alone exceeds the prompt budget, reserve
-            // what fits (keep at least a 64-byte prompt floor) so truncation
-            // still runs instead of silently skipping.
+            // The tools array is a separate request-body field whose JSON bytes
+            // count against the provider budget too; reserve it out of the
+            // prompt budget.
             let tools_bytes: usize = if request.tools.is_empty() {
                 0
             } else {
@@ -366,80 +405,53 @@ impl OpenAiCompatProvider {
                     .sum()
             };
             let prompt_budget_bytes = budget_bytes.saturating_sub(tools_bytes);
+            let serialized_len = |messages: &[Value]| -> usize {
+                messages.iter().map(|m| m.to_string().len()).sum()
+            };
+            if serialized_len(&messages) <= prompt_budget_bytes {
+                return messages;
+            }
 
-            // Estimate current total byte size of all serialised messages.
-            // Using serde_json's Display (compact JSON) for accuracy.
-            let current_bytes: usize = messages.iter().map(|m| m.to_string().len()).sum();
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                tracing::debug!(
+                    current_bytes = serialized_len(&messages),
+                    prompt_budget_bytes,
+                    tools_bytes,
+                    budget_bytes,
+                    total_limit,
+                    max_tokens,
+                    ratio,
+                    "max_total_tokens: request exceeds budget, trimming oldest history first"
+                );
+            }
 
-            if current_bytes > prompt_budget_bytes {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    // Only serialize for the debug log; the truncation path
-                    // below re-computes sizes for the actual budget math.
-                    let system_bytes: usize = messages
-                        .first()
-                        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
-                        .map(|m| m.to_string().len())
-                        .unwrap_or(0);
-                    tracing::debug!(
-                        current_bytes,
-                        system_bytes,
-                        non_system_bytes = current_bytes.saturating_sub(system_bytes),
-                        prompt_budget_bytes,
-                        tools_bytes,
-                        budget_bytes,
-                        total_limit,
-                        max_tokens,
-                        ratio,
-                        "max_total_tokens: request exceeds budget, truncating system prompt"
-                    );
+            // 1. Drop old history: keep the system message and everything from
+            // the last user message onward (the current task and its tool
+            // rounds).
+            if let Some(last_user) = messages
+                .iter()
+                .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            {
+                if last_user > 1 {
+                    messages.drain(1..last_user);
                 }
-                // Pre-compute the byte size of non-system messages so we don't
-                // need to borrow `messages` again while holding a mutable ref.
-                let non_system_bytes: usize =
-                    messages.iter().skip(1).map(|m| m.to_string().len()).sum();
+            }
+            if serialized_len(&messages) <= prompt_budget_bytes {
+                return messages;
+            }
 
-                // Truncate the first (system) message content to fit the budget.
-                // Even when multi-turn history dominates the budget, always
-                // shrink the system prompt down to its floor (14 bytes) instead
-                // of skipping truncation: the system prompt is the largest
-                // single removable block, and leaving it untouched guarantees
-                // the request stays over budget.
-                if let Some(system_msg) = messages.first_mut() {
-                    if system_msg.get("role").and_then(|r| r.as_str()) == Some("system") {
-                        if let Some(content_val) = system_msg.get_mut("content") {
-                            if let Some(content) = content_val.as_str() {
-                                let content_bytes = content.len();
-                                let sys_budget =
-                                    prompt_budget_bytes.saturating_sub(non_system_bytes);
-                                // Reserve ~50 bytes for the truncation suffix.
-                                let max_content_bytes = sys_budget.saturating_sub(50);
-                                // Truncate whenever the system prompt exceeds the
-                                // budget. There is no minimum-budget skip: when
-                                // tools+history consume the whole budget
-                                // (max_content_bytes = 0), still shrink to the
-                                // 14-byte floor rather than sending the request
-                                // untruncated (which guaranteed the TPM error).
-                                if content_bytes > max_content_bytes {
-                                    // Need to truncate. Keep at least 14 bytes.
-                                    let keep_bytes =
-                                        std::cmp::max(max_content_bytes, 14).min(content_bytes);
-                                    let truncate_to = content
-                                        .char_indices()
-                                        .take_while(|(b, _)| *b < keep_bytes)
-                                        .last()
-                                        .map(|(i, c)| i + c.len_utf8())
-                                        .unwrap_or(0)
-                                        .min(content_bytes);
-                                    let truncated = &content[..truncate_to];
-                                    *content_val = json!(format!(
-                                        "{}... [truncated to fit provider token limit]",
-                                        truncated
-                                    ));
-                                }
-                            }
-                        }
-                    }
+            // 2. Drop optional dynamic blocks from the system message in
+            // priority order. Never cut the prompt from the end.
+            let removed_optional = match system_message_content_mut(&mut messages) {
+                Some(content) => {
+                    let removed_memory = remove_tagged_block(content, "<memory>", "</memory>");
+                    let removed_guidelines = remove_section(content, "## Tool use guidelines");
+                    removed_memory || removed_guidelines
                 }
+                None => false,
+            };
+            if removed_optional && serialized_len(&messages) <= prompt_budget_bytes {
+                return messages;
             }
         }
 
@@ -1716,9 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn max_total_tokens_truncates_large_system_prompt() {
-        // Provider with max_total_tokens=1000, max_tokens_cap=100, bytes_per_token=1.5
-        // Prompt budget = (1000 - 100) * 1.5 = 1350 bytes
+    fn max_total_tokens_drops_old_history_and_memory_keeps_core_prompt() {
         let provider = OpenAiCompatProvider::new("test", "Test", "https://example.com")
             .with_quirks(ProviderQuirks {
                 max_total_tokens: Some(1_000),
@@ -1727,10 +1737,27 @@ mod tests {
                 ..Default::default()
             });
 
+        use clawde_core::types::{Message, MessageContent, Role};
+        let core = "CORE SYSTEM INSTRUCTIONS\n".to_string();
+        let system = format!("{core}\n<memory>\n{}\n</memory>", "m".repeat(1_500));
+        let user_msg = |text: &str| Message {
+            role: Role::User,
+            content: MessageContent::Text(text.to_string()),
+            uuid: None,
+            cost: None,
+            snapshot_patch: None,
+            turn_meta: None,
+        };
         let request = ProviderRequest {
             model: "test-model".to_string(),
-            messages: vec![],
-            system_prompt: Some(SystemPrompt::Text("x".repeat(2000))),
+            messages: vec![
+                user_msg("old question one"),
+                Message::assistant("old answer one"),
+                user_msg("old question two"),
+                Message::assistant("old answer two"),
+                user_msg("current task"),
+            ],
+            system_prompt: Some(SystemPrompt::Text(system)),
             tools: vec![],
             max_tokens: 200,
             temperature: None,
@@ -1745,38 +1772,26 @@ mod tests {
         };
 
         let messages = provider.build_messages(&request);
-
-        // Must have at least one message (the system prompt).
-        assert!(!messages.is_empty(), "expected at least the system message");
-
-        // The system message content should contain the truncation suffix.
-        let content = messages[0]["content"].as_str().unwrap_or("");
+        let system_content = messages[0]["content"].as_str().unwrap_or("");
         assert!(
-            content.contains("[truncated to fit provider token limit]"),
-            "expected truncation suffix, got: {}",
-            &content[content.len().saturating_sub(100)..]
+            system_content.starts_with("CORE SYSTEM INSTRUCTIONS"),
+            "core prompt must stay at the head: {system_content:?}"
         );
-
-        // Total serialised byte size should be within budget (with some slack
-        // for the JSON envelope overhead, but the system prompt content itself
-        // is the dominant component).
-        let total_bytes: usize = messages.iter().map(|m| m.to_string().len()).sum();
-        let budget_bytes = ((1000 - 100) as f64 * 1.5) as usize;
-        // Allow 100 bytes of slack for JSON keys/brackets not counted in content.
         assert!(
-            total_bytes <= budget_bytes + 100,
-            "total bytes {} exceeds budget {} + 100 slack",
-            total_bytes,
-            budget_bytes
+            !system_content.contains("<memory>"),
+            "memory block should be dropped before the core prompt"
         );
+        assert!(
+            !system_content.contains("truncated to fit"),
+            "system prompt must never be tail-sliced"
+        );
+        let rest: Vec<String> = messages.iter().skip(1).map(|m| m.to_string()).collect();
+        assert!(rest.iter().any(|m| m.contains("current task")));
+        assert!(!rest.iter().any(|m| m.contains("old question")));
     }
 
     #[test]
     fn max_total_tokens_reserves_tools_array_bytes() {
-        // The tools array is a separate request-body field that Groq counts
-        // against its TPM limit. Truncation must reserve those bytes out of
-        // the prompt budget so the system prompt is shrunk enough for the
-        // full request (messages + tools) to fit.
         let provider = OpenAiCompatProvider::new("groq", "Groq", "https://example.com")
             .with_quirks(ProviderQuirks {
                 max_total_tokens: Some(7_500),
@@ -1786,12 +1801,9 @@ mod tests {
             });
 
         use clawde_core::types::{Message, MessageContent, Role, ToolDefinition};
-        // A system prompt that alone would fit the raw budget but not the
-        // budget minus the tools array. Raw budget = (7500-512)*4.5 ~= 31.4KB;
-        // with ~5.3KB of tools the reserved prompt budget is ~26KB. A 28KB
-        // prompt overflows only once the tools bytes are reserved, isolating
-        // the tools-reservation behavior.
-        let system = "x".repeat(28_000);
+        // Raw budget ~= 31.4KB; with ~5KB of tools the prompt budget drops to
+        // ~26KB. The 28KB memory block overflows only once tools are reserved.
+        let system = format!("CORE PROMPT\n<memory>\n{}\n</memory>", "x".repeat(28_000));
         let request = ProviderRequest {
             model: "test-model".to_string(),
             messages: vec![Message {
@@ -1829,11 +1841,14 @@ mod tests {
         let messages = provider.build_messages(&request);
         let system_content = messages[0]["content"].as_str().unwrap_or("");
         assert!(
-            system_content.contains("[truncated to fit provider token limit]"),
-            "expected system prompt to be truncated when tools are present"
+            system_content.starts_with("CORE PROMPT"),
+            "{system_content:?}"
         );
-        // The truncated system prompt plus the tools array must fit the total
-        // budget with the usual slack.
+        assert!(!system_content.contains("<memory>"));
+        assert!(
+            !system_content.contains("truncated to fit"),
+            "system prompt must stay intact instead of tail-slicing"
+        );
         let tools = OpenAiProvider::to_openai_tools_pub(&request.tools);
         let tools_bytes: usize = tools.iter().map(|t| t.to_string().len()).sum();
         let messages_bytes: usize = messages.iter().map(|m| m.to_string().len()).sum();
@@ -1847,13 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn max_total_tokens_truncates_when_tools_consume_budget() {
-        // Regression test for the guard bug: when the tools array alone
-        // exceeds the byte budget, the old `max_content_bytes >= 14` guard
-        // silently skipped truncation, so the request went out untruncated
-        // and Groq rejected it (observed: `Limit 8000, Requested 10211` with
-        // tools_bytes=19897 > budget). Truncation must still run and shrink
-        // the system prompt down to its 14-byte floor.
+    fn max_total_tokens_keeps_core_when_tools_consume_budget() {
         let provider = OpenAiCompatProvider::new("groq", "Groq", "https://example.com")
             .with_quirks(ProviderQuirks {
                 max_total_tokens: Some(7_500),
@@ -1863,12 +1872,10 @@ mod tests {
             });
 
         use clawde_core::types::{Message, MessageContent, Role, ToolDefinition};
-        // A large system prompt plus a tools array whose serialised bytes
-        // exceed the whole prompt budget (~31.4KB), so `prompt_budget_bytes`
-        // saturates to zero — the old `max_content_bytes >= 14` guard skipped
-        // truncation entirely in this case (observed in live trials:
-        // `Limit 8000, Requested 10211` with tools_bytes=19897 > budget).
-        let system = "system-instruction-".repeat(2_000); // ~39KB
+        let system = format!(
+            "CORE PROMPT\n<memory>\n{}\n</memory>",
+            "system-instruction-".repeat(2_000)
+        );
         let tool_schema = json!({
             "type": "object",
             "properties": {
@@ -1907,30 +1914,19 @@ mod tests {
             routing_hints: Default::default(),
         };
 
-        // Sanity-check the fixture really overflows: tools bytes must exceed
-        // the budget so the truncation runs under the guard-fix path.
-        let tools_json = OpenAiProvider::to_openai_tools_pub(&request.tools);
-        let tools_bytes: usize = tools_json.iter().map(|t| t.to_string().len()).sum();
-        let budget_bytes = ((7_500 - 512) as f64 * 4.5) as usize;
-        assert!(
-            tools_bytes > budget_bytes,
-            "fixture tools {} bytes must exceed budget {} for guard regression",
-            tools_bytes,
-            budget_bytes
-        );
-
         let messages = provider.build_messages(&request);
         let system_content = messages[0]["content"].as_str().unwrap_or("");
         assert!(
-            system_content.contains("[truncated to fit provider token limit]"),
-            "expected system prompt to be truncated even when tools consume the budget"
+            system_content.starts_with("CORE PROMPT"),
+            "core prompt must survive even when tools consume the budget: {system_content:?}"
         );
-        // The truncated system prompt must be at its floor, not left intact.
         assert!(
-            system_content.len() < 2_000,
-            "expected system prompt shrunk to floor, got {} bytes",
-            system_content.len()
+            !system_content.contains("truncated to fit"),
+            "the system prompt must never be cut from the end"
         );
+        assert!(messages
+            .iter()
+            .any(|m| m.to_string().contains("do the thing")));
     }
 
     #[test]

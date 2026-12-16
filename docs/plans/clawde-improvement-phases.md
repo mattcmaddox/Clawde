@@ -296,6 +296,23 @@ landed in the third slice. Every direct donor port keeps the MIT notice and
 rewrites donor `unwrap`/`expect` paths to `Result`. The `apply_patch` header
 support was written from the format spec and copies no donor code.
 
+Request-shape follow-ups from the merge study §10 (landed):
+
+- One prompt assembly path: `cli/src/main.rs` passes git status, platform,
+  AGENTS.md and date through `QueryConfig::session_context`; the query loop
+  owns the single system prompt and `system_prompt.txt` is removed.
+- Core tool set by default: `tools::CORE_TOOL_NAMES` (15 tools) is sent first;
+  other built-ins are deferred behind `ToolSearch` and activated for later
+  turns by `query::tool_discovery`. `config.deferAdvancedTools: false` sends
+  every configured tool.
+- Truncation priority: `openai_compat` drops old history, then `<memory>`, then
+  the optional tool-use guidelines, and never cuts the system prompt tail.
+- Per-file instructions: `Read` adds nested `AGENTS.md` files below the
+  working directory once per session per file.
+- Short mode reminders: mode presets, persona decision knobs and Plan Mode
+  guidance are one compact `<system-reminder>` message inserted when the
+  posture changes (`query::mode_reminder`).
+
 ## Verification policy
 
 - No live Groq checks.

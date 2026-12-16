@@ -126,6 +126,79 @@ pub use web_search::WebSearchTool;
 pub use worktree::{EnterWorktreeTool, ExitWorktreeTool};
 
 // ---------------------------------------------------------------------------
+// Tool disclosure tiers
+// ---------------------------------------------------------------------------
+
+/// Tools sent in the first request by default. Everything else built-in is
+/// deferred behind `ToolSearch`; custom and MCP tools are always disclosed.
+pub const CORE_TOOL_NAMES: &[&str] = &[
+    clawde_core::constants::TOOL_NAME_BASH,
+    clawde_core::constants::TOOL_NAME_FILE_READ,
+    clawde_core::constants::TOOL_NAME_FILE_EDIT,
+    clawde_core::constants::TOOL_NAME_FILE_WRITE,
+    clawde_core::constants::TOOL_NAME_GLOB,
+    clawde_core::constants::TOOL_NAME_GREP,
+    clawde_core::constants::TOOL_NAME_WEB_FETCH,
+    clawde_core::constants::TOOL_NAME_WEB_SEARCH,
+    clawde_core::constants::TOOL_NAME_TODO_WRITE,
+    clawde_core::constants::TOOL_NAME_ASK_USER,
+    clawde_core::constants::TOOL_NAME_AGENT,
+    "Skill",
+    "ToolSearch",
+    clawde_core::constants::TOOL_NAME_ENTER_PLAN_MODE,
+    clawde_core::constants::TOOL_NAME_EXIT_PLAN_MODE,
+];
+
+/// Built-in tools that are deferred behind `ToolSearch` unless configured or
+/// discovered otherwise. Names match the tool implementations exactly.
+const ADVANCED_BUILTIN_TOOL_NAMES: &[&str] = &[
+    clawde_core::constants::TOOL_NAME_BATCH_EDIT,
+    clawde_core::constants::TOOL_NAME_APPLY_PATCH,
+    clawde_core::constants::TOOL_NAME_NOTEBOOK_EDIT,
+    "PowerShell",
+    clawde_core::constants::TOOL_NAME_TASK_CREATE,
+    clawde_core::constants::TOOL_NAME_TASK_GET,
+    clawde_core::constants::TOOL_NAME_TASK_UPDATE,
+    clawde_core::constants::TOOL_NAME_TASK_LIST,
+    clawde_core::constants::TOOL_NAME_TASK_STOP,
+    clawde_core::constants::TOOL_NAME_TASK_OUTPUT,
+    clawde_core::constants::TOOL_NAME_RESOLVE_MEMORY_CONFLICT,
+    clawde_core::constants::TOOL_NAME_ENTER_SPEC_MODE,
+    clawde_core::constants::TOOL_NAME_EXIT_SPEC_MODE,
+    "Sleep",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ListMcpResources",
+    "ReadMcpResource",
+    "Brief",
+    "Config",
+    "UpstreamHealth",
+    "SendMessage",
+    "LSP",
+    "REPL",
+    "DetectProject",
+    "RunTests",
+    "RunLints",
+    "TeamCreate",
+    "TeamDelete",
+    "StructuredOutput",
+    "mcp__auth",
+    "RemoteTrigger",
+    "monitor",
+    "GoalComplete",
+    "computer",
+    clawde_core::constants::TOOL_NAME_CODE_SEARCH,
+];
+
+/// Whether `name` is a built-in tool deferred behind `ToolSearch` by default.
+pub fn is_advanced_builtin_tool_name(name: &str) -> bool {
+    ADVANCED_BUILTIN_TOOL_NAMES.contains(&name)
+}
+
+// ---------------------------------------------------------------------------
 // AskUser question channel
 // ---------------------------------------------------------------------------
 
@@ -1020,18 +1093,12 @@ pub trait Tool: Send + Sync {
     /// Whether this tool is "advanced" / rarely used and a candidate for
     /// deferred (on-demand) disclosure rather than being sent in every request.
     ///
-    /// Defaults to `false` (always disclosed). This is purely a metadata hint
-    /// today — the prompt/tool-definition layer can read it to decide which
-    /// tools to omit from the initial request and surface only via `ToolSearch`.
-    ///
-    // TODO(#233): wire this into the request assembly so `advanced()` tools are
-    // omitted from the initial `tools` array and loaded on demand. That requires
-    // a mutable *active tool set* tracked across turns inside `run_query_loop`,
-    // which is under active refactor on other branches and intentionally left
-    // untouched here. Land the tracking + gated re-injection there, then have
-    // `all_tools()` callers filter on `advanced()` for the first request.
+    /// Built-in tools outside [`CORE_TOOL_NAMES`] return `true`; custom, MCP
+    /// and test tools keep the `false` default so they are always disclosed.
+    /// The query loop omits advanced tools from the first request and adds a
+    /// tool back once `ToolSearch` has surfaced it.
     fn advanced(&self) -> bool {
-        false
+        is_advanced_builtin_tool_name(self.name())
     }
 
     /// JSON Schema describing the tool's input parameters.
@@ -2206,5 +2273,43 @@ mod tests {
                 "reported line {line_no} ({line:?}) does not contain the needle"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_tier_tests {
+    use super::*;
+
+    #[test]
+    fn advanced_tier_covers_every_non_core_builtin() {
+        let tools = all_tools();
+        let names: std::collections::HashSet<String> =
+            tools.iter().map(|tool| tool.name().to_string()).collect();
+        for core in CORE_TOOL_NAMES {
+            if *core == clawde_core::constants::TOOL_NAME_AGENT {
+                continue;
+            }
+            assert!(
+                names.contains(*core),
+                "core tool missing from all_tools: {core}"
+            );
+        }
+        assert!(CORE_TOOL_NAMES.len() <= 20, "core set stays small");
+        for tool in &tools {
+            if CORE_TOOL_NAMES.contains(&tool.name()) {
+                assert!(
+                    !tool.advanced(),
+                    "core tool marked advanced: {}",
+                    tool.name()
+                );
+            } else {
+                assert!(
+                    tool.advanced(),
+                    "non-core builtin not deferred behind ToolSearch: {}",
+                    tool.name()
+                );
+            }
+        }
+        assert!(!is_advanced_builtin_tool_name("SomeCustomTool"));
     }
 }

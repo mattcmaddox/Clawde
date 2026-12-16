@@ -1229,20 +1229,10 @@ async fn main() -> anyhow::Result<()> {
     let system_ctx = ctx_builder.build_system_context().await;
     let user_ctx = ctx_builder.build_user_context().await;
 
-    // Build system prompt
-    let mut system_parts = vec![
-        include_str!("system_prompt.txt").to_string(),
-        system_ctx,
-        user_ctx,
-    ];
-    if let Some(ref custom) = config.custom_system_prompt {
-        // replace base system prompt
-        system_parts[0] = custom.clone();
-    }
-    if let Some(ref append) = config.append_system_prompt {
-        system_parts.push(append.clone());
-    }
-    let system_prompt = system_parts.join("\n\n");
+    // Startup context (git status, platform, AGENTS.md, date) feeds the
+    // query loop's one prompt assembly path instead of being prepended to a
+    // second generic prompt here.
+    let session_context = format!("{}\n\n{}", system_ctx, user_ctx);
 
     // Determine mode early (needed for auth error handling and permission handler selection).
     let is_headless = cli.print || cli.prompt.is_some();
@@ -1586,8 +1576,9 @@ async fn main() -> anyhow::Result<()> {
     ));
     query_config.max_turns = cli.max_turns;
     query_config.prompt_guard_enabled = cli.guard_prompt;
-    query_config.system_prompt = Some(system_prompt);
-    query_config.append_system_prompt = None;
+    query_config.system_prompt = config.custom_system_prompt.clone();
+    query_config.append_system_prompt = config.append_system_prompt.clone();
+    query_config.session_context = Some(session_context);
     query_config.working_directory = Some(cwd.clone());
     // The top-level CLI loop owns the session transcript's state-event stream:
     // it emits events and auto-replays them at every loop start so verified

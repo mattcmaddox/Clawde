@@ -414,6 +414,40 @@ pub fn resolve_mode_block(modes: &[ModeDef], name: &str) -> Option<String> {
         .and_then(|m| mode_prompt_block(&m))
 }
 
+/// Compact one-line summary of cadence/ask knobs, used in short mode
+/// reminders instead of the long per-turn system-prompt block.
+pub fn decision_guidance_summary(cadence: CheckinCadence, ask: AskAmbiguityMode) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    match cadence {
+        CheckinCadence::Rare => {}
+        CheckinCadence::Milestone => parts.push("check in before writes and at milestones"),
+        CheckinCadence::EveryTurn => parts.push("check in with the user before every action"),
+    }
+    match ask {
+        AskAmbiguityMode::Off => {}
+        AskAmbiguityMode::Balanced => {
+            parts.push("ask one clarifying question on ambiguous or wide-reaching changes")
+        }
+        AskAmbiguityMode::AskOnDesign => {
+            parts.push("ask before choosing between materially different designs")
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+/// Resolve a mode's compact reminder summary by name, falling back to the
+/// built-ins like [`resolve_mode_block`].
+pub fn resolve_mode_summary(modes: &[ModeDef], name: &str) -> Option<String> {
+    let mode = find_mode(modes, name)
+        .cloned()
+        .or_else(|| builtin_modes().into_iter().find(|mode| mode.name == name));
+    mode.and_then(|mode| decision_guidance_summary(mode.checkin_cadence, mode.ask_on_ambiguity))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

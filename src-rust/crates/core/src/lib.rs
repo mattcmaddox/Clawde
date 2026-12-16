@@ -2269,6 +2269,11 @@ pub mod config {
         pub lsp_servers: Vec<crate::lsp::LspServerConfig>,
         pub allowed_tools: Vec<String>,
         pub disallowed_tools: Vec<String>,
+        /// When true (the default), only the core tool set is advertised on the
+        /// first request and ToolSearch exposes the rest on demand. Set false
+        /// to send every configured tool in every request.
+        #[serde(default, rename = "deferAdvancedTools", alias = "defer_advanced_tools")]
+        pub defer_advanced_tools: Option<bool>,
         pub env: HashMap<String, String>,
         pub enable_all_mcp_servers: bool,
         pub custom_system_prompt: Option<String>,
@@ -4428,6 +4433,10 @@ pub mod config {
                     v.dedup();
                     v
                 },
+                defer_advanced_tools: over
+                    .config
+                    .defer_advanced_tools
+                    .or(base.config.defer_advanced_tools),
                 env: merge_map(base.config.env, over.config.env),
                 enable_all_mcp_servers: over.config.enable_all_mcp_servers
                     || base.config.enable_all_mcp_servers,
@@ -6372,6 +6381,83 @@ pub mod context {
         disable_claude_mds: bool,
     }
 
+    /// AGENTS.md files in directories strictly below `working_dir` on the path
+    /// to `file`, outermost first. Startup context already loaded
+    /// `working_dir` and its ancestors, so only nested files are new.
+    pub fn nested_agents_md_paths(
+        file: &std::path::Path,
+        working_dir: &std::path::Path,
+    ) -> Vec<PathBuf> {
+        let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let working_dir =
+            std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+        if file.file_name().and_then(|name| name.to_str())
+            == Some(crate::constants::CLAUDE_MD_FILENAME)
+        {
+            return Vec::new();
+        }
+        if !file.starts_with(&working_dir) {
+            return Vec::new();
+        }
+        let Some(mut dir) = file.parent().map(std::path::Path::to_path_buf) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        while dir != working_dir && dir.starts_with(&working_dir) {
+            let candidate = dir.join(crate::constants::CLAUDE_MD_FILENAME);
+            if candidate.is_file() {
+                found.push(candidate);
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        found.reverse();
+        found
+    }
+
+    fn injected_file_instructions(
+    ) -> &'static std::sync::Mutex<std::collections::HashSet<(String, PathBuf)>> {
+        static SEEN: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<(String, PathBuf)>>,
+        > = std::sync::OnceLock::new();
+        SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    /// Nested AGENTS.md files for `file` that have not yet been injected for
+    /// `session_id`, as `(path, content)` pairs. A read below the working
+    /// directory adds that subtree's instructions once per session.
+    pub fn nested_agents_md_for_read(
+        session_id: &str,
+        file: &std::path::Path,
+        working_dir: &std::path::Path,
+    ) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for path in nested_agents_md_paths(file, working_dir) {
+            let key = (session_id.to_string(), path.clone());
+            let already = match injected_file_instructions().lock() {
+                Ok(seen) => seen.contains(&key),
+                Err(_) => true,
+            };
+            if already {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            match injected_file_instructions().lock() {
+                Ok(mut seen) => {
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            }
+            out.push((path, content));
+        }
+        out
+    }
+
     impl ContextBuilder {
         pub fn new(cwd: PathBuf) -> Self {
             Self {
@@ -6499,6 +6585,55 @@ pub mod context {
                 Some(claude_mds.join("\n\n"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod nested_agents_tests {
+    use super::context::*;
+
+    #[test]
+    fn nested_agents_are_found_below_working_dir_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/inner")).unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "root").unwrap();
+        std::fs::write(dir.path().join("src/AGENTS.md"), "src rules").unwrap();
+        std::fs::write(dir.path().join("src/inner/AGENTS.md"), "inner rules").unwrap();
+        let file = dir.path().join("src/inner/file.rs");
+        std::fs::write(&file, "fn main() {}").unwrap();
+
+        let paths = nested_agents_md_paths(&file, dir.path());
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].ends_with("src/AGENTS.md"));
+        assert!(paths[1].ends_with("src/inner/AGENTS.md"));
+
+        // Reading a nested AGENTS.md itself does not re-inject it.
+        assert!(nested_agents_md_paths(&paths[0], dir.path()).is_empty());
+    }
+
+    #[test]
+    fn nested_agents_inject_once_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/AGENTS.md"), "src rules").unwrap();
+        let file = dir.path().join("src/lib.rs");
+        std::fs::write(&file, "pub fn x() {}").unwrap();
+
+        let session = format!(
+            "nested-agents-{}-{}",
+            std::process::id(),
+            dir.path().display()
+        );
+        let first = nested_agents_md_for_read(&session, &file, dir.path());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, "src rules");
+        assert!(nested_agents_md_for_read(&session, &file, dir.path()).is_empty());
+
+        let other = format!("{session}-other");
+        assert_eq!(
+            nested_agents_md_for_read(&other, &file, dir.path()).len(),
+            1
+        );
     }
 }
 

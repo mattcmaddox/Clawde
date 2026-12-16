@@ -29,6 +29,7 @@ pub mod drift;
 pub mod goal_loop;
 pub mod live_smoke;
 pub mod managed_orchestrator;
+pub(crate) mod mode_reminder;
 pub mod plan_interview;
 pub mod relevant_context;
 pub(crate) mod repeat_guard;
@@ -41,6 +42,7 @@ pub(crate) mod state_emission;
 pub mod stop_kind;
 pub mod task_state;
 pub(crate) mod thinking_failure;
+pub(crate) mod tool_discovery;
 pub(crate) mod tool_exec;
 pub mod tool_use_tracker;
 pub mod verify;
@@ -139,6 +141,9 @@ pub struct QueryConfig {
     pub max_turns: u32,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Option<String>,
+    /// Startup context owned by the CLI (git status, platform, AGENTS.md,
+    /// date), injected into the dynamic section of the one system prompt.
+    pub session_context: Option<String>,
     /// Structured working memory for the current task, injected on every turn.
     pub task_context: Option<String>,
     /// Eval toggle (task_context A/B): suppress `<task_context>` injection
@@ -233,6 +238,9 @@ pub struct QueryConfig {
     pub model_registry: Option<std::sync::Arc<clawde_api::ModelRegistry>>,
     /// Managed agent (manager-executor) configuration.
     pub managed_agents: Option<clawde_core::ManagedAgentConfig>,
+    /// When true (the default), only core tools are advertised on the first
+    /// request and ToolSearch exposes advanced built-ins on demand.
+    pub defer_advanced_tools: bool,
     /// Names of the tools enabled for this session (issue #233).
     ///
     /// When populated, `build_system_prompt` forwards these to
@@ -304,6 +312,7 @@ impl Default for QueryConfig {
             max_turns: clawde_core::constants::MAX_TURNS_DEFAULT,
             system_prompt: None,
             append_system_prompt: None,
+            session_context: None,
             task_context: None,
             disable_task_context: false,
             output_style: clawde_core::system_prompt::OutputStyle::Default,
@@ -334,6 +343,7 @@ impl Default for QueryConfig {
             agent_definition: None,
             model_registry: None,
             managed_agents: None,
+            defer_advanced_tools: true,
             enabled_tools: None,
             continuation: crate::continuation::ContinuationMode::Default,
             semantic_verify_runner: None,
@@ -364,6 +374,7 @@ impl QueryConfig {
             memory_autodream_min_importance_kb: cfg.memory.auto_dream_min_importance_kb,
             effort_level: cfg.default_effort,
             managed_agents: cfg.managed_agents.clone(),
+            defer_advanced_tools: cfg.defer_advanced_tools.unwrap_or(true),
             ..Default::default()
         }
     }
@@ -391,6 +402,7 @@ impl QueryConfig {
             memory_autodream_min_importance_kb: cfg.memory.auto_dream_min_importance_kb,
             effort_level: cfg.default_effort,
             managed_agents: cfg.managed_agents.clone(),
+            defer_advanced_tools: cfg.defer_advanced_tools.unwrap_or(true),
             ..Default::default()
         }
     }
@@ -1775,13 +1787,17 @@ fn turn_has_failed_attempt(messages: &[Message]) -> bool {
 }
 
 /// Whether a message carries user-authored text (as opposed to tool results,
-/// which are also user-role messages).
+/// which are also user-role messages, or harness-injected system reminders).
 fn message_has_user_text(message: &Message) -> bool {
+    let is_task_text = |text: &str| {
+        let trimmed = text.trim();
+        !trimmed.is_empty() && !crate::mode_reminder::is_mode_reminder_text(trimmed)
+    };
     match &message.content {
-        clawde_core::types::MessageContent::Text(text) => !text.trim().is_empty(),
+        clawde_core::types::MessageContent::Text(text) => is_task_text(text),
         clawde_core::types::MessageContent::Blocks(blocks) => {
             blocks.iter().any(|block| match block {
-                ContentBlock::Text { text } => !text.trim().is_empty(),
+                ContentBlock::Text { text } => is_task_text(text),
                 ContentBlock::UserCommand { .. } => true,
                 _ => false,
             })
@@ -1998,7 +2014,7 @@ fn effective_output_style_for_turn(
     config: &QueryConfig,
     messages: &[Message],
 ) -> (clawde_core::system_prompt::OutputStyle, Option<String>) {
-    if let Some(last_user) = messages.iter().rev().find(|m| m.role == Role::User) {
+    if let Some(last_user) = task_start_index(messages).map(|index| &messages[index]) {
         if let Some(style_name) =
             clawde_core::keywords::inline_persona_style(&last_user.get_all_text())
         {
@@ -2027,7 +2043,7 @@ fn effective_output_style_for_turn(
 /// otherwise the persisted `config.mode` stands. Checking only the *last*
 /// user message keeps the override scoped to the turn that asked for it.
 fn effective_mode_name_for_turn(config: &QueryConfig, messages: &[Message]) -> Option<String> {
-    if let Some(last_user) = messages.iter().rev().find(|m| m.role == Role::User) {
+    if let Some(last_user) = task_start_index(messages).map(|index| &messages[index]) {
         if let Some(name) = clawde_core::keywords::inline_mode_name(&last_user.get_all_text()) {
             return Some(name.to_string());
         }
@@ -2053,28 +2069,34 @@ fn persona_guidance_applies(config: &QueryConfig, messages: &[Message]) -> bool 
     effective_mode_name_for_turn(config, messages).is_none()
 }
 
-fn resolve_persona_guidance_block(
-    config: &QueryConfig,
-    messages: &[Message],
-    config_dir: &std::path::Path,
-) -> Option<String> {
-    let style_name = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::User)
-        .and_then(|m| clawde_core::keywords::inline_persona_style(&m.get_all_text()))
+fn effective_persona_style_name(config: &QueryConfig, messages: &[Message]) -> String {
+    task_start_index(messages)
+        .and_then(|index| {
+            clawde_core::keywords::inline_persona_style(&messages[index].get_all_text())
+        })
         .map(str::to_string)
         .unwrap_or_else(|| {
             config
                 .output_style_name
                 .clone()
                 .unwrap_or_else(|| "default".to_string())
-        });
+        })
+}
+
+/// Compact decision-posture summary for the short mode reminder.
+fn resolve_persona_guidance_summary(
+    config: &QueryConfig,
+    messages: &[Message],
+    config_dir: &std::path::Path,
+) -> Option<String> {
+    let style_name = effective_persona_style_name(config, messages);
     clawde_core::output_styles::find_style(
         &clawde_core::output_styles::all_styles(config_dir),
         &style_name,
     )
-    .and_then(clawde_core::output_styles::persona_guidance_block)
+    .and_then(|style| {
+        clawde_core::modes::decision_guidance_summary(style.checkin_cadence, style.ask_on_ambiguity)
+    })
 }
 
 /// Materialize the bounded turn-change context from the shadow snapshot.
@@ -2601,7 +2623,11 @@ fn build_instruction_pin(messages: &[Message]) -> Option<String> {
             );
         if !is_degradation
             && last.role == Role::User
-            && matches!(last.content, clawde_core::types::MessageContent::Text(_))
+            && matches!(
+                &last.content,
+                clawde_core::types::MessageContent::Text(text)
+                    if !crate::mode_reminder::is_mode_reminder_text(text)
+            )
         {
             return None;
         }
@@ -2615,7 +2641,7 @@ fn build_instruction_pin(messages: &[Message]) -> Option<String> {
             clawde_core::types::MessageContent::Text(text) => text.as_str(),
             clawde_core::types::MessageContent::Blocks(_) => continue,
         };
-        if text == MAX_STEPS_DEGRADATION_MSG {
+        if text == MAX_STEPS_DEGRADATION_MSG || crate::mode_reminder::is_mode_reminder_text(text) {
             continue;
         }
         latest_user = Some(text);
@@ -4034,6 +4060,15 @@ async fn run_query_loop_inner(
         // sanitize_history is idempotent, so a well-formed history is untouched.
         *messages = sanitize::sanitize_history(std::mem::take(messages));
 
+        // Progressive tool disclosure: advertise the core set plus any custom
+        // tools, and add advanced built-ins once ToolSearch surfaced them in
+        // this transcript.
+        let active_tool_names = crate::tool_discovery::advertised_tool_names(
+            tools,
+            messages,
+            config.defer_advanced_tools,
+        );
+
         // Current-task instruction pin (instruction-following): when this turn
         // continues an in-flight task, restate the latest substantive user
         // instruction at the END of the request context — the position models
@@ -4047,6 +4082,45 @@ async fn run_query_loop_inner(
         // preserved) so the model retains focus after compaction without
         // persisting synthetic prompt text or double-counting activity.
         task_state.refresh_from_messages(messages);
+
+        // Short mode reminder: replace the long per-turn mode/persona/Plan Mode
+        // system-prompt blocks with one compact <system-reminder> message that
+        // is inserted only when the mode posture changes.
+        {
+            let mode_name = effective_mode_name_for_turn(config, messages.as_slice());
+            let knob_summary = if let Some(name) = mode_name.as_deref() {
+                clawde_core::modes::resolve_mode_summary(
+                    config.modes.as_deref().unwrap_or(&[]),
+                    name,
+                )
+            } else if persona_guidance_applies(config, messages.as_slice()) {
+                resolve_persona_guidance_summary(
+                    config,
+                    messages.as_slice(),
+                    &clawde_core::config::Settings::config_dir(),
+                )
+            } else {
+                None
+            };
+            let plan_mode =
+                tool_ctx.config.permission_mode == clawde_core::config::PermissionMode::Plan;
+            let plan_interview = crate::plan_interview::guidance_for_turn(
+                plan_mode,
+                tool_ctx.non_interactive,
+                &interview_signals,
+            )
+            .is_some();
+            crate::mode_reminder::inject_mode_reminder(
+                messages,
+                crate::mode_reminder::desired_mode_reminder(
+                    mode_name.as_deref(),
+                    knob_summary.as_deref(),
+                    plan_mode,
+                    plan_interview,
+                ),
+            );
+        }
+
         // Decision persistence (dead-variant fix): when the newest user turn
         // was a redirect (correction / related subtask / objective replace),
         // record it as a durable `DecisionRecorded` event so the redirect
@@ -4167,6 +4241,7 @@ async fn run_query_loop_inner(
         } else {
             tools
                 .iter()
+                .filter(|t| active_tool_names.contains(t.name()))
                 .map(|t| ApiToolDefinition::from(&t.to_definition()))
                 .collect()
         };
@@ -4212,7 +4287,13 @@ async fn run_query_loop_inner(
             // up; sub-agents already set it explicitly, so only fill it in when
             // the caller left it unset.
             if patched.enabled_tools.is_none() {
-                patched.enabled_tools = Some(tools.iter().map(|t| t.name().to_string()).collect());
+                patched.enabled_tools = Some(
+                    tools
+                        .iter()
+                        .filter(|t| active_tool_names.contains(t.name()))
+                        .map(|t| t.name().to_string())
+                        .collect(),
+                );
             }
 
             // Apply agent system-prompt prefix: prepend before the main system prompt.
@@ -4312,72 +4393,9 @@ async fn run_query_loop_inner(
             patched.output_style = turn_output_style;
             patched.output_style_prompt = turn_output_style_prompt;
 
-            // Active-mode guidance for THIS turn. An inline `mode:<name>`
-            // keyword in the latest user message overrides the persisted mode
-            // transiently (used for this turn, then reverts); otherwise the
-            // persisted selection stands. The block is synthesized from the
-            // mode's cadence/ask knobs — prompt-level guidance only, the loop
-            // and safety rails are untouched (spec §7.2/§7.3). `mode_active` is
-            // true whenever ANY mode preset is in effect (an active mode always
-            // asserts a cadence/ask posture — even a guidance-less one like
-            // `fast`, whose Rare/Off is an explicit "no check-ins").
-            if let Some(mode_name) = effective_mode_name_for_turn(config, messages.as_slice()) {
-                // `resolve_mode_block` itself falls back to the built-ins, so
-                // an empty registry (tests / sub-agents) still resolves the
-                // built-in mode names.
-                let block = clawde_core::modes::resolve_mode_block(
-                    config.modes.as_deref().unwrap_or(&[]),
-                    &mode_name,
-                );
-                if let Some(block) = block {
-                    patched.append_system_prompt =
-                        Some(match patched.append_system_prompt.take() {
-                            Some(existing) => format!("{existing}\n\n{block}"),
-                            None => block,
-                        });
-                }
-            }
-
-            // Persona decision guidance for THIS turn. Only when NO mode preset
-            // is active does a persona's cadence/ask knobs apply — an active
-            // mode always wins over a persona, including when that mode asserts
-            // a deliberately guidance-free posture (rare/off). The effective
-            // style may be an inline `cathead` / `caveman` keyword (this turn
-            // only) or the persisted selection.
-            if persona_guidance_applies(config, messages.as_slice()) {
-                if let Some(block) = resolve_persona_guidance_block(
-                    config,
-                    messages.as_slice(),
-                    &clawde_core::config::Settings::config_dir(),
-                ) {
-                    patched.append_system_prompt =
-                        Some(match patched.append_system_prompt.take() {
-                            Some(existing) => format!("{existing}\n\n{block}"),
-                            None => block,
-                        });
-                }
-            }
-
-            // Plan Mode interview for THIS turn (spec §6.4). Plan mode already
-            // denies every write at the permission manager, so the missing piece
-            // is what the model should do instead: gather context, present the
-            // plan with its open questions, ask about the genuinely ambiguous
-            // ones, then wait for confirmation. Gated to non-trivial tasks (§9
-            // Q4 — always-on interviewing destroys the benefit of planning) and
-            // skipped in a non-interactive run, where no answer can arrive.
-            // `tool_ctx.config.permission_mode` is the session's live mode as the
-            // permission manager sees it, not a snapshot taken at startup.
-            if let Some(block) = crate::plan_interview::guidance_for_turn(
-                tool_ctx.config.permission_mode == clawde_core::config::PermissionMode::Plan,
-                tool_ctx.non_interactive,
-                &interview_signals,
-            ) {
-                patched.append_system_prompt = Some(match patched.append_system_prompt.take() {
-                    Some(existing) => format!("{existing}\n\n{block}"),
-                    None => block.to_string(),
-                });
-            }
-
+            // Mode preset, persona decision knobs, and Plan Mode guidance are
+            // delivered as one short system reminder inserted above when the
+            // posture changes, not as long blocks appended every turn.
             let system = build_system_prompt(&patched);
             assembled_prompt_config = patched;
             system
@@ -4898,7 +4916,11 @@ async fn run_query_loop_inner(
                     // text (opencode's `toolChoice:"none"` equivalent).
                     let provider_tools: Vec<clawde_core::types::ToolDefinition> =
                         if caps.tool_calling && !degradation_turn {
-                            tools.iter().map(|t| t.to_definition()).collect()
+                            tools
+                                .iter()
+                                .filter(|t| active_tool_names.contains(t.name()))
+                                .map(|t| t.to_definition())
+                                .collect()
                         } else {
                             Vec::new()
                         };
@@ -8151,6 +8173,7 @@ mod tests {
             max_turns: 10,
             system_prompt: sys.map(String::from),
             append_system_prompt: append.map(String::from),
+            session_context: None,
             task_context: None,
             disable_task_context: false,
             state_events: Vec::new(),
@@ -8183,6 +8206,7 @@ mod tests {
             agent_definition: None,
             model_registry: None,
             managed_agents: None,
+            defer_advanced_tools: true,
             enabled_tools: None,
             continuation: crate::continuation::ContinuationMode::Default,
             semantic_verify_runner: None,
@@ -10362,17 +10386,19 @@ mod tests {
     }
 
     /// Run one turn through the real loop with the session's plan mode and
-    /// interactivity set, and return the system prompt each request carried.
+    /// interactivity set, and return the text (system prompt plus messages)
+    /// each request carried.
     async fn system_prompts_for_turn(
         task: &str,
         plan_mode: bool,
         non_interactive: bool,
     ) -> Vec<String> {
         let prompts = Arc::new(StdMutex::new(Vec::new()));
+        let requests = Arc::new(StdMutex::new(Vec::new()));
         let provider: Arc<dyn clawde_api::LlmProvider> = Arc::new(SystemPromptProvider {
             id: clawde_core::provider_id::ProviderId::new("mockprov"),
             prompts: prompts.clone(),
-            requests: Arc::new(StdMutex::new(Vec::new())),
+            requests: requests.clone(),
             tool_rounds: 0,
         });
         let mut registry = clawde_api::ProviderRegistry::new();
@@ -10423,12 +10449,22 @@ mod tests {
             "turn must complete: {outcome:?}"
         );
 
-        let captured = prompts.lock().unwrap().clone();
+        let captured = requests.lock().unwrap();
         assert!(
             !captured.is_empty(),
             "the provider must have seen a request"
         );
         captured
+            .iter()
+            .map(|request| {
+                let mut text = system_prompt_text(request.system_prompt.as_ref());
+                for message in &request.messages {
+                    text.push('\n');
+                    text.push_str(&message.get_all_text());
+                }
+                text
+            })
+            .collect()
     }
 
     #[tokio::test]
@@ -10480,49 +10516,63 @@ mod tests {
                     request.effort_level, expected,
                     "failure must not invalidate the task's effort cache"
                 );
-                assert!(system_prompt_text(request.system_prompt.as_ref())
-                    .contains("## Plan Mode interview"));
+                let system = system_prompt_text(request.system_prompt.as_ref());
+                assert!(
+                    !system.contains("## Plan Mode interview"),
+                    "long Plan Mode block must not be appended to the system prompt"
+                );
+                let reminders = request
+                    .messages
+                    .iter()
+                    .filter(|message| message.get_all_text().contains("Plan mode is active"))
+                    .count();
+                assert_eq!(
+                    reminders, 1,
+                    "one short Plan Mode reminder must stay in the transcript"
+                );
             }
         }
     }
 
     #[tokio::test]
     async fn plan_mode_interview_reaches_the_request() {
-        let prompts = system_prompts_for_turn("refactor the parser module", true, false).await;
+        let texts = system_prompts_for_turn("refactor the parser module", true, false).await;
         assert!(
-            prompts.iter().all(|p| p.contains("## Plan Mode interview")),
-            "plan mode + a non-trivial task must interview: {prompts:?}"
+            texts.iter().all(|text| {
+                text.contains("Plan mode is active") && text.contains("AskUserQuestion")
+            }),
+            "plan mode + a non-trivial task must interview: {texts:?}"
         );
     }
 
     #[tokio::test]
     async fn plan_mode_interview_is_gated_off_outside_its_case() {
         // Plan mode off: ordinary task, ordinary turn.
-        let prompts = system_prompts_for_turn("refactor the parser module", false, false).await;
+        let texts = system_prompts_for_turn("refactor the parser module", false, false).await;
         assert!(
-            prompts
+            texts
                 .iter()
-                .all(|p| !p.contains("## Plan Mode interview")),
-            "no interview without plan mode: {prompts:?}"
+                .all(|text| !text.contains("Plan mode is active")),
+            "no plan mode reminder without plan mode: {texts:?}"
         );
 
         // A read-only lookup in plan mode is not interrogated.
-        let prompts =
+        let texts =
             system_prompts_for_turn("find all references to resolve_route", true, false).await;
         assert!(
-            prompts
-                .iter()
-                .all(|p| !p.contains("## Plan Mode interview")),
-            "a search is a trivial task: {prompts:?}"
+            texts.iter().all(|text| {
+                text.contains("Plan mode is active") && !text.contains("Present a short plan")
+            }),
+            "a search is a trivial task with a short plan-mode reminder: {texts:?}"
         );
 
         // A run that cannot surface a question must not be told to ask one.
-        let prompts = system_prompts_for_turn("refactor the parser module", true, true).await;
+        let texts = system_prompts_for_turn("refactor the parser module", true, true).await;
         assert!(
-            prompts
-                .iter()
-                .all(|p| !p.contains("## Plan Mode interview")),
-            "a non-interactive run cannot interview: {prompts:?}"
+            texts.iter().all(|text| {
+                text.contains("Plan mode is active") && !text.contains("Present a short plan")
+            }),
+            "a non-interactive run cannot interview: {texts:?}"
         );
     }
 
@@ -10706,7 +10756,7 @@ mod tests {
             ..QueryConfig::default()
         };
         let msgs = vec![Message::user("review this design")];
-        let block = resolve_persona_guidance_block(&cfg, &msgs, dir.path());
+        let block = resolve_persona_guidance_summary(&cfg, &msgs, dir.path());
         let block = block.expect("deliberate persona declares cadence/ask");
         assert!(
             block.contains("milestone") || block.contains("narrate"),
@@ -10725,7 +10775,7 @@ mod tests {
         };
         let msgs = vec![Message::user("hello")];
         assert_eq!(
-            resolve_persona_guidance_block(&cfg, &msgs, dir.path()),
+            resolve_persona_guidance_summary(&cfg, &msgs, dir.path()),
             None
         );
     }
@@ -10741,7 +10791,7 @@ mod tests {
         };
         let msgs = vec![Message::user("normal, just answer quickly")];
         assert_eq!(
-            resolve_persona_guidance_block(&cfg, &msgs, dir.path()),
+            resolve_persona_guidance_summary(&cfg, &msgs, dir.path()),
             None
         );
     }
@@ -10757,7 +10807,7 @@ mod tests {
         };
         let msgs = vec![Message::user("cathead, fix this please")];
         assert_eq!(
-            resolve_persona_guidance_block(&cfg, &msgs, dir.path()),
+            resolve_persona_guidance_summary(&cfg, &msgs, dir.path()),
             None
         );
     }

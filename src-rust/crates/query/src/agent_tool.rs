@@ -1359,6 +1359,7 @@ impl Tool for AgentTool {
             max_turns: resolved_max_turns,
             system_prompt: Some(system_prompt),
             append_system_prompt: None,
+            session_context: None,
             task_context: None,
             disable_task_context: false,
             state_events: Vec::new(),
@@ -1393,6 +1394,7 @@ impl Tool for AgentTool {
             agent_definition: None,
             model_registry: Some(model_registry),
             managed_agents: None,
+            defer_advanced_tools: ctx.config.defer_advanced_tools.unwrap_or(true),
             // Progressive tool disclosure (issue #233): the sub-agent's system
             // prompt only needs guideline blocks for the tools it actually has.
             enabled_tools: Some(agent_tools.iter().map(|t| t.name().to_string()).collect()),

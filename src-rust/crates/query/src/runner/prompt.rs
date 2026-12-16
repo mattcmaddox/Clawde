@@ -41,6 +41,7 @@ pub(crate) fn build_system_prompt(config: &QueryConfig) -> SystemPrompt {
         model: Some(config.model.clone()),
         custom_system_prompt: config.system_prompt.clone(),
         append_system_prompt: config.append_system_prompt.clone(),
+        session_context: config.session_context.clone(),
         task_context: config.task_context.clone(),
         // All other fields use sensible defaults:
         // - prefix:                auto-detect from env

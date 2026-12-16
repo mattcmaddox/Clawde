@@ -258,6 +258,11 @@ pub struct SystemPromptOptions {
     pub custom_output_style_prompt: Option<String>,
     /// Absolute path to the working directory (injected as dynamic section).
     pub working_directory: Option<PathBuf>,
+    /// Startup context owned by the CLI (git status, platform, AGENTS.md,
+    /// date). Injected in the dynamic section so the query loop assembles a
+    /// single prompt instead of stacking a pre-built prompt in custom
+    /// instructions.
+    pub session_context: Option<String>,
     /// Pre-built memory content from memdir (injected as dynamic section).
     pub memory_content: String,
     /// Model id used to select the model-family prompt template. `None` uses
@@ -409,6 +414,15 @@ pub fn build_system_prompt(opts: &SystemPromptOptions) -> String {
             "\n<working_directory>{}</working_directory>",
             cwd.display()
         ));
+    }
+
+    // 12b. Startup context from the CLI (git status, platform, AGENTS.md,
+    // date). Dynamic because it changes between sessions.
+    if let Some(context) = opts.session_context.as_deref() {
+        let context = context.trim();
+        if !context.is_empty() {
+            parts.push(format!("\n{context}"));
+        }
     }
 
     // 13. Memory injection (from memdir)
@@ -904,6 +918,18 @@ mod tests {
             prompt.contains("Clawde"),
             "Default prompt must contain attribution"
         );
+    }
+
+    #[test]
+    fn session_context_is_dynamic_and_after_boundary() {
+        let prompt = build_system_prompt(&SystemPromptOptions {
+            session_context: Some("# Git Status\nclean".to_string()),
+            skip_env_info: true,
+            ..Default::default()
+        });
+        let (cached, dynamic) = split_system_prompt(&prompt).expect("dynamic boundary");
+        assert!(!cached.contains("# Git Status"));
+        assert!(dynamic.contains("# Git Status\nclean"));
     }
 
     #[test]

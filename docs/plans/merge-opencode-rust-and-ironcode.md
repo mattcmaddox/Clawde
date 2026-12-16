@@ -1,6 +1,7 @@
 # Merge study: Clawde + OpenCodeRust / IronCode
 
-Status: proposal. Nothing here is implemented. Numbers are from a shallow clone
+Status: implemented. Phases 1-2 and the §10 request-shape items landed
+(2026-12-16); §1 and §10 keep the original study numbers from a shallow clone
 of both donors on 2026-12-14 (`git clone --depth 1`) and from this tree.
 
 ## 1. The three projects
@@ -286,31 +287,32 @@ no temperature for every model.
   prompt_templates/`, IronCode `session/prompt/`): six buckets selected by
   model id. Rewrite the text for Clawde and drop donor branding. Fixes the
   one-prompt-for-all-models gap.
-- [ ] **One prompt assembly path**: make `cli/src/main.rs` stop pre-building a
-  prompt and let the query loop own it, or pass `replace_system_prompt`; do
-  not wrap one generic prompt inside another. Keep AGENTS.md and git context
-  in one place.
+- [x] **One prompt assembly path**: `cli/src/main.rs` no longer pre-builds a
+  prompt; it passes git status, platform, AGENTS.md and date through
+  `QueryConfig::session_context` and lets the query loop own the single
+  system-prompt assembly. `system_prompt.txt` is removed.
 - [x] **Boundary marker handling**: split on the marker only to attach
   Anthropic `cache_control` blocks (OpenCodeRust `apply_caching`), and strip
   the marker for OpenAI-compatible, Google, Bedrock and Ollama providers.
 - [x] **Per-model sampling table** (OpenCodeRust `transform.rs`,
   IronCode `transform.ts`): temperature, top_p, top_k and model options. Port
   as a pure function with tests.
-- [ ] **Core tool set by default**: send a small base set per agent (the
-  donors' 15-20) and let `ToolSearch` expose the rest. Keep Clawde's full set
-  available through config and modes. This removes about 15 KB of tool JSON
-  from a simple question.
-- [ ] **Truncation priority**: fit the request before sending. Keep the core
-  prompt and current task; drop old history, memory or optional tool text
-  first. Never cut the system message from the end (the `max_total_tokens`
-  path in `openai_compat.rs`).
-- [ ] **Per-file instructions on read**: OpenCodeRust
-  `inject_instruction_prompt` and IronCode `InstructionPrompt.resolve` add a
-  nested AGENTS.md when the model reads a file in that directory. Clawde
-  only walks up from the working directory at startup.
-- [ ] **Short mode reminders**: OpenCodeRust `insert_reminders`, IronCode
-  `plan.txt` and `build-switch.txt` use a short system-reminder message
-  instead of appending long blocks to the system prompt each turn.
+- [x] **Core tool set by default**: `CORE_TOOL_NAMES` (15 tools) is sent on
+  the first request; built-in tools outside it are deferred behind
+  `ToolSearch`, which activates them for subsequent turns. Custom and MCP
+  tools stay disclosed. `config.deferAdvancedTools: false` restores the full
+  set.
+- [x] **Truncation priority**: the `max_total_tokens` path in
+  `openai_compat.rs` drops old history before the current task, then the
+  `<memory>` block, then the optional tool-use guidelines. The system prompt
+  is never cut from the end.
+- [x] **Per-file instructions on read**: `Read` adds nested `AGENTS.md` files
+  below the working directory to the result, once per session per file
+  (`core::context::nested_agents_md_for_read`).
+- [x] **Short mode reminders**: mode presets, persona decision knobs and Plan
+  Mode guidance are one compact `<system-reminder>` message inserted when the
+  posture changes (`query::mode_reminder`), not long system-prompt blocks
+  appended every turn.
 
 ## 11. Test plan for §10 (no Groq)
 

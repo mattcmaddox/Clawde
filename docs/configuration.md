@@ -332,6 +332,7 @@ Example:
 |-----|------|---------|-------------|
 | `allowed_tools` | array of strings | [] (all) | Expose only these tools and treat matching calls as explicitly approved. An empty array means all tools are eligible. |
 | `disallowed_tools` | array of strings | [] | Hide and hard-block these tools at runtime; deny wins if a name appears in both lists. |
+| `deferAdvancedTools` | boolean | true | Send only the core tool set on the first request and let `ToolSearch` expose the rest. Set false to send every configured tool in every request. |
 
 Tool names match the internal names: `Bash`, `Read`, `Write`, `Edit`, `Glob`,
 `Grep`, `WebSearch`, `WebFetch`, `TodoWrite`, `TodoRead`, and MCP tool names

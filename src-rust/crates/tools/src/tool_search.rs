@@ -188,7 +188,8 @@ impl Tool for ToolSearchTool {
         "Find the right tool for a task. Search all available tools by name or keyword and \
          get back the best-matching tool names with a one-line description each. Use a natural \
          phrase (e.g. 'search the web', 'edit a file') to discover a capability, or \
-         'select:ToolName' for a direct lookup. Returns up to 5 results by default."
+         'select:ToolName' for a direct lookup. Selected tools become available to call on \
+         the next turn. Returns up to 5 results by default."
     }
 
     fn permission_level(&self) -> PermissionLevel {
