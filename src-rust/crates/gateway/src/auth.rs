@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use subtle::ConstantTimeEq;
 
+use crate::config::EffectiveVirtualKey;
+
 /// A token bucket for one dimension (requests or tokens).
 #[derive(Debug, Clone)]
 struct Bucket {
@@ -66,8 +68,8 @@ struct KeyState {
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     keys: Mutex<HashMap<String, KeyState>>,
-    rpm_limit: f64,
-    tpm_limit: f64,
+    rpm_limit: u32,
+    tpm_limit: u32,
 }
 
 /// Outcome of a rate-limit check.
@@ -85,8 +87,8 @@ impl RateLimiter {
     pub fn new(rpm: u32, tpm: u32) -> Self {
         Self {
             keys: Mutex::new(HashMap::new()),
-            rpm_limit: rpm as f64,
-            tpm_limit: tpm as f64,
+            rpm_limit: rpm,
+            tpm_limit: tpm,
         }
     }
 
@@ -96,13 +98,28 @@ impl RateLimiter {
     /// `max_tokens` + input estimate). TPM is enforced on the estimate
     /// up-front; the exact count is added on completion via [`Self::record_usage`].
     pub fn check(&self, key: &str, tokens_estimate: u64) -> RateLimitOutcome {
+        self.check_with_limits(key, tokens_estimate, self.rpm_limit, self.tpm_limit)
+    }
+
+    /// Check a request against per-key RPM + TPM caps. The limits apply when
+    /// the key's buckets are first allocated; a key keeps its buckets for the
+    /// lifetime of the limiter.
+    pub fn check_with_limits(
+        &self,
+        key: &str,
+        tokens_estimate: u64,
+        rpm_limit: u32,
+        tpm_limit: u32,
+    ) -> RateLimitOutcome {
         let mut keys = self
             .keys
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rpm_limit = rpm_limit as f64;
+        let tpm_limit = tpm_limit as f64;
         let state = keys.entry(key.to_string()).or_insert_with(|| KeyState {
-            rpm: Bucket::new(self.rpm_limit, self.rpm_limit),
-            tpm: Bucket::new(self.tpm_limit, self.tpm_limit),
+            rpm: Bucket::new(rpm_limit, rpm_limit),
+            tpm: Bucket::new(tpm_limit, tpm_limit),
         });
         if !state.rpm.try_consume(1.0) {
             return RateLimitOutcome::RpmExhausted(state.rpm.seconds_until(1.0));
@@ -148,23 +165,59 @@ impl RateLimiter {
     }
 }
 
-/// Validate a bearer token against the allowed key set in constant time.
-pub fn validate_bearer(auth_header: Option<&str>, allowed_keys: &[String]) -> Option<String> {
+/// Extract the bearer token from an `Authorization` header value.
+fn bearer_token(auth_header: Option<&str>) -> Option<&str> {
     let header = auth_header?;
     let token = header
         .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))?;
-    let token = token.trim();
+        .or_else(|| header.strip_prefix("bearer "))?
+        .trim();
     if token.is_empty() {
-        return None;
+        None
+    } else {
+        Some(token)
     }
+}
+
+/// Result of bearer authentication. `virtual_key_index` is `None` for an
+/// unrestricted gateway key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BearerAuth {
+    pub token: String,
+    pub virtual_key_index: Option<usize>,
+}
+
+/// Authenticate a bearer token against unrestricted keys and scoped virtual
+/// keys, using a constant-time comparison per candidate.
+pub fn authenticate_bearer(
+    auth_header: Option<&str>,
+    allowed_keys: &[String],
+    virtual_keys: &[EffectiveVirtualKey],
+) -> Option<BearerAuth> {
+    let token = bearer_token(auth_header)?;
     for key in allowed_keys {
         // Constant-time comparison to avoid timing attacks.
         if token.as_bytes().ct_eq(key.as_bytes()).into() {
-            return Some(token.to_string());
+            return Some(BearerAuth {
+                token: token.to_string(),
+                virtual_key_index: None,
+            });
+        }
+    }
+    for (index, vk) in virtual_keys.iter().enumerate() {
+        if token.as_bytes().ct_eq(vk.key.as_bytes()).into() {
+            return Some(BearerAuth {
+                token: token.to_string(),
+                virtual_key_index: Some(index),
+            });
         }
     }
     None
+}
+
+/// Validate a bearer token against the allowed key set in constant time.
+pub fn validate_bearer(auth_header: Option<&str>, allowed_keys: &[String]) -> Option<String> {
+    authenticate_bearer(auth_header, allowed_keys, &[]).map(|auth| auth.token)
 }
 
 #[cfg(test)]
@@ -185,6 +238,55 @@ mod tests {
         assert_eq!(validate_bearer(Some("Bearer wrong"), &keys), None);
         assert_eq!(validate_bearer(None, &keys), None);
         assert_eq!(validate_bearer(Some("secret-key-1"), &keys), None); // no prefix
+    }
+
+    #[test]
+    fn authenticate_bearer_returns_virtual_key_index() {
+        let full = vec!["full-key".to_string()];
+        let virtual_keys = vec![EffectiveVirtualKey {
+            key: "scoped-key".to_string(),
+            name: "team".to_string(),
+            allowed_models: vec!["free/*".to_string()],
+            rpm: Some(5),
+            tpm: Some(1000),
+            expires_at: None,
+        }];
+        let full_auth = authenticate_bearer(Some("Bearer full-key"), &full, &virtual_keys)
+            .expect("full key matches");
+        assert_eq!(full_auth.virtual_key_index, None);
+        let scoped_auth = authenticate_bearer(Some("Bearer scoped-key"), &full, &virtual_keys)
+            .expect("virtual key matches");
+        assert_eq!(scoped_auth.virtual_key_index, Some(0));
+        assert_eq!(scoped_auth.token, "scoped-key");
+        assert!(authenticate_bearer(Some("Bearer wrong"), &full, &virtual_keys).is_none());
+    }
+
+    #[test]
+    fn per_key_limits_override_defaults() {
+        let limiter = RateLimiter::new(100, 10_000);
+        assert_eq!(
+            limiter.check_with_limits("vk", 10, 1, 10_000),
+            RateLimitOutcome::Allowed
+        );
+        match limiter.check_with_limits("vk", 10, 1, 10_000) {
+            RateLimitOutcome::RpmExhausted(secs) => assert!(secs > 0),
+            other => panic!("expected RpmExhausted, got {other:?}"),
+        }
+        // A key using the gateway defaults is unaffected by the scoped cap.
+        assert_eq!(limiter.check("other", 10), RateLimitOutcome::Allowed);
+    }
+
+    #[test]
+    fn per_key_tpm_limit_applies() {
+        let limiter = RateLimiter::new(100, 100_000);
+        assert_eq!(
+            limiter.check_with_limits("vk", 40, 100, 50),
+            RateLimitOutcome::Allowed
+        );
+        match limiter.check_with_limits("vk", 40, 100, 50) {
+            RateLimitOutcome::TpmExhausted(secs) => assert!(secs > 0),
+            other => panic!("expected TpmExhausted, got {other:?}"),
+        }
     }
 
     #[test]

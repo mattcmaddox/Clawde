@@ -3,9 +3,36 @@
 
 use std::path::PathBuf;
 
-use clawde_core::config::GatewayConfig;
+use chrono::{DateTime, Utc};
+use clawde_core::config::{GatewayConfig, GatewayVirtualKey};
 
 use crate::tool_exec::GatewayPermissionMode;
+
+/// A validated virtual key parsed from `gateway.virtualKeys`.
+#[derive(Debug, Clone)]
+pub struct EffectiveVirtualKey {
+    pub key: String,
+    pub name: String,
+    pub allowed_models: Vec<String>,
+    pub rpm: Option<u32>,
+    pub tpm: Option<u32>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl EffectiveVirtualKey {
+    /// Whether `model` is allowed. An empty allowlist allows every model; a
+    /// trailing `*` matches a prefix (for example `free/*`).
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.allowed_models.is_empty()
+            || self
+                .allowed_models
+                .iter()
+                .any(|pattern| match pattern.strip_suffix('*') {
+                    Some(prefix) => model.starts_with(prefix),
+                    None => pattern == model,
+                })
+    }
+}
 
 /// Effective gateway config: settings base + CLI overrides.
 ///
@@ -18,6 +45,8 @@ pub struct EffectiveGatewayConfig {
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
     pub allowed_keys: Vec<String>,
+    /// Scoped virtual keys from settings (validated, parsed expiry).
+    pub virtual_keys: Vec<EffectiveVirtualKey>,
     pub rpm: u32,
     pub tpm: u32,
     pub max_in_flight_per_upstream: usize,
@@ -58,6 +87,7 @@ impl EffectiveGatewayConfig {
                 allowed_keys.push(env_key);
             }
         }
+        let virtual_keys = parse_virtual_keys(&base.virtual_keys, &allowed_keys)?;
         let permission_mode = parse_permission_mode(&base.permission_mode)?;
         let routing_events_path = base
             .routing_events_path
@@ -71,6 +101,7 @@ impl EffectiveGatewayConfig {
             tls_cert_path: base.tls_cert_path.clone(),
             tls_key_path: base.tls_key_path.clone(),
             allowed_keys,
+            virtual_keys,
             rpm: base.rpm,
             tpm: base.tpm,
             max_in_flight_per_upstream: base.max_in_flight_per_upstream,
@@ -94,6 +125,76 @@ impl Default for EffectiveGatewayConfig {
         Self::from_settings(&GatewayConfig::default(), None)
             .expect("default gateway config is valid")
     }
+}
+
+/// Validate and parse configured virtual keys. Startup fails on an empty or
+/// duplicate key, a zero cap, an empty allowlist entry, or a bad expiry.
+fn parse_virtual_keys(
+    raw: &[GatewayVirtualKey],
+    allowed_keys: &[String],
+) -> Result<Vec<EffectiveVirtualKey>, String> {
+    let mut parsed: Vec<EffectiveVirtualKey> = Vec::with_capacity(raw.len());
+    for (index, entry) in raw.iter().enumerate() {
+        let label = if entry.name.trim().is_empty() {
+            format!("gateway.virtualKeys[{index}]")
+        } else {
+            format!("gateway.virtualKeys[{index}] ({})", entry.name.trim())
+        };
+        let key = entry.key.trim();
+        if key.is_empty() {
+            return Err(format!("{label}: key must not be empty"));
+        }
+        if allowed_keys.iter().any(|allowed| allowed.as_str() == key) {
+            return Err(format!(
+                "{label}: key duplicates an unrestricted gateway key; remove it from allowedKeys/--key/CLAWDE_GATEWAY_KEY"
+            ));
+        }
+        if parsed.iter().any(|existing| existing.key.as_str() == key) {
+            return Err(format!("{label}: duplicates an earlier virtual key"));
+        }
+        if entry.rpm == Some(0) {
+            return Err(format!("{label}: rpm must be greater than 0"));
+        }
+        if entry.tpm == Some(0) {
+            return Err(format!("{label}: tpm must be greater than 0"));
+        }
+        let mut allowed_models: Vec<String> = Vec::with_capacity(entry.allowed_models.len());
+        for pattern in &entry.allowed_models {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                return Err(format!(
+                    "{label}: allowedModels must not contain empty entries"
+                ));
+            }
+            if !allowed_models
+                .iter()
+                .any(|existing| existing.as_str() == pattern)
+            {
+                allowed_models.push(pattern.to_string());
+            }
+        }
+        let expires_at = match entry.expires_at.as_deref().map(str::trim) {
+            Some(value) if !value.is_empty() => Some(
+                DateTime::parse_from_rfc3339(value)
+                    .map_err(|_| {
+                        format!(
+                            "{label}: invalid expiresAt '{value}' (expected RFC 3339, for example 2027-01-01T00:00:00Z)"
+                        )
+                    })?
+                    .with_timezone(&Utc),
+            ),
+            _ => None,
+        };
+        parsed.push(EffectiveVirtualKey {
+            key: key.to_string(),
+            name: entry.name.trim().to_string(),
+            allowed_models,
+            rpm: entry.rpm,
+            tpm: entry.tpm,
+            expires_at,
+        });
+    }
+    Ok(parsed)
 }
 
 /// Parse the `permissionMode` settings string into the executor posture.
@@ -191,5 +292,111 @@ mod tests {
                 .routing_events_path,
             None
         );
+    }
+
+    #[test]
+    fn parses_documented_camel_case_gateway_knobs() {
+        let cfg: GatewayConfig = serde_json::from_str(
+            r#"{
+                "allowedKeys": ["full-key"],
+                "maxInFlightPerUpstream": 3,
+                "requestTimeoutSecs": 45,
+                "discoveryRefreshSecs": 60,
+                "shutdownGraceSecs": 7
+            }"#,
+        )
+        .unwrap();
+        let eff = EffectiveGatewayConfig::from_settings(&cfg, None).unwrap();
+        assert_eq!(eff.allowed_keys, vec!["full-key"]);
+        assert_eq!(eff.max_in_flight_per_upstream, 3);
+        assert_eq!(eff.request_timeout_secs, 45);
+        assert_eq!(eff.discovery_refresh_secs, 60);
+        assert_eq!(eff.shutdown_grace_secs, 7);
+    }
+
+    #[test]
+    fn parses_virtual_keys_with_scope_caps_and_expiry() {
+        let cfg: GatewayConfig = serde_json::from_str(
+            r#"{
+                "allowedKeys": ["full-key"],
+                "virtualKeys": [{
+                    "key": "scoped-key",
+                    "name": "Team",
+                    "allowedModels": ["free/*", " test/ok "],
+                    "rpm": 5,
+                    "tpm": 1000,
+                    "expiresAt": "2999-01-01T00:00:00Z"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let eff = EffectiveGatewayConfig::from_settings(&cfg, None).unwrap();
+        assert_eq!(eff.virtual_keys.len(), 1);
+        let vk = &eff.virtual_keys[0];
+        assert_eq!(vk.key, "scoped-key");
+        assert_eq!(vk.name, "Team");
+        assert_eq!(
+            vk.allowed_models,
+            vec!["free/*".to_string(), "test/ok".to_string()]
+        );
+        assert_eq!(vk.rpm, Some(5));
+        assert_eq!(vk.tpm, Some(1000));
+        assert!(vk.expires_at.is_some());
+        assert!(vk.allows_model("free/auto"));
+        assert!(vk.allows_model("free/groq"));
+        assert!(vk.allows_model("test/ok"));
+        assert!(!vk.allows_model("test/other"));
+        assert!(!vk.allows_model("free"));
+    }
+
+    #[test]
+    fn empty_allowlist_allows_every_model() {
+        let cfg: GatewayConfig =
+            serde_json::from_str(r#"{"virtualKeys": [{"key": "scoped-key"}]}"#).unwrap();
+        let eff = EffectiveGatewayConfig::from_settings(&cfg, None).unwrap();
+        assert!(eff.virtual_keys[0].allows_model("anything/model"));
+    }
+
+    #[test]
+    fn rejects_invalid_virtual_keys() {
+        for (json, want) in [
+            (r#"{"virtualKeys": [{"key": "  "}]}"#, "must not be empty"),
+            (
+                r#"{"virtualKeys": [{"key": "k", "rpm": 0}]}"#,
+                "rpm must be greater than 0",
+            ),
+            (
+                r#"{"virtualKeys": [{"key": "k", "tpm": 0}]}"#,
+                "tpm must be greater than 0",
+            ),
+            (
+                r#"{"virtualKeys": [{"key": "k", "allowedModels": [" "]}]}"#,
+                "must not contain empty entries",
+            ),
+            (
+                r#"{"virtualKeys": [{"key": "k", "expiresAt": "tomorrow"}]}"#,
+                "invalid expiresAt",
+            ),
+            (
+                r#"{"virtualKeys": [{"key": "k"}, {"key": "k"}]}"#,
+                "duplicates an earlier virtual key",
+            ),
+        ] {
+            let cfg: GatewayConfig = serde_json::from_str(json).unwrap();
+            let err = EffectiveGatewayConfig::from_settings(&cfg, None)
+                .expect_err("invalid virtual key must fail");
+            assert!(err.contains(want), "expected '{want}' in '{err}'");
+        }
+    }
+
+    #[test]
+    fn rejects_virtual_key_duplicating_an_allowed_key() {
+        let cfg: GatewayConfig = serde_json::from_str(
+            r#"{"allowed_keys": ["shared"], "virtualKeys": [{"key": "shared"}]}"#,
+        )
+        .unwrap();
+        let err = EffectiveGatewayConfig::from_settings(&cfg, None)
+            .expect_err("duplicate between allowed and virtual keys must fail");
+        assert!(err.contains("duplicates an unrestricted gateway key"));
     }
 }

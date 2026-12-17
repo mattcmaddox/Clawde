@@ -116,9 +116,50 @@ Accepted keys come from:
 1. `CLAWDE_GATEWAY_KEY` env var
 2. `--key <KEY>` CLI flag
 3. `gateway.allowedKeys` in `settings.json`
+4. `gateway.virtualKeys` in `settings.json` — scoped keys (see below)
 
 Keys are compared in constant time. Unknown keys are rejected before any
 rate-limit state is allocated.
+
+### Scoped virtual keys
+
+`gateway.virtualKeys` defines restricted bearer keys for shared use:
+
+```json
+{
+  "gateway": {
+    "virtualKeys": [
+      {
+        "key": "team-key-1",
+        "name": "team",
+        "allowedModels": ["free/*", "anthropic/claude-haiku-4-5"],
+        "rpm": 20,
+        "tpm": 20000,
+        "expiresAt": "2027-01-01T00:00:00Z"
+      }
+    ]
+  }
+}
+```
+
+- `allowedModels` — model patterns the key may call. Omit it or leave it
+  empty to allow every model. A trailing `*` matches a prefix; other entries
+  must match the requested `model` string exactly. A request for a disallowed
+  model fails with `403 permission_error` before rate-limit accounting or
+  provider dispatch.
+- `rpm` / `tpm` — per-key caps that override `gateway.rpm` / `gateway.tpm`.
+  Missing values inherit the gateway defaults.
+- `expiresAt` — optional RFC 3339 expiry. Expired keys fail with
+  `401 authentication_error`.
+- Scoped keys are inference-only: `GET /status` and `GET /metrics` require an
+  unrestricted key and return `403 permission_error` for virtual keys.
+- `GET /v1/models` lists only models the key may call; `GET /v1/models/{id}`
+  hides disallowed models with `404`.
+
+Invalid entries fail startup: an empty key, a key that duplicates another
+virtual key or an unrestricted key, a zero cap, an empty allowlist entry, or
+an expiry that is not RFC 3339. Keys are stored in plaintext in local
+settings, the same as `allowedKeys`.
 
 ## Rate limiting
 
@@ -130,7 +171,8 @@ Per-key two-dimensional token buckets (hand-rolled):
 
 Exhausted budgets return `429 rate_limit_error` with `Retry-After` and
 `X-RateLimit-*` headers. Configure via `gateway.rpm` / `gateway.tpm` in
-`settings.json`.
+`settings.json`; a virtual key's `rpm` / `tpm` fields override those defaults
+for that key.
 
 ## Agent mode
 
@@ -354,6 +396,7 @@ All knobs live under `"gateway"` in `~/.clawde/settings.json`:
     "tlsCertPath": null,
     "tlsKeyPath": null,
     "allowedKeys": [],
+    "virtualKeys": [],
     "rpm": 60,
     "tpm": 100000,
     "maxInFlightPerUpstream": 8,
@@ -382,6 +425,7 @@ All knobs live under `"gateway"` in `~/.clawde/settings.json`:
 | `sessionCapacity` | `256` | Max retained response sessions (in-memory LRU) |
 | `sessionTtlSecs` | `3600` | Session TTL (seconds) |
 | `routingEventsPath` | `null` | Optional JSONL routing event log path (no prompts or keys) |
+| `virtualKeys` | `[]` | Scoped bearer keys with model allowlists, per-key RPM/TPM caps and expiry |
 
 An invalid `permissionMode` fails at startup rather than silently defaulting.
 
@@ -408,6 +452,7 @@ All failures return the OpenAI error envelope:
 | `previous_response_id` evicted/expired | 400 | `previous_response_not_found` |
 | Context overflow after compaction | 400 | `invalid_request_error` |
 | Model not found | 404 | `model_not_found` |
+| Disallowed model or admin endpoint for a virtual key | 403 | `permission_error` |
 | Upstream 5xx / stream error | 502 | `api_error` |
 | Chain exhausted | 503 | `service_unavailable` |
 | Cancelled (shutdown/disconnect) | 503 | `service_unavailable` |

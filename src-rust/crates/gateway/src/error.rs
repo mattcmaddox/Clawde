@@ -55,6 +55,11 @@ impl GatewayError {
         Self::new(StatusCode::UNAUTHORIZED, "authentication_error", message)
     }
 
+    /// `403 permission_error` — the key lacks access to this model or endpoint.
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "permission_error", message)
+    }
+
     /// `429 rate_limit_error` — RPM/TPM budget exhausted.
     pub fn rate_limited(message: impl Into<String>, retry_after_secs: u64) -> Self {
         Self {

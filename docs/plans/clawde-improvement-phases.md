@@ -220,9 +220,20 @@ Audit fixes (landed):
 - Free usage ledger recording now holds the cross-process file lock across the
   read-modify-write, so concurrent processes cannot lose an update.
 
-Next items:
+Fifth slice (landed):
 
-1. Scoped virtual keys with rolling request/token caps and model allowlists.
+- Scoped gateway virtual keys in `gateway.virtualKeys`: each key has an
+  optional `name`, an `allowedModels` allowlist (empty allows all; a trailing
+  `*` matches a prefix), optional per-key `rpm` / `tpm` caps that override the
+  gateway defaults (same token buckets: estimate reserved up front, actual
+  usage reconciled on completion), and an optional RFC 3339 `expiresAt`.
+  Disallowed models return 403 `permission_error` before rate-limit accounting
+  or provider dispatch; expired keys return 401. Scoped keys cannot read
+  `/status` or `/metrics`, and `/v1/models` / `/v1/models/{id}` hide models
+  outside their allowlist. Invalid entries fail startup, and a virtual key
+  cannot duplicate an unrestricted key.
+
+All Phase 4 items from this plan are landed.
 
 ## Phase 5 — Donor merges from OpenCodeRust and IronCode
 

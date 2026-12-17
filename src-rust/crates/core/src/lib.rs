@@ -125,9 +125,9 @@ pub use config::{
     set_ollama_network_blocked, spawn_ollama_preload_for_config, spawn_ollama_unload,
     spawn_ollama_unload_for_config, strip_jsonc_comments, substitute_env_vars, AcpServerConfig,
     AgentDefinition, BudgetSplitPolicy, CommandTemplate, Config, FormatterConfig, GatewayConfig,
-    ManagedAgentConfig, ManagedAgentPreset, McpServerConfig, McpServerOrigin, OllamaLoadedModel,
-    OllamaMode, OllamaStatus, OutputFormat, PermissionMode, ProviderConfig, Settings, SkillsConfig,
-    Theme, VerifyConfig, VerifySandbox,
+    GatewayVirtualKey, ManagedAgentConfig, ManagedAgentPreset, McpServerConfig, McpServerOrigin,
+    OllamaLoadedModel, OllamaMode, OllamaStatus, OutputFormat, PermissionMode, ProviderConfig,
+    Settings, SkillsConfig, Theme, VerifyConfig, VerifySandbox,
 };
 pub use error::{ClaudeError, Result};
 pub use import_config::{
@@ -3012,8 +3012,22 @@ pub mod config {
         )]
         pub tls_key_path: Option<String>,
         /// Bearer keys accepted by the gateway (from settings or env).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(
+            default,
+            rename = "allowedKeys",
+            alias = "allowed_keys",
+            skip_serializing_if = "Vec::is_empty"
+        )]
         pub allowed_keys: Vec<String>,
+        /// Scoped virtual keys: model allowlists, per-key RPM/TPM caps and
+        /// optional expiry. Empty allowlist means every model.
+        #[serde(
+            default,
+            rename = "virtualKeys",
+            alias = "virtual_keys",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        pub virtual_keys: Vec<GatewayVirtualKey>,
         /// Max requests per minute per key.
         #[serde(default = "default_gateway_rpm")]
         pub rpm: u32,
@@ -3021,16 +3035,32 @@ pub mod config {
         #[serde(default = "default_gateway_tpm")]
         pub tpm: u32,
         /// Max concurrent requests per upstream.
-        #[serde(default = "default_gateway_max_in_flight")]
+        #[serde(
+            default = "default_gateway_max_in_flight",
+            rename = "maxInFlightPerUpstream",
+            alias = "max_in_flight_per_upstream"
+        )]
         pub max_in_flight_per_upstream: usize,
         /// Per-request timeout in seconds.
-        #[serde(default = "default_gateway_request_timeout_secs")]
+        #[serde(
+            default = "default_gateway_request_timeout_secs",
+            rename = "requestTimeoutSecs",
+            alias = "request_timeout_secs"
+        )]
         pub request_timeout_secs: u64,
         /// Discovery refresh interval in seconds (default 6 h).
-        #[serde(default = "default_gateway_discovery_refresh_secs")]
+        #[serde(
+            default = "default_gateway_discovery_refresh_secs",
+            rename = "discoveryRefreshSecs",
+            alias = "discovery_refresh_secs"
+        )]
         pub discovery_refresh_secs: u64,
         /// Grace period for draining active streams on shutdown.
-        #[serde(default = "default_gateway_shutdown_grace_secs")]
+        #[serde(
+            default = "default_gateway_shutdown_grace_secs",
+            rename = "shutdownGraceSecs",
+            alias = "shutdown_grace_secs"
+        )]
         pub shutdown_grace_secs: u64,
         /// Enable server-side agent loop (tool execution) even when the client
         /// doesn't send `max_tool_calls`. The per-request loop cap still applies.
@@ -3087,6 +3117,41 @@ pub mod config {
         pub routing_events_path: Option<String>,
     }
 
+    /// One scoped gateway bearer key.
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    pub struct GatewayVirtualKey {
+        /// Bearer token value.
+        #[serde(default)]
+        pub key: String,
+        /// Optional human-readable label.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub name: String,
+        /// Model patterns this key may call. Empty allows every model; a
+        /// trailing `*` matches a prefix (for example `free/*`).
+        #[serde(
+            default,
+            rename = "allowedModels",
+            alias = "allowed_models",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        pub allowed_models: Vec<String>,
+        /// Per-key request cap per minute; `None` uses `rpm`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub rpm: Option<u32>,
+        /// Per-key token cap per minute; `None` uses `tpm`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tpm: Option<u32>,
+        /// Optional expiry timestamp (RFC 3339, for example
+        /// `2027-01-01T00:00:00Z`). Expired keys get 401.
+        #[serde(
+            default,
+            rename = "expiresAt",
+            alias = "expires_at",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub expires_at: Option<String>,
+    }
+
     fn default_gateway_listen() -> String {
         "127.0.0.1:8787".to_string()
     }
@@ -3140,6 +3205,7 @@ pub mod config {
                 tls_cert_path: None,
                 tls_key_path: None,
                 allowed_keys: Vec::new(),
+                virtual_keys: Vec::new(),
                 rpm: default_gateway_rpm(),
                 tpm: default_gateway_tpm(),
                 max_in_flight_per_upstream: default_gateway_max_in_flight(),

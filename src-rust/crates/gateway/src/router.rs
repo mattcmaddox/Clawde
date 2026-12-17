@@ -19,8 +19,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{run_agent_loop, AgentConfig, AgentFailure, AgentOutcome, LoopEvent};
-use crate::auth::{validate_bearer, RateLimiter};
-use crate::config::EffectiveGatewayConfig;
+use crate::auth::{authenticate_bearer, RateLimiter};
+use crate::config::{EffectiveGatewayConfig, EffectiveVirtualKey};
 use crate::context::OverflowCompactor;
 use crate::error::{map_agent_failure, map_provider_error, GatewayError};
 use crate::metrics::{GatewayMetrics, RoutingEvent, RoutingEventLog};
@@ -496,13 +496,76 @@ fn estimate_tokens(body: &Value) -> u64 {
 // Handlers
 // ---------------------------------------------------------------------------
 
-/// Extract the bearer key from headers, or return a 401 response.
-fn auth_key(headers: &HeaderMap, allowed: &[String]) -> Result<String, GatewayError> {
+/// Authenticated bearer token plus the virtual-key scope that matched it.
+struct AuthKey<'a> {
+    token: String,
+    virtual_key: Option<&'a EffectiveVirtualKey>,
+}
+
+impl AuthKey<'_> {
+    /// Whether this key may call `model`. Unrestricted keys and virtual keys
+    /// with an empty allowlist accept every model; allowlist entries support
+    /// a trailing `*` prefix wildcard.
+    fn allows_model(&self, model: &str) -> bool {
+        match self.virtual_key {
+            Some(vk) => vk.allows_model(model),
+            None => true,
+        }
+    }
+
+    /// Whether this key is unrestricted. Virtual keys are inference-only and
+    /// cannot read admin endpoints.
+    fn is_full(&self) -> bool {
+        self.virtual_key.is_none()
+    }
+
+    /// Effective RPM/TPM caps for this key: per-key overrides or gateway
+    /// defaults.
+    fn rate_limits(&self, config: &EffectiveGatewayConfig) -> (u32, u32) {
+        match self.virtual_key {
+            Some(vk) => (vk.rpm.unwrap_or(config.rpm), vk.tpm.unwrap_or(config.tpm)),
+            None => (config.rpm, config.tpm),
+        }
+    }
+}
+
+/// Authenticate the bearer key and resolve its scope. Expired virtual keys
+/// fail with 401 before any rate-limit state or provider work.
+fn auth_key<'a>(
+    headers: &HeaderMap,
+    config: &'a EffectiveGatewayConfig,
+) -> Result<AuthKey<'a>, GatewayError> {
     let header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    validate_bearer(header, allowed)
-        .ok_or_else(|| GatewayError::unauthorized("Missing or invalid bearer key"))
+    let auth = authenticate_bearer(header, &config.allowed_keys, &config.virtual_keys).ok_or_else(
+        || {
+            GatewayError::unauthorized(
+                "Missing or invalid bearer key. Set Authorization: Bearer <key>.",
+            )
+        },
+    )?;
+    let virtual_key = match auth.virtual_key_index {
+        Some(index) => Some(
+            config
+                .virtual_keys
+                .get(index)
+                .ok_or_else(|| GatewayError::unauthorized("Missing or invalid bearer key"))?,
+        ),
+        None => None,
+    };
+    if let Some(vk) = virtual_key {
+        if vk
+            .expires_at
+            .is_some_and(|expiry| chrono::Utc::now() >= expiry)
+        {
+            return Err(GatewayError::unauthorized("Gateway key expired"));
+        }
+    }
+    Ok(AuthKey {
+        token: auth.token,
+        virtual_key,
+    })
 }
 
 /// `POST /v1/chat/completions` — non-streaming and streaming.
@@ -511,14 +574,9 @@ async fn chat_completions(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let key = match auth_key(&headers, &state.config.allowed_keys) {
+    let auth = match auth_key(&headers, &state.config) {
         Ok(k) => k,
-        Err(_) => {
-            return GatewayError::unauthorized(
-                "Missing or invalid bearer key. Set Authorization: Bearer <key>.",
-            )
-            .into_response()
-        }
+        Err(e) => return e.into_response(),
     };
 
     if state.draining.load(Ordering::Relaxed) {
@@ -541,9 +599,20 @@ async fn chat_completions(
         Err(e) => return e.into_response(),
     };
 
-    // Rate limit (RPM + TPM estimate).
+    let model = &parsed.provider_request.model;
+    if !auth.allows_model(model) {
+        return GatewayError::forbidden(format!("Key is not allowed to use model '{model}'"))
+            .into_response();
+    }
+
+    // Rate limit (RPM + TPM estimate), using the key's caps when configured.
     let tokens_estimate = estimate_tokens(&body);
-    match state.limiter.check(&key, tokens_estimate) {
+    let (rpm_limit, tpm_limit) = auth.rate_limits(&state.config);
+    let key = auth.token;
+    match state
+        .limiter
+        .check_with_limits(&key, tokens_estimate, rpm_limit, tpm_limit)
+    {
         crate::auth::RateLimitOutcome::Allowed => {}
         crate::auth::RateLimitOutcome::RpmExhausted(secs) => {
             return GatewayError::rate_limited("Rate limit exceeded (requests/min)", secs)
@@ -657,14 +726,9 @@ async fn responses(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let key = match auth_key(&headers, &state.config.allowed_keys) {
+    let auth = match auth_key(&headers, &state.config) {
         Ok(k) => k,
-        Err(_) => {
-            return GatewayError::unauthorized(
-                "Missing or invalid bearer key. Set Authorization: Bearer <key>.",
-            )
-            .into_response()
-        }
+        Err(e) => return e.into_response(),
     };
 
     if state.draining.load(Ordering::Relaxed) {
@@ -686,8 +750,19 @@ async fn responses(
         Err(e) => return e.into_response(),
     };
 
+    let model = &parsed.provider_request.model;
+    if !auth.allows_model(model) {
+        return GatewayError::forbidden(format!("Key is not allowed to use model '{model}'"))
+            .into_response();
+    }
+
     let tokens_estimate = estimate_tokens(&body);
-    match state.limiter.check(&key, tokens_estimate) {
+    let (rpm_limit, tpm_limit) = auth.rate_limits(&state.config);
+    let key = auth.token;
+    match state
+        .limiter
+        .check_with_limits(&key, tokens_estimate, rpm_limit, tpm_limit)
+    {
         crate::auth::RateLimitOutcome::Allowed => {}
         crate::auth::RateLimitOutcome::RpmExhausted(secs) => {
             return GatewayError::rate_limited("Rate limit exceeded (requests/min)", secs)
@@ -1243,29 +1318,40 @@ async fn provider_call_with_timeout<T>(
 
 /// `GET /v1/models` — synthetic free-catalog entries + registered providers.
 async fn list_models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    if auth_key(&headers, &state.config.allowed_keys).is_err() {
-        return GatewayError::unauthorized("Missing or invalid bearer key").into_response();
-    }
+    let auth = match auth_key(&headers, &state.config) {
+        Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
 
     let mut data: Vec<Value> = Vec::new();
     for upstream in clawde_api::FREE_CATALOG {
+        let id = format!("free/{}", upstream.id);
+        if !auth.allows_model(&id) {
+            continue;
+        }
         data.push(json!({
-            "id": format!("free/{}", upstream.id),
+            "id": id,
             "object": "model",
             "created": 0,
             "owned_by": upstream.title,
         }));
     }
-    data.push(json!({
-        "id": "free/auto",
-        "object": "model",
-        "created": 0,
-        "owned_by": "clawde-free",
-    }));
+    if auth.allows_model("free/auto") {
+        data.push(json!({
+            "id": "free/auto",
+            "object": "model",
+            "created": 0,
+            "owned_by": "clawde-free",
+        }));
+    }
     for id in state.registry.provider_ids() {
+        let id_text = id.to_string();
+        if !auth.allows_model(&id_text) {
+            continue;
+        }
         if let Some(p) = state.registry.get(id) {
             data.push(json!({
-                "id": id.to_string(),
+                "id": id_text,
                 "object": "model",
                 "created": 0,
                 "owned_by": p.name(),
@@ -1281,9 +1367,10 @@ async fn get_model(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if auth_key(&headers, &state.config.allowed_keys).is_err() {
-        return GatewayError::unauthorized("Missing or invalid bearer key").into_response();
-    }
+    let auth = match auth_key(&headers, &state.config) {
+        Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
     let known = id == "free/auto"
         || clawde_api::FREE_CATALOG
             .iter()
@@ -1292,7 +1379,7 @@ async fn get_model(
             .registry
             .get(&clawde_core::ProviderId::from(id.as_str()))
             .is_some();
-    if !known {
+    if !known || !auth.allows_model(&id) {
         return GatewayError::model_not_found(format!("Model '{id}' not found")).into_response();
     }
     axum::Json(json!({
@@ -1318,8 +1405,13 @@ async fn healthz(State(state): State<GatewayState>) -> Response {
 
 /// `GET /status` — key-ring/cooldown/readiness surface (auth-gated).
 async fn status(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    if auth_key(&headers, &state.config.allowed_keys).is_err() {
-        return GatewayError::unauthorized("Missing or invalid bearer key").into_response();
+    let auth = match auth_key(&headers, &state.config) {
+        Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.is_full() {
+        return GatewayError::forbidden("Endpoint requires an unrestricted gateway key")
+            .into_response();
     }
     axum::Json(status_payload(
         &state.registry,
@@ -1330,8 +1422,13 @@ async fn status(State(state): State<GatewayState>, headers: HeaderMap) -> Respon
 
 /// `GET /metrics` — Prometheus text exposition (auth-gated).
 async fn metrics(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    if auth_key(&headers, &state.config.allowed_keys).is_err() {
-        return GatewayError::unauthorized("Missing or invalid bearer key").into_response();
+    let auth = match auth_key(&headers, &state.config) {
+        Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.is_full() {
+        return GatewayError::forbidden("Endpoint requires an unrestricted gateway key")
+            .into_response();
     }
     let body = state.metrics.render_prometheus(
         &state.registry,
