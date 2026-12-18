@@ -84,14 +84,19 @@ latency, TTFT, and stable task preference order.
 4xx also falls through: the classifier cannot distinguish a provider-specific
 rejection from a genuinely bad request, so the next upstream is tried and the
 last error surfaces if the request really is bad. Within a stream (`RetryingFreeStream`,
-`impls.rs:852+`), errors re-dispatch via `start_next_plan_entry`; empty
+`impls.rs`), errors re-dispatch via `start_next_plan_entry`; empty
 completions (HTTP 200 + zero content) route through `advance_after_empty`
-(`impls.rs:1078-1090`), which logs a placeholder notice as a `TextDelta`
-(`impls.rs:1356-1363`).
+(`impls.rs`), which moves to the next entry without writing anything into the
+assistant text — the switch is announced out-of-band as
+`StreamEvent::ProviderAttribution`.
 
 A parallel first-byte watchdog (§6.5) fires at `first_byte_timeout_secs` on
-auto routes: it launches a *second concurrent* request on the next non-cooled
-plan entry (`impls.rs:1164-1256`) and switches to whichever returns first.
+auto routes when that timeout is non-zero (the default is `0`, so the watchdog
+is off unless opted in): it launches a *second concurrent* request on the next
+non-cooled plan entry and switches to whichever returns first. The hedge slot
+in `provider-cooldown-profiles.json` is likewise disabled by default; a hedge
+that wins records the primary as failed and replaces its stream with the
+hedge's, while `cancel_hedge()` aborts an in-flight hedge when the primary wins.
 
 A rate limit (429) **fails over before it waits**: while another plan entry is
 dispatchable, the throttled upstream is abandoned immediately so a healthy
@@ -233,11 +238,18 @@ Cloudflare neurons/day remain neutral until authoritative response metadata is
 available. The estimate is a soft ordering signal, not a hard eligibility gate,
 so stale local state cannot strand a provider permanently.
 
-### F2. Mid-stream failure duplicates output (HIGH)
-Events are forwarded as produced (`impls.rs:1312`). Any failure after the
-first token re-dispatches the full request, so the user sees partial text
-then the same answer again. This is the streaming-failover hard case the
-entire industry calls unsolved (`section 3.2`).
+### F2. Mid-stream failure duplicates output (RESOLVED 2026-12-18)
+Events were forwarded as produced. Any failure after the first token
+re-dispatched the full request, so the user saw partial text then the same
+answer again. This is the streaming-failover hard case the entire industry
+calls unsolved (`section 3.2`).
+
+**Update 2026-12-18:** fixed — `RetryingFreeStream` now continues the response
+instead of replaying it (see §2.2). The committed pure-text partial is appended
+as an assistant turn plus a continuation instruction on the next attempt, with
+`duplicate_check_prefix` suppressing a repeated prefix; a held tool block is
+dropped so a half-written call is never executed, and when no continuation is
+possible the error surfaces without re-issuing the request.
 
 ### F3. Success-rate ordering self-reinforces and outranks quality (RESOLVED 2026-12-18)
 `MIN_SUCCESS_RATE_SAMPLES = 3` (`impls.rs`) was low, the rate was not
@@ -247,11 +259,14 @@ and success-rate ordering is gated by `ROUTING_CONFIDENCE_THRESHOLD` (5
 effective dispatches); below the gate the deterministic latency/TTFT/task
 preference order applies. The routing dialog uses the same gate.
 
-### F4. §6.5 parallel probe double-spends quota (MEDIUM)
-Fires on every slow auto-route first byte (`impls.rs:1164-1256`), launching a
-second concurrent request on another upstream. Two providers bill for one
-answer; the loser is discarded (and its stream is not proactively cancelled),
-so partial generations may still bill. The research consensus is to fire a
+### F4. §6.5 parallel probe double-spends quota (RESOLVED — opt-in)
+The watchdog used to fire on every slow auto-route first byte, launching a
+second concurrent request on another upstream and discarding the loser without
+cancelling it. `first_byte_timeout_secs` now defaults to `0`, so the watchdog
+is off unless opted in, and the hedge profile is disabled by default. When a
+hedge wins, `cancel_primary()` records the primary as failed and the hedge
+stream replaces it (the old stream is dropped); `cancel_hedge()` aborts an
+in-flight hedge when the primary wins. The research consensus remains: fire a
 hedge only near p95 and cancel the loser.
 
 ### F5. Context overflow hard-fails instead of falling through (MEDIUM/LOW)
@@ -266,20 +281,35 @@ for genuinely malformed requests; it is wrong for context-length overflows.
 this finding is closed — an overflow (and every other request rejection) falls
 through to the next upstream.
 
-### F6. Empty-completion notice pollutes output/history (LOW)
-"(no response from X — retrying…)" is emitted as a `TextDelta`
-(`impls.rs:1356-1363`) — real assistant text that lands in the visible stream
-and can enter the conversation history seen by the next turn.
+### F6. Empty-completion notice pollutes output/history (RESOLVED 2026-12-18)
+The old "(no response from X — retrying…)" notice was emitted as a `TextDelta`,
+so it landed in the visible stream and could enter conversation history.
+
+**Update 2026-12-18:** fixed — empty completions now advance via
+`advance_after_empty` with no assistant-text write; the provider change is
+announced out-of-band as `StreamEvent::ProviderAttribution` (and continuation
+as `StreamEvent::UpstreamContinuation`). The query loop placeholder path is
+filtered by the CLI so no synthetic retry text reaches the transcript.
 
 ### F7. Pinned requests silently change model mid-flight (LOW)
 Once the pinned upstream dies, the remainder of the plan is *other* upstreams'
-default models (`impls.rs:466-507`). "Something answered" is not "the selected
-model answered". Becomes user-surprising for expensive pins.
+default models (`impls.rs`). "Something answered" is not "the selected model
+answered". Becomes user-surprising for expensive pins.
 
-### F8. Telemetry persisted indefinitely (LOW)
-Success-rate + latency snapshots persist under
+**Update 2026-12-18:** a pinned request still falls back to the rest of the
+chain by design, but the switch is no longer silent: the next attempt sets
+`pending_attribution`, so the stream re-emits `StreamEvent::ProviderAttribution`
+with the actual upstream and model. Strict single-model routing exists for
+tool-model and gateway requests through `request.strict_route` (`Route::Strict`).
+
+### F8. Telemetry persisted indefinitely (RESOLVED 2026-12-18)
+Success-rate + latency snapshots persisted under
 `~/.clawde/telemetry-state` without a documented purge, retention, or
 opt-out for the routing history.
+
+**Update 2026-12-18:** fixed — snapshots older than `TELEMETRY_MAX_AGE_SECS`
+(30 days, `free/mod.rs`) are pruned on load, and reliability counters decay
+with a 7-day half-life (see F3).
 
 ---
 
@@ -593,8 +623,11 @@ Two conclusions:
    the thing to check next, and it is the highest-value part of the auto-mode
    work.
 
-Separately, the catalog default `deepseek/deepseek-v4-flash` is unhealthy: it
-returns `500 empty response content`, so it authenticates but produces nothing.
+Separately, the catalog default at the time, `deepseek/deepseek-v4-flash`, was
+unhealthy: it returned `500 empty response content`, so it authenticated but
+produced nothing. (Re-probed 2026-10-21: the default is now
+`cline-free/minimax-m3.1-flash`; see the comment on the `cline` entry in
+`free/catalog.rs`.)
 
 ### Two concrete bugs this exposes in Clawde's handling
 
@@ -638,6 +671,15 @@ This is the "model-dependent quota" case from the top of this section, and the
 Neither bug is fixed here. Bug 1 is a small, well-scoped change to
 `parse_error_response` plus the cooldown path. Bug 2 is one JSON field, gated on
 the same verification as the other `limit_scope` entries.
+
+**Update 2026-12-18:** both bugs are fixed. `error_handling.rs` extracts the
+body reset time into `retry_after` on the `RateLimited` variant, and
+`openai_compat.rs` no longer overwrites a body-parsed hint with `None` when the
+response carries no `Retry-After` header (fixed 2026-12-18; covered by
+`streaming_body_parsed_retry_hint_survives_without_a_retry_after_header` and
+`non_streaming_body_parsed_retry_hint_survives_without_a_retry_after_header` in
+`crates/api/tests/free_recovery.rs`). `cline` carries
+`"limit_scope": "per-model"` in `provider-cooldown-profiles.json`.
 
 ---
 

@@ -4168,7 +4168,12 @@ pub mod config {
         /// flagged for backup (see [`Self::backup_corrupt_if_needed`]) and
         /// defaults are used, with the failure surfaced via [`Self::load_error`].
         fn from_parsed(path: &std::path::Path, content: &str) -> Self {
-            match serde_json::from_str::<Settings>(content) {
+            // The documented format accepts JSONC comments (docs/configuration.md),
+            // so strip them before the strict JSON parse just like the project
+            // loaders do. Without this a commented file loaded as corrupt and the
+            // next save replaced the user's settings with defaults.
+            let stripped = strip_jsonc_comments(content);
+            match serde_json::from_str::<Settings>(&stripped) {
                 Ok(s) => s,
                 Err(e) => {
                     let mut s = Self::default();
@@ -4196,7 +4201,7 @@ pub mod config {
                 return true;
             }
             let still_corrupt = std::fs::read_to_string(path)
-                .map(|s| serde_json::from_str::<Settings>(&s).is_err())
+                .map(|s| serde_json::from_str::<Settings>(&strip_jsonc_comments(&s)).is_err())
                 .unwrap_or(true);
             if still_corrupt {
                 let stamp = std::time::SystemTime::now()
@@ -4726,21 +4731,23 @@ pub mod config {
         let mut result = String::with_capacity(input.len());
         let mut chars = input.chars().peekable();
         let mut in_string = false;
-        let mut prev_char = '\0';
+        let mut escaped = false;
 
         while let Some(ch) = chars.next() {
             if in_string {
-                if ch == '"' && prev_char != '\\' {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
                     in_string = false;
                 }
                 result.push(ch);
-                prev_char = ch;
                 continue;
             }
             if ch == '"' {
                 in_string = true;
                 result.push(ch);
-                prev_char = ch;
                 continue;
             }
             if ch == '/' {
@@ -4770,11 +4777,9 @@ pub mod config {
                     }
                     _ => result.push(ch),
                 }
-                prev_char = '\0';
                 continue;
             }
             result.push(ch);
-            prev_char = ch;
         }
         result
     }
@@ -10948,6 +10953,57 @@ mod tests {
             assert!(settings.load_error.is_none());
             assert!(settings.auto_compact);
         });
+    }
+
+    #[test]
+    fn settings_jsonc_global_file_loads_without_error() {
+        with_settings_home(|| {
+            let path = crate::config::Settings::global_settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                "{\n  // comment\n  \"autoCompact\": true\n  /* block */\n}\n",
+            )
+            .unwrap();
+
+            let settings = crate::config::Settings::load_sync().unwrap();
+            assert!(
+                settings.load_error.is_none(),
+                "JSONC comments are documented for settings.json and must not be reported as corrupt: {:?}",
+                settings.load_error
+            );
+            assert!(settings.auto_compact);
+
+            // Saving must not back up or replace a JSONC file that parsed cleanly.
+            settings.save_sync().unwrap();
+            let backups = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")
+                })
+                .count();
+            assert_eq!(backups, 0, "a valid JSONC file must not be flagged corrupt");
+        });
+    }
+
+    #[test]
+    fn strip_jsonc_comments_handles_escaped_quotes_and_trailing_backslashes() {
+        let input = r#"{
+  // line comment
+  "path": "C:\\dir\\",
+  /* block comment */
+  "url": "https://example.com//kept",
+  "quoted": "a\"b"
+}"#;
+        let stripped = crate::config::strip_jsonc_comments(input);
+        let value: serde_json::Value =
+            serde_json::from_str(&stripped).expect("stripped JSONC must parse as JSON");
+        assert_eq!(value["path"], r#"C:\dir\"#);
+        assert_eq!(value["url"], "https://example.com//kept");
+        assert_eq!(value["quoted"], "a\"b");
     }
 
     #[test]

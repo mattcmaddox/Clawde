@@ -818,6 +818,64 @@ async fn quota_response_with_retry_after_classifies_and_carries_the_hint() {
     }
 }
 
+/// The Cline daily-cap shape: the reset time exists only in the prose body and
+/// the response carries no `Retry-After` header. The body-parsed hint must
+/// survive classification; an absent header must never overwrite it with
+/// `None` (which collapses the cooldown to the flat 60s default).
+const CLINE_CAP_BODY: &str = r#"{"error":{"code":"INFERENCE_CAP_ERROR","message":"Error 429: Daily free limit reached on model deepseek/deepseek-v4.1-flash. Try again in 20h 54m"}}"#;
+
+#[tokio::test]
+async fn streaming_body_parsed_retry_hint_survives_without_a_retry_after_header() {
+    let server = MockServer::new(vec![ScriptedResponse::Quota {
+        status: 429,
+        retry_after_secs: None,
+        body: CLINE_CAP_BODY.to_string(),
+    }]);
+    let provider = mock_provider(&server);
+
+    let error = match provider.create_message_stream(request()).await {
+        Ok(stream) => collect(stream).await.1,
+        Err(error) => Some(error),
+    };
+
+    match error {
+        Some(ProviderError::RateLimited { retry_after, .. }) => {
+            let secs = retry_after.expect("body reset time must survive without a header");
+            assert!(
+                (70_000..=73_000).contains(&secs),
+                "expected ~20h (72_000s), got {secs}s"
+            );
+        }
+        other => panic!("expected RateLimited carrying the body hint, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_streaming_body_parsed_retry_hint_survives_without_a_retry_after_header() {
+    let server = MockServer::new(vec![ScriptedResponse::Quota {
+        status: 429,
+        retry_after_secs: None,
+        body: CLINE_CAP_BODY.to_string(),
+    }]);
+    let provider = mock_provider(&server);
+
+    let error = match provider.create_message(request()).await {
+        Ok(_) => panic!("a 429 must not produce a response"),
+        Err(error) => error,
+    };
+
+    match error {
+        ProviderError::RateLimited { retry_after, .. } => {
+            let secs = retry_after.expect("body reset time must survive without a header");
+            assert!(
+                (70_000..=73_000).contains(&secs),
+                "expected ~20h (72_000s), got {secs}s"
+            );
+        }
+        other => panic!("expected RateLimited carrying the body hint, got {other:?}"),
+    }
+}
+
 /// A 402 quota rejection is the account-level shape and classifies as
 /// `QuotaExhausted` (the catalog's stated account-wide exhaustion signal).
 #[tokio::test]

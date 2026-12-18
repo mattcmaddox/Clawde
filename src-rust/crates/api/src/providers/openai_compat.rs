@@ -783,7 +783,11 @@ impl OpenAiCompatProvider {
                 ..
             } = &mut err
             {
-                *ra = retry_after_hint;
+                // A header hint wins, but an absent header must not erase the
+                // body-parsed reset time (e.g. Cline's "Try again in 20h 54m").
+                if retry_after_hint.is_some() {
+                    *ra = retry_after_hint;
+                }
             }
             return Err(err);
         }
@@ -995,7 +999,11 @@ impl OpenAiCompatProvider {
                 ..
             } = &mut err
             {
-                *ra = retry_after_hint;
+                // A header hint wins, but an absent header must not erase the
+                // body-parsed reset time (e.g. Cline's "Try again in 20h 54m").
+                if retry_after_hint.is_some() {
+                    *ra = retry_after_hint;
+                }
             }
             return Err(err);
         }
