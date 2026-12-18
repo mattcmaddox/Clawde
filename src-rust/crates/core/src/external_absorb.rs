@@ -187,7 +187,7 @@ fn absorb_paths(
     mut paths: Vec<(&'static str, std::path::PathBuf)>,
     cwd_canonical: &Path,
     state: &mut ExternalAbsorptionState,
-) -> (Vec<Message>, usize, usize) {
+) -> (Vec<Message>, usize, usize, Vec<&'static str>) {
     // Newest first so the cap deterministically keeps recent history. For a
     // directory source (a Freebuff chat dir) use the newest child mtime, which
     // reflects the actual capture time.
@@ -227,6 +227,7 @@ fn absorb_paths(
     // deliberately not re-imported. Surfaced so the caller can tell the user
     // "already imported" instead of leaving them to assume none was found.
     let mut already = 0usize;
+    let mut absorbed_sources: Vec<&'static str> = Vec::new();
     for (source, path) in paths {
         let key = path.to_string_lossy().to_string();
         // Fingerprint first: an unchanged source is skipped WITHOUT parsing.
@@ -286,6 +287,7 @@ fn absorb_paths(
             normalize_imported_boundaries(msgs)
         };
         absorbed.extend(msgs);
+        absorbed_sources.push(source);
         state.sessions.insert(key, AbsorbedEntry { fingerprint });
     }
     if truncated > 0 {
@@ -296,7 +298,7 @@ fn absorb_paths(
              recent turns were imported."
         );
     }
-    (absorbed, skipped, already)
+    (absorbed, skipped, already, absorbed_sources)
 }
 
 /// Wrap system-scoped host context so the combined history stays valid.
@@ -398,7 +400,8 @@ pub fn absorb_new_external_sessions_for(
 
     // Per-session boundary normalization happens inside absorb_paths, so that
     // system-scoped host context is exempt (see the call site there).
-    let (absorbed, skipped, already) = absorb_paths(paths, &cwd_canonical, &mut state);
+    let (absorbed, skipped, already, absorbed_sources) =
+        absorb_paths(paths, &cwd_canonical, &mut state);
 
     if !absorbed.is_empty() {
         // tracing (not eprintln!) so it is routed through the app's log/event
@@ -416,6 +419,8 @@ pub fn absorb_new_external_sessions_for(
         state,
         path: state_path,
         already_absorbed: already,
+        absorbed_sessions: absorbed_sources.len(),
+        absorbed_sources,
     };
     (absorbed, commit)
 }
@@ -429,6 +434,10 @@ pub struct AbsorbCommit {
     /// therefore skipped. Zero on a project's first import; non-zero on every
     /// later run, which is the signal that history exists but was not re-added.
     already_absorbed: usize,
+    /// External sessions newly absorbed into the pending message block.
+    absorbed_sessions: usize,
+    /// Source ids of the newly absorbed sessions, in absorption order.
+    absorbed_sources: Vec<&'static str>,
 }
 
 impl AbsorbCommit {
@@ -436,6 +445,16 @@ impl AbsorbCommit {
     /// already recorded for this project.
     pub fn already_absorbed(&self) -> usize {
         self.already_absorbed
+    }
+
+    /// How many external sessions were newly absorbed.
+    pub fn absorbed_sessions(&self) -> usize {
+        self.absorbed_sessions
+    }
+
+    /// Source ids for the newly absorbed sessions.
+    pub fn absorbed_sources(&self) -> &[&'static str] {
+        &self.absorbed_sources
     }
 
     /// Persist the updated absorption state. Call this AFTER the session
@@ -568,7 +587,7 @@ mod tests {
         let file = write_cline(dir.path(), "s.json", &cwd, 3);
         let mut state = ExternalAbsorptionState::default();
         let paths = vec![("cline", file.clone())];
-        let (absorbed, skipped, _) = absorb_paths(paths.clone(), &cwd, &mut state);
+        let (absorbed, skipped, _, _) = absorb_paths(paths.clone(), &cwd, &mut state);
         assert_eq!(
             absorbed.len(),
             2,
@@ -576,7 +595,7 @@ mod tests {
         );
         assert_eq!(skipped, 0);
         // Second run: unchanged fingerprint -> not re-absorbed (fingerprint-before-parse).
-        let (absorbed2, _, _) = absorb_paths(paths, &cwd, &mut state);
+        let (absorbed2, _, _, _) = absorb_paths(paths, &cwd, &mut state);
         assert_eq!(absorbed2.len(), 0, "unchanged session not re-absorbed");
     }
 
@@ -588,7 +607,7 @@ mod tests {
         let (_other, other) = canonical_scratch();
         let file = write_cline(dir.path(), "s.json", &other, 3);
         let mut state = ExternalAbsorptionState::default();
-        let (absorbed, _, _) = absorb_paths(vec![("cline", file)], &cwd, &mut state);
+        let (absorbed, _, _, _) = absorb_paths(vec![("cline", file)], &cwd, &mut state);
         assert_eq!(absorbed.len(), 0, "other-project session not absorbed");
         // But its fingerprint IS recorded so it is not re-parsed for this project.
         assert_eq!(state.sessions.len(), 1);
@@ -602,7 +621,7 @@ mod tests {
         let c = write_cline(dir.path(), "c.json", &cwd, 100);
         let mut state = ExternalAbsorptionState::default();
         let paths = vec![("cline", a), ("cline", b), ("cline", c)];
-        let (absorbed, skipped, _) = absorb_paths(paths, &cwd, &mut state);
+        let (absorbed, skipped, _, _) = absorb_paths(paths, &cwd, &mut state);
         assert_eq!(absorbed.len(), MAX_ABSORBED_MESSAGES, "capped");
         assert!(skipped >= 1, "at least one file skipped by the cap");
     }

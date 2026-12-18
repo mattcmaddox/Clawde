@@ -10,7 +10,9 @@ The essentials. Type `/command` at the prompt. For everything else, type `/help`
 |---------|--------------|
 | `clawde` | Start the interactive TUI (from any directory) |
 | `clawde -p "fix the bug in main.rs"` | One-shot headless query, prints result and exits |
-| `clawde --resume` | Resume your most recent session |
+| `clawde --resume` | Resume the most recent session in this project (use `--resume <id>` for any project) |
+| `clawde --continue` | Continue the most recent session in this project |
+| `clawde --all-projects --continue` | Continue the most recent session across all projects |
 | `/exit` or `/quit` | Quit Clawde |
 
 ## The 10 you'll use every day
@@ -20,7 +22,7 @@ The essentials. Type `/command` at the prompt. For everything else, type `/help`
 | `/help` | Show help |
 | `/model` | Change the AI model |
 | `/new` | Start a fresh session |
-| `/resume` | Resume a previous session |
+| `/resume` | Resume the most recent session in this project (or `/resume <id>` from any project) |
 | `/clear` | Clear the current conversation |
 | `/compact` | Free up context when it fills up |
 | `/commit` | Commit your current changes |
@@ -33,8 +35,8 @@ The essentials. Type `/command` at the prompt. For everything else, type `/help`
 | Command | What it does |
 |---------|--------------|
 | `/rename` | Rename the current session |
-| `/history` | Browse this project's sessions — title, age, opening keywords, middle-work keywords and inferred status per session; type to filter, `^F` status filter, `Enter` resume, `^D` delete, `^E` export, `^B` fork, `^T` retitle (lists them when headless) |
-| `/session` | Browse and manage all sessions |
+| `/history` | Browse this project's sessions — title, age, opening keywords, middle-work keywords and inferred status per session; type to filter, `Tab` Project / All projects scope, `^F` status filter, `Enter` resume, `^D` delete, `^E` export, `^B` fork, `^T` retitle (lists them when headless) |
+| `/session` | In the TUI: session browser (Project scope by default, `Tab` for All projects). Otherwise: `/session list [--all]`, `/session prune [--all] [days]`, `/session delete <id>` |
 | `/fork` | Fork the session into a new branch |
 
 ## Model & provider

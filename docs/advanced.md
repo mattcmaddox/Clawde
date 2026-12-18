@@ -184,16 +184,31 @@ Opens an interactive visualisation of which parts of the context are consuming t
 
 ## Session management
 
-Sessions are stored as JSONL files under `~/.clawde/projects/<base64url(project-root)>/<session-id>.jsonl`. Each line in the file is a JSON object representing a message or event in the conversation. The per-session metadata index lives at `~/.clawde/sessions/<id>.json`.
+Sessions are stored as JSONL transcripts under `~/.clawde/projects/<base64url(project-root)>/<session-id>.jsonl`. Each line is a JSON object representing a message or event in the conversation. The transcript is canonical for messages, the active branch, titles, synopsis, last prompt, and state events.
 
-The transcript directory is derived from the working directory at session start. Worktrees and path sanitisation mean the per-project folder name is a normalised representation of the absolute path.
+The per-session record at `~/.clawde/sessions/<id>.json` holds metadata only: model, effort, working directory, project root, tags, cost, tokens, and fork links. Older records that still hold messages migrate into their project transcript once at startup. The transcript directory is derived from the working directory's project root (the git root, or the working directory outside a repo).
+
+Resume uses the session's saved working directory when it exists, rebuilds startup context (git state and `AGENTS.md`) there, and keeps new messages in that project's transcript. If the saved directory is missing, resume keeps the current directory and shows a warning. Directory switches show `Resumed session from <saved path>. Working directory is <path>.` in the TUI and on stderr in headless mode. `/move` re-homes the transcript to the destination project bucket and refreshes the same project state.
+
+`/search` uses `~/.clawde/sessions.db`, a derived SQLite index. The store updates it on save, rename, and delete; lists and resume never read it. The two canonical stores are the per-project JSONL transcript and the metadata record; SQLite is search-only.
+
+### Scope
+
+No-ID resume and continue use the current project by default. `clawde --continue` and `clawde --resume` (no ID) pick the newest session in the current project. Add `--all-projects` to pick the newest session across every project. When the selected scope has no sessions, Clawde names the scope in a warning and starts a new session. Interactive and headless modes use the same rule.
+
+Bare `/resume` picks the newest session for the current project. An explicit `/resume <id>` works from any project. `/session list` lists the current project; `/session list --all` lists every project with each session's project path. `/session prune` removes old sessions in the current project; `/session prune --all` covers every project. Explicit `/session delete <id>` works from any project.
+
+The session browser (`/session`, `/resume`, `/history`) opens in Project scope and shows the scope and project path in its header. Press `Tab` to switch between Project and All projects. In All projects scope, each row shows its project path. The start screen names the project in its `Recent in <project>` header, shows `No saved sessions for this project yet.` when empty, and shows explicit `Start new session` and `Resume latest` actions when recents exist. Clawde never auto-resumes on startup.
+
+External session import stays pending until the first prompt; the transcript stays empty on the start screen. Clawde shows `Found <N> <source> session(s) for <project>. Added to your first message.` with a pointer to `/import-config`. If that project's history was already imported, it shows a muted already-imported line. Resume, `/clear`, and `/new` clear the notice and discard the pending import watermark.
 
 ### Commands
 
 | Command | Description |
 |---|---|
-| `/resume [id or search]` | Resume a previous session by ID or fuzzy search term. Alias: `/continue`. |
-| `/session` | Show the remote session URL and QR code (available in remote mode). |
+| `/resume [id]` | With no ID, resume the most recent session in the current project. An explicit ID works from any project. Alias: `/continue`. |
+| `/session [list [--all] \| delete <id> \| prune [--all] [days]]` | List or prune sessions for the current project, or use `--all` for every project. In the TUI, opens the interactive session browser. |
+| `/history [filter]` | Browse this project's sessions. In the browser, `Tab` switches Project / All projects scope. |
 | `/fork` | Fork the current session into a new branch with fresh UUIDs, preserving the full message history. |
 | `/rename <title>` | Rename the current session. Appends a custom-title entry to the JSONL file. |
 | `/export` | Export the current session transcript. |

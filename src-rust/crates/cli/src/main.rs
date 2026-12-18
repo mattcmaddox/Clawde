@@ -244,7 +244,8 @@ struct Cli {
     #[arg(long = "permission-mode", value_enum, default_value_t = CliPermissionMode::Default)]
     permission_mode: CliPermissionMode,
 
-    /// Resume a previous session by ID (omit ID to resume the most recent session)
+    /// Resume a previous session by ID (omit ID to resume the most recent
+    /// session in this project; use --all-projects to include every project)
     #[arg(long = "resume", num_args(0..=1), default_missing_value("__last__"))]
     resume: Option<String>,
 
@@ -360,9 +361,13 @@ struct Cli {
     #[arg(long = "thinking", value_name = "TOKENS")]
     thinking: Option<u32>,
 
-    /// Continue the most recent conversation
+    /// Continue the most recent conversation in this project (see --all-projects)
     #[arg(short = 'c', long = "continue", action = ArgAction::SetTrue)]
     continue_session: bool,
+
+    /// With no-ID --resume/--continue, include sessions from all projects
+    #[arg(long = "all-projects", action = ArgAction::SetTrue)]
+    all_projects: bool,
 
     /// Override system prompt from a file
     #[arg(long = "system-prompt-file")]
@@ -786,6 +791,313 @@ fn handle_exit_key(
         _ => false,
     }
 }
+
+/// Resolve the effective resume request from `--resume` and `-c`/`--continue`.
+/// An explicit `--resume` wins; `--continue` is shorthand for "most recent".
+fn effective_resume_request(resume: Option<String>, continue_session: bool) -> Option<String> {
+    resume.or_else(|| continue_session.then(|| "__last__".to_string()))
+}
+
+/// Human-readable scope label used in no-match warnings.
+fn resume_scope_label(project_root: &std::path::Path, all_projects: bool) -> String {
+    if all_projects {
+        "all projects".to_string()
+    } else {
+        format!("project {}", project_root.display())
+    }
+}
+
+/// Resolve a no-ID resume request against the selected scope. Returns the
+/// concrete session ID (if any) and a warning when the scope has no sessions.
+/// Interactive and headless startup share this rule.
+async fn resolve_resume_request_for_scope(
+    request: Option<String>,
+    project_root: &std::path::Path,
+    all_projects: bool,
+) -> (Option<String>, Option<String>) {
+    match request.as_deref() {
+        Some("__last__") => {
+            let latest =
+                clawde_core::session_store::latest_session_in_scope(project_root, all_projects)
+                    .await;
+            match latest {
+                Some(latest) => (Some(latest.summary.session_id.clone()), None),
+                None => (
+                    None,
+                    Some(format!(
+                        "No saved sessions found for {}; starting a new session.",
+                        resume_scope_label(project_root, all_projects)
+                    )),
+                ),
+            }
+        }
+        Some(id) => (Some(id.to_string()), None),
+        None => (None, None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup context and resume/working-directory application
+// ---------------------------------------------------------------------------
+
+/// Build the startup context (git status, platform, AGENTS.md, date) for one
+/// working directory. Startup and every working-directory change use this one
+/// helper so the model never keeps the launch folder's context.
+async fn build_startup_session_context(
+    working_dir: &std::path::Path,
+    disable_claude_mds: bool,
+) -> String {
+    let ctx_builder =
+        ContextBuilder::new(working_dir.to_path_buf()).disable_claude_mds(disable_claude_mds);
+    let system_ctx = ctx_builder.build_system_context().await;
+    let user_ctx = ctx_builder.build_user_context().await;
+    format!("{}\n\n{}", system_ctx, user_ctx)
+}
+
+/// A notice produced while applying a resumed session's working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResumeNotice {
+    text: String,
+    is_warning: bool,
+}
+
+/// Result of resolving a session's saved working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResumeWorkingDir {
+    working_dir: PathBuf,
+    notice: Option<ResumeNotice>,
+}
+
+fn same_directory(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Resolve a saved session directory against the live working directory.
+///
+/// A valid saved directory wins. A missing or non-directory saved path keeps
+/// the current directory and returns a warning — never a silent switch.
+fn resolve_resume_working_dir(
+    saved_dir: Option<&str>,
+    current_dir: &std::path::Path,
+) -> ResumeWorkingDir {
+    let Some(saved_raw) = saved_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return ResumeWorkingDir {
+            working_dir: current_dir.to_path_buf(),
+            notice: None,
+        };
+    };
+    let saved = std::path::Path::new(saved_raw);
+    if saved.is_dir() {
+        let notice = (!same_directory(saved, current_dir)).then(|| ResumeNotice {
+            text: format!(
+                "Resumed session from {}. Working directory is {}.",
+                saved.display(),
+                saved.display()
+            ),
+            is_warning: false,
+        });
+        return ResumeWorkingDir {
+            working_dir: saved.to_path_buf(),
+            notice,
+        };
+    }
+    let reason = if saved.exists() {
+        "is not a directory"
+    } else {
+        "is missing"
+    };
+    ResumeWorkingDir {
+        working_dir: current_dir.to_path_buf(),
+        notice: Some(ResumeNotice {
+            text: format!(
+                "Saved working directory {} {}. Keeping current working directory {}.",
+                saved.display(),
+                reason,
+                current_dir.display()
+            ),
+            is_warning: true,
+        }),
+    }
+}
+
+/// Refresh every query/project field that depends on the live working directory.
+/// Rebuilds startup context and project-scoped lookups (modes, plugins, trust).
+async fn refresh_project_state_for_directory(
+    working_dir: &std::path::Path,
+    tool_ctx: &mut ToolContext,
+    query_config: &mut clawde_query::QueryConfig,
+    disable_claude_mds: bool,
+    load_plugins: bool,
+) -> PathBuf {
+    let project_root = clawde_core::git_utils::project_root(working_dir);
+    tool_ctx.working_dir = working_dir.to_path_buf();
+    tool_ctx.config.project_dir = Some(project_root.clone());
+    query_config.working_directory = Some(working_dir.to_path_buf());
+    query_config.session_context =
+        Some(build_startup_session_context(working_dir, disable_claude_mds).await);
+    query_config.modes = Some(clawde_core::modes::all_modes_for_project(
+        &clawde_core::config::Settings::config_dir(),
+        &project_root,
+    ));
+    if load_plugins {
+        let plugin_registry = clawde_plugins::load_plugins(working_dir, &[]).await;
+        clawde_plugins::set_global_hooks(plugin_registry.build_hook_registry());
+        clawde_plugins::set_global_registry(plugin_registry);
+    }
+    project_root
+}
+
+/// Copy the live working directory into the TUI and command-context project
+/// fields without rebuilding the model context a second time.
+fn sync_live_project_fields(
+    working_dir: &std::path::Path,
+    cmd_ctx: &mut clawde_commands::CommandContext,
+    app: &mut clawde_tui::App,
+) {
+    let project_root = clawde_core::git_utils::project_root(working_dir);
+    cmd_ctx.working_dir = working_dir.to_path_buf();
+    cmd_ctx.config.project_dir = Some(project_root.clone());
+    app.config.project_dir = Some(project_root);
+    app.set_working_directory(working_dir);
+    app.mcp_project_root = clawde_core::mcp_trust::project_root_for(working_dir);
+    app.home_dir_warning = dirs::home_dir().as_deref() == Some(working_dir);
+    app.recent_sessions_pending = true;
+    if app.session_browser.visible {
+        app.session_list_pending = true;
+    }
+}
+
+/// Apply a directory change to the live TUI session: refresh project state and
+/// rebuild startup context once, then sync every project-scoped UI field.
+async fn apply_live_working_directory(
+    working_dir: &std::path::Path,
+    tool_ctx: &mut ToolContext,
+    cmd_ctx: &mut clawde_commands::CommandContext,
+    app: &mut clawde_tui::App,
+    query_config: &mut clawde_query::QueryConfig,
+    disable_claude_mds: bool,
+    load_plugins: bool,
+) {
+    refresh_project_state_for_directory(
+        working_dir,
+        tool_ctx,
+        query_config,
+        disable_claude_mds,
+        load_plugins,
+    )
+    .await;
+    sync_live_project_fields(working_dir, cmd_ctx, app);
+}
+
+/// One shared entry for applying a resumed session: resolve its working
+/// directory, move the live tool/query state there, rebuild startup context,
+/// refresh project-scoped lookups, and adopt its session identity.
+async fn adopt_resumed_session(
+    resumed: clawde_core::history::ConversationSession,
+    tool_ctx: &mut ToolContext,
+    query_config: &mut clawde_query::QueryConfig,
+    disable_claude_mds: bool,
+    load_plugins: bool,
+) -> (
+    clawde_core::history::ConversationSession,
+    Option<ResumeNotice>,
+) {
+    let resolved =
+        resolve_resume_working_dir(resumed.working_dir.as_deref(), &tool_ctx.working_dir);
+    let mut adopted = resumed;
+    adopted.working_dir = Some(resolved.working_dir.display().to_string());
+    adopted.project_root = Some(
+        clawde_core::git_utils::project_root(&resolved.working_dir)
+            .display()
+            .to_string(),
+    );
+    teardown_previous_session(tool_ctx, &adopted.id).await;
+    tool_ctx.session_id = adopted.id.clone();
+    reset_autonomy_for_session(tool_ctx, &adopted.id);
+    refresh_project_state_for_directory(
+        &resolved.working_dir,
+        tool_ctx,
+        query_config,
+        disable_claude_mds,
+        load_plugins,
+    )
+    .await;
+    (adopted, resolved.notice)
+}
+
+/// Show a persistent resume notice in the TUI (status row + transcript note).
+fn show_resume_notice(app: &mut clawde_tui::App, notice: &ResumeNotice) {
+    app.status_message = Some(notice.text.clone());
+    let style = if notice.is_warning {
+        clawde_tui::app::SystemMessageStyle::Warning
+    } else {
+        clawde_tui::app::SystemMessageStyle::Info
+    };
+    app.push_system_message(notice.text.clone(), style);
+}
+
+/// Adopt a resumed session in the interactive TUI: shared resume path plus all
+/// live session/UI fields. Used by `/resume <id>`, browser Enter, and recents.
+async fn adopt_resumed_session_in_tui(
+    resumed: clawde_core::history::ConversationSession,
+    tool_ctx: &mut ToolContext,
+    cmd_ctx: &mut clawde_commands::CommandContext,
+    app: &mut clawde_tui::App,
+    base_query_config: &mut clawde_query::QueryConfig,
+    session: &mut clawde_core::history::ConversationSession,
+    messages: &mut Vec<clawde_core::types::Message>,
+    current_effort: &mut Option<clawde_core::effort::EffortLevel>,
+    load_plugins: bool,
+) -> Option<ResumeNotice> {
+    let disable_claude_mds = app.config.disable_claude_mds;
+    let (adopted, notice) = adopt_resumed_session(
+        resumed,
+        tool_ctx,
+        base_query_config,
+        disable_claude_mds,
+        load_plugins,
+    )
+    .await;
+    let working_dir = tool_ctx.working_dir.clone();
+    sync_live_project_fields(&working_dir, cmd_ctx, app);
+    *session = adopted;
+    *current_effort = session.effort;
+    if let Some(level) = *current_effort {
+        app.effort_level = level;
+    }
+    *messages = session.messages.clone();
+    app.replace_messages(messages.clone());
+    cmd_ctx.config.model = Some(session.model.clone());
+    app.config.model = Some(session.model.clone());
+    tool_ctx.config.model = Some(session.model.clone());
+    app.model_name = session.model.clone();
+    app.session_id = session.id.clone();
+    app.session_title = session.title.clone();
+    app.spec_review.set_session_id(session.id.clone());
+    tool_ctx.file_history = Arc::new(ParkingMutex::new(
+        clawde_core::file_history::FileHistory::new(),
+    ));
+    tool_ctx.current_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    app.attach_turn_diff_state(tool_ctx.file_history.clone(), tool_ctx.current_turn.clone());
+    cmd_ctx.session_id = session.id.clone();
+    cmd_ctx.session_title = session.title.clone();
+    app.pending_state_cut = None;
+    app.external_import_notice = None;
+    app.recent_sessions_pending = true;
+    app.session_list_pending = true;
+    clawde_tui::update_terminal_title(session.title.as_deref());
+    if let Some(notice) = &notice {
+        show_resume_notice(app, notice);
+    } else {
+        let short: String = session.id.chars().take(8).collect();
+        app.status_message = Some(format!("Resumed session {}.", short));
+    }
+    notice
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Fast-path: handle --version before parsing everything
@@ -1009,6 +1321,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let cli = Cli::parse();
+    let resume_request = effective_resume_request(cli.resume.clone(), cli.continue_session);
 
     // Determine working directory early — project-level settings (which can
     // set `verbose: true`) live under the repo's `.clawde/`, so the cwd must
@@ -1223,16 +1536,10 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Build context
-    let ctx_builder =
-        ContextBuilder::new(cwd.clone()).disable_claude_mds(config.disable_claude_mds);
-    let system_ctx = ctx_builder.build_system_context().await;
-    let user_ctx = ctx_builder.build_user_context().await;
-
     // Startup context (git status, platform, AGENTS.md, date) feeds the
     // query loop's one prompt assembly path instead of being prepended to a
-    // second generic prompt here.
-    let session_context = format!("{}\n\n{}", system_ctx, user_ctx);
+    // second generic prompt here. Resumes rebuild this for the saved folder.
+    let session_context = build_startup_session_context(&cwd, config.disable_claude_mds).await;
 
     // Determine mode early (needed for auth error handling and permission handler selection).
     let is_headless = cli.print || cli.prompt.is_some();
@@ -1247,6 +1554,16 @@ async fn main() -> anyhow::Result<()> {
     if migrated > 0 {
         debug!("Migrated {migrated} transcript(s) from cwd-keyed buckets to git-root buckets");
     }
+
+    // One-time session-store migration: move legacy record-only messages into
+    // their project transcripts and rewrite the records as metadata-only. Runs
+    // before any session load so resume and lists read the canonical store.
+    let migrated_sessions = clawde_core::session_store::migrate_legacy_sessions().await;
+    if migrated_sessions > 0 {
+        debug!("Migrated {migrated_sessions} legacy session record(s) to transcripts");
+    }
+    // Rebuild the derived `/search` index when it is missing.
+    clawde_core::session_store::ensure_search_index().await;
 
     // Once-per-run headless banner: a corrupt auth/settings store would
     // otherwise only surface as repeated WARN lines or a failing request. The
@@ -1345,19 +1662,17 @@ async fn main() -> anyhow::Result<()> {
     // query context to the persisted session before tools are constructed so
     // the approved-plan gate sees the same session identity after restart.
     let headless_resume_id = if is_headless {
-        match cli.resume.as_deref() {
-            Some("__last__") => {
-                let sessions = clawde_core::history::list_sessions().await;
-                match sessions.first() {
-                    Some(session) => Some(session.id.clone()),
-                    None => anyhow::bail!(
-                        "--resume requested the most recent session, but no saved sessions exist"
-                    ),
-                }
-            }
-            Some(id) => Some(id.to_string()),
-            None => None,
+        let project_root = clawde_core::git_utils::project_root(&cwd);
+        let (resolved, warning) = resolve_resume_request_for_scope(
+            resume_request.clone(),
+            &project_root,
+            cli.all_projects,
+        )
+        .await;
+        if let Some(warning) = warning {
+            eprintln!("Warning: {warning}");
         }
+        resolved
     } else {
         None
     };
@@ -1709,6 +2024,7 @@ async fn main() -> anyhow::Result<()> {
             query_config,
             cost_tracker,
             headless_resume_id.as_deref(),
+            cli.bare,
         )
         .await
     } else {
@@ -1728,13 +2044,15 @@ async fn main() -> anyhow::Result<()> {
             default_max_turns,
             cli_effort_override,
             cost_tracker,
-            cli.resume,
+            resume_request,
+            cli.all_projects,
             bridge_config,
             has_credentials,
             model_registry,
             user_question_rx,
             pending_project_mcp,
             mcp_project_root,
+            cli.bare,
         )
         .await
     };
@@ -2976,11 +3294,12 @@ async fn run_headless(
     verbose: bool,
     client: Arc<clawde_api::AnthropicClient>,
     tools: Arc<Vec<Box<dyn clawde_tools::Tool>>>,
-    tool_ctx: ToolContext,
-    config: Config,
-    query_config: clawde_query::QueryConfig,
+    mut tool_ctx: ToolContext,
+    mut config: Config,
+    mut query_config: clawde_query::QueryConfig,
     cost_tracker: Arc<CostTracker>,
     resume_id: Option<&str>,
+    bare: bool,
 ) -> anyhow::Result<()> {
     use clawde_query::{QueryEvent, QueryOutcome};
     use tokio::sync::mpsc;
@@ -2993,7 +3312,20 @@ async fn run_headless(
     cost_tracker.set_model(config.effective_model());
 
     let resumed_session = if let Some(id) = resume_id {
-        Some(load_headless_resume_session(id).await?)
+        let loaded = load_headless_resume_session(id).await?;
+        let (adopted, notice) = adopt_resumed_session(
+            loaded,
+            &mut tool_ctx,
+            &mut query_config,
+            config.disable_claude_mds,
+            !bare,
+        )
+        .await;
+        if let Some(notice) = &notice {
+            eprintln!("{}", notice.text);
+        }
+        config.project_dir = Some(clawde_core::git_utils::project_root(&tool_ctx.working_dir));
+        Some(adopted)
     } else {
         None
     };
@@ -3894,54 +4226,6 @@ async fn dump_task_state(cwd: &std::path::Path, session_id: &str) -> anyhow::Res
 /// This is what makes the welcome screen's project-scoped "Recent activity"
 /// list (and `/history`, `/stats`) see real sessions instead of an empty
 /// directory — the JSONL transcript is the directory-project history store.
-async fn sync_transcript_to_disk(
-    session: &clawde_core::history::ConversationSession,
-    project_root: &std::path::Path,
-    cwd: &str,
-    written: &mut usize,
-    written_session: &mut String,
-) {
-    if *written_session != session.id {
-        *written_session = session.id.clone();
-        *written = 0;
-    }
-    if session.messages.len() <= *written {
-        return;
-    }
-    let Ok(path) = clawde_core::session_storage::transcript_path(project_root, &session.id) else {
-        return;
-    };
-    let msgs = &session.messages;
-    for (i, msg) in msgs[*written..].iter().enumerate() {
-        let idx = *written + i;
-        let parent_uuid = idx.checked_sub(1).and_then(|p| msgs[p].uuid.as_deref());
-        let uuid = match msg.uuid.clone() {
-            Some(u) => u,
-            None => uuid::Uuid::new_v4().to_string(),
-        };
-        let entry = match msg.role {
-            clawde_core::types::Role::User => clawde_core::session_storage::make_user_entry(
-                msg.clone(),
-                &uuid,
-                parent_uuid,
-                &session.id,
-                cwd,
-            ),
-            clawde_core::types::Role::Assistant => {
-                clawde_core::session_storage::make_assistant_entry(
-                    msg.clone(),
-                    &uuid,
-                    parent_uuid,
-                    &session.id,
-                    cwd,
-                )
-            }
-        };
-        let _ = clawde_core::session_storage::write_transcript_entry(&path, &entry).await;
-    }
-    *written = msgs.len();
-}
-
 /// Derive the in-loop continuation mode from the live config.
 ///
 /// Precedence (highest first): spec-driven development (review gate before
@@ -4077,20 +4361,22 @@ async fn run_interactive(
     settings: clawde_core::config::Settings,
     client: Arc<clawde_api::AnthropicClient>,
     tools: Arc<Vec<Box<dyn clawde_tools::Tool>>>,
-    tool_ctx: ToolContext,
-    query_config: clawde_query::QueryConfig,
+    mut tool_ctx: ToolContext,
+    mut query_config: clawde_query::QueryConfig,
     // Turn cap before any `--agent` override; restored whenever the session
     // leaves an agent that raised it.
     default_max_turns: u32,
     cli_effort_override: Option<clawde_core::effort::EffortLevel>,
     cost_tracker: Arc<CostTracker>,
     resume_id: Option<String>,
+    all_projects: bool,
     bridge_config: Option<clawde_bridge::BridgeConfig>,
     has_credentials: bool,
     model_registry: Arc<clawde_api::ModelRegistry>,
     user_question_rx: Option<tokio::sync::mpsc::UnboundedReceiver<clawde_tools::UserQuestionEvent>>,
     pending_project_mcp: Vec<clawde_core::config::McpServerConfig>,
-    mcp_project_root: Option<PathBuf>,
+    mut mcp_project_root: Option<PathBuf>,
+    bare: bool,
 ) -> anyhow::Result<()> {
     use clawde_bridge::{BridgeOutbound, TuiBridgeEvent};
     use clawde_commands::{execute_command, CommandContext, CommandResult};
@@ -4106,41 +4392,39 @@ async fn run_interactive(
 
     let mut client = client;
     let mut model_registry = model_registry;
-    let mut tool_ctx = tool_ctx;
     let mut resume_warning: Option<String> = None;
-    let resume_id = if resume_id.as_deref() == Some("__last__") {
-        let sessions = clawde_core::history::list_sessions().await;
-        match sessions.first() {
-            Some(last) => {
-                println!("Resuming most recent session: {}", last.id);
-                Some(last.id.clone())
-            }
-            None => {
-                resume_warning = Some("No previous sessions found, starting new session.".into());
-                None
-            }
+    let mut startup_resume_notice: Option<ResumeNotice> = None;
+    let wants_latest = resume_id.as_deref() == Some("__last__");
+    let project_root = clawde_core::git_utils::project_root(&tool_ctx.working_dir);
+    let (resume_id, scope_warning) =
+        resolve_resume_request_for_scope(resume_id, &project_root, all_projects).await;
+    if let Some(warning) = scope_warning {
+        resume_warning = Some(warning);
+    } else if wants_latest {
+        if let Some(id) = resume_id.as_deref() {
+            println!("Resuming most recent session: {}", id);
         }
-    } else {
-        resume_id
-    };
+    }
 
     let mut session = if let Some(ref id) = resume_id {
         match clawde_core::history::load_session(id).await {
-            Ok(session) => {
+            Ok(loaded) => {
                 println!("Resumed session: {}", id);
-                if let Some(saved_dir) = session.working_dir.as_ref() {
-                    let saved_path = std::path::PathBuf::from(saved_dir);
-                    if saved_path.exists() {
-                        tool_ctx.working_dir = saved_path;
-                    }
-                }
-                tool_ctx.session_id = session.id.clone();
-                reset_autonomy_for_session(&mut tool_ctx, &session.id);
+                let (adopted, notice) = adopt_resumed_session(
+                    loaded,
+                    &mut tool_ctx,
+                    &mut query_config,
+                    config.disable_claude_mds,
+                    !bare,
+                )
+                .await;
+                startup_resume_notice = notice;
+                mcp_project_root = clawde_core::mcp_trust::project_root_for(&tool_ctx.working_dir);
 
                 // Auto-compact on resume if session is stale or large
                 // Note: Actual compaction happens after provider_registry is available
 
-                session
+                adopted
             }
             Err(e) => {
                 resume_warning = Some(format!(
@@ -4164,16 +4448,7 @@ async fn run_interactive(
         session
     };
     let mut last_auto_save = std::time::Instant::now();
-    let mut initial_messages = session.messages.clone();
-    // Project root for the directory-scoped JSONL transcript (git repo root,
-    // or the working dir when not in a repo) and the cwd stamped on entries.
-    let transcript_project_root = clawde_core::git_utils::project_root(&tool_ctx.working_dir);
-    let transcript_cwd = tool_ctx.working_dir.display().to_string();
-    // Messages already mirrored to the transcript. A resumed session's history
-    // is assumed present on disk, so the mirror starts past it; `/new` resets
-    // via the id-mismatch guard inside `sync_transcript_to_disk`.
-    let mut transcript_written = session.messages.len();
-    let mut transcript_written_id = session.id.clone();
+    let initial_messages = session.messages.clone();
     // Extract provider_registry before query_config is moved below.
     let provider_registry = query_config.provider_registry.clone();
 
@@ -4225,6 +4500,7 @@ async fn run_interactive(
     if !session.model.is_empty() {
         live_config.model = Some(session.model.clone());
     }
+    live_config.project_dir = Some(clawde_core::git_utils::project_root(&tool_ctx.working_dir));
     let pending_permissions = tool_ctx.pending_permissions.clone().unwrap_or_else(|| {
         Arc::new(ParkingMutex::new(
             clawde_tools::PendingPermissionStore::default(),
@@ -4628,16 +4904,27 @@ async fn run_interactive(
     // If this is a new (non-resumed) session, persistently absorb history/context
     // from the default-enabled external sources (see session_import::ExternalSource)
     // when the feature is enabled in settings. Deduplicates against the per-project
-    // absorption state so old history is never re-polled as new. The absorbed
-    // messages are prepended so the model sees prior context. The watermark is only committed at exit (after
-    // the session carrying them is durably saved), so quitting before the first
-    // turn re-imports next run rather than losing the history.
+    // absorption state so old history is never re-polled as new.
+    //
+    // Do NOT prepend the absorbed history to the visible transcript yet: keeping
+    // it empty is what shows the start screen, where the user can resume a recent
+    // session instead. The history is stored as pending and prepended when the
+    // user sends the first real prompt of this new session. The watermark is only
+    // committed at exit (after the session carrying the messages is durably saved),
+    // so quitting on the start screen re-imports next run instead of losing it.
     let mut absorb_commit: Option<clawde_core::external_absorb::AbsorbCommit> = None;
+    let mut pending_absorb: Option<(
+        Vec<clawde_core::types::Message>,
+        clawde_core::external_absorb::AbsorbCommit,
+    )> = None;
     if resume_id.is_none() && config.import_external_sessions_on_start {
         let (absorbed, commit) = clawde_core::external_absorb::absorb_new_external_sessions_for(
             &tool_ctx.working_dir,
             config.external_import_sources.as_deref(),
         );
+        let project_label = clawde_core::git_utils::project_root(&tool_ctx.working_dir)
+            .display()
+            .to_string();
         // When nothing new was absorbed but history was already imported for
         // this project, say so. Silence reads as "no history exists", and the
         // model then reports having no prior context — which is a deliberate
@@ -4648,18 +4935,38 @@ async fn run_interactive(
                 "External history for this project was already imported in an \
                  earlier session; not re-adding it"
             );
+            app.external_import_notice = Some(
+                clawde_tui::app::ExternalImportNotice::already_imported(format!(
+                    "External history for {project_label} was already imported ({} session{}); not added again.",
+                    commit.already_absorbed(),
+                    if commit.already_absorbed() == 1 { "" } else { "s" }
+                )),
+            );
+        } else if !absorbed.is_empty() {
+            let mut sources: Vec<&str> = Vec::new();
+            for source in commit.absorbed_sources() {
+                if !sources.contains(source) {
+                    sources.push(source);
+                }
+            }
+            let source_label = if sources.is_empty() {
+                "external".to_string()
+            } else {
+                sources.join(", ")
+            };
+            let session_count = commit.absorbed_sessions();
+            app.external_import_notice = Some(clawde_tui::app::ExternalImportNotice::added(
+                format!(
+                    "Found {session_count} {source_label} session{} for {project_label}. Added to your first message.",
+                    if session_count == 1 { "" } else { "s" }
+                ),
+            ));
         }
-        absorb_commit = Some(commit);
-        if !absorbed.is_empty() {
-            // Prepend absorbed history to the new session's initial messages.
-            let mut combined = absorbed;
-            combined.extend(initial_messages.clone());
-            // Seed the session's own transcript too, so the very first session save
-            // (per-turn, 30s autosave, or exit) already carries the imported history.
-            // Without this, quitting before the first turn would drop the absorbed
-            // messages while the watermark is (later) committed — losing them.
-            session.messages = combined.clone();
-            initial_messages = combined;
+        if absorbed.is_empty() {
+            // Nothing to carry in the transcript, so the watermark is safe.
+            absorb_commit = Some(commit);
+        } else {
+            pending_absorb = Some((absorbed, commit));
         }
     }
     app.replace_messages(initial_messages.clone());
@@ -4668,6 +4975,9 @@ async fn run_interactive(
     let home_dir = dirs::home_dir();
     if home_dir.as_deref() == Some(tool_ctx.working_dir.as_path()) {
         app.home_dir_warning = true;
+    }
+    if let Some(notice) = &startup_resume_notice {
+        show_resume_notice(&mut app, notice);
     }
 
     // Bypass permissions confirmation dialog: must be accepted before any work
@@ -5347,6 +5657,16 @@ async fn run_interactive(
                                 break 'main;
                             }
 
+                            // Bare `/resume` opens the session browser in the TUI
+                            // above; do not also run the CLI-layer `/resume`, which
+                            // would immediately load the most recent session.
+                            if handled_by_tui
+                                && cmd_args.trim().is_empty()
+                                && matches!(cmd_name.as_str(), "resume" | "r" | "continue")
+                            {
+                                continue;
+                            }
+
                             // ── Step 2: CLI-layer (real side effects) ──────────────────
                             // Handles: config changes, session ops, file I/O, OAuth, etc.
                             // Always runs — some commands need BOTH (e.g. /clear clears
@@ -5473,6 +5793,8 @@ async fn run_interactive(
                                     // pending absorb watermark must NOT be committed at
                                     // exit (else the import is lost forever).
                                     absorb_commit = None;
+                                    pending_absorb = None;
+                                    app.external_import_notice = None;
                                     session.updated_at = chrono::Utc::now();
                                     // /clear keeps the session id, so prior
                                     // state events must not replay onto the
@@ -5508,6 +5830,8 @@ async fn run_interactive(
                                     // /new replaces the session, discarding the imported
                                     // context; do not commit its watermark at exit.
                                     absorb_commit = None;
+                                    pending_absorb = None;
+                                    app.external_import_notice = None;
                                     cmd_ctx.session_id = session.id.clone();
                                     cmd_ctx.session_title = None;
                                     // Reset per-turn diff/turn bookkeeping, as
@@ -5531,38 +5855,62 @@ async fn run_interactive(
                                     // Re-home the live session to the destination
                                     // worktree (opencode /move). The working-tree
                                     // changes were already relocated inside the
-                                    // command; here we repoint every cwd-aware
-                                    // surface so tools, the system prompt and the
-                                    // saved session all track the new location.
-                                    tool_ctx.working_dir = destination.clone();
-                                    cmd_ctx.working_dir = destination.clone();
-                                    let project_root =
-                                        clawde_core::git_utils::project_root(&destination);
-                                    cmd_ctx.config.project_dir = Some(project_root.clone());
-                                    tool_ctx.config.project_dir = Some(project_root.clone());
-                                    app.config.project_dir = Some(project_root);
-                                    base_query_config.working_directory = Some(destination.clone());
-                                    session.working_dir = Some(destination.display().to_string());
-                                    session.updated_at = chrono::Utc::now();
+                                    // command; persist current messages in the old
+                                    // bucket, move transcript + record, then refresh
+                                    // all live project state and startup context.
+                                    let disable_mds = app.config.disable_claude_mds;
                                     let _ = clawde_core::history::save_session(&session).await;
-                                    // NOTE: opencode appends a synthetic
-                                    // <system-reminder> prompt after a move. clawde
-                                    // re-derives working_directory into every turn's
-                                    // system prompt (qcfg.working_directory below),
-                                    // so repointing tool_ctx.working_dir already
-                                    // tells the model on its next turn — we skip the
-                                    // dangling user message that would otherwise
-                                    // break user/assistant role alternation.
-                                    let carried = if moved_changes {
-                                        " (carried over uncommitted changes)"
-                                    } else {
-                                        ""
-                                    };
-                                    app.status_message = Some(format!(
-                                        "Moved session to {}{}",
-                                        destination.display(),
-                                        carried
-                                    ));
+                                    match clawde_core::session_store::move_session(
+                                        &session.id,
+                                        &destination,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            session.working_dir =
+                                                Some(destination.display().to_string());
+                                            session.project_root = Some(
+                                                clawde_core::git_utils::project_root(&destination)
+                                                    .display()
+                                                    .to_string(),
+                                            );
+                                            session.updated_at = chrono::Utc::now();
+                                            apply_live_working_directory(
+                                                &destination,
+                                                &mut tool_ctx,
+                                                &mut cmd_ctx,
+                                                &mut app,
+                                                &mut base_query_config,
+                                                disable_mds,
+                                                !bare,
+                                            )
+                                            .await;
+                                            let _ =
+                                                clawde_core::history::save_session(&session).await;
+                                            // NOTE: opencode appends a synthetic
+                                            // <system-reminder> prompt after a move. clawde
+                                            // re-derives working_directory into every turn's
+                                            // system prompt (qcfg.working_directory below),
+                                            // so repointing tool_ctx.working_dir already
+                                            // tells the model on its next turn — we skip the
+                                            // dangling user message that would otherwise
+                                            // break user/assistant role alternation.
+                                            let carried = if moved_changes {
+                                                " (carried over uncommitted changes)"
+                                            } else {
+                                                ""
+                                            };
+                                            app.status_message = Some(format!(
+                                                "Moved session to {}{}",
+                                                destination.display(),
+                                                carried
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            app.status_message =
+                                                Some(format!("Failed to move session: {}", e));
+                                        }
+                                    }
                                 }
                                 Some(CommandResult::SetMessages(new_msgs)) => {
                                     let removed = messages.len().saturating_sub(new_msgs.len());
@@ -5611,56 +5959,47 @@ async fn run_interactive(
                                     app.status_message = Some("Cat Chat — guest links".to_string());
                                 }
                                 Some(CommandResult::ResumeSession(resumed_session)) => {
-                                    session = resumed_session;
-                                    current_effort = session.effort;
-                                    if let Some(level) = current_effort {
-                                        app.effort_level = level;
-                                    }
-                                    messages = session.messages.clone();
-                                    app.replace_messages(messages.clone());
-                                    cmd_ctx.config.model = Some(session.model.clone());
-                                    app.config.model = Some(session.model.clone());
-                                    tool_ctx.config.model = Some(session.model.clone());
-                                    app.model_name = session.model.clone();
-                                    // Release the current session's REPL
-                                    // interpreters + shell state before
-                                    // adopting the resumed session id.
-                                    teardown_previous_session(&tool_ctx, &session.id).await;
-                                    tool_ctx.session_id = session.id.clone();
-                                    reset_autonomy_for_session(&mut tool_ctx, &session.id);
-                                    tool_ctx.file_history = Arc::new(ParkingMutex::new(
-                                        clawde_core::file_history::FileHistory::new(),
-                                    ));
-                                    tool_ctx.current_turn =
-                                        Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                                    cmd_ctx.session_id = session.id.clone();
-                                    cmd_ctx.session_title = session.title.clone();
-                                    if let Some(saved_dir) = session.working_dir.as_ref() {
-                                        let saved_path = std::path::PathBuf::from(saved_dir);
-                                        if saved_path.exists() {
-                                            tool_ctx.working_dir = saved_path.clone();
-                                            cmd_ctx.working_dir = saved_path;
-                                        }
-                                    }
-                                    app.config.project_dir = Some(
-                                        clawde_core::git_utils::project_root(&tool_ctx.working_dir),
-                                    );
-                                    app.attach_turn_diff_state(
-                                        tool_ctx.file_history.clone(),
-                                        tool_ctx.current_turn.clone(),
-                                    );
-                                    clawde_tui::update_terminal_title(session.title.as_deref());
-                                    app.status_message =
-                                        Some(format!("Resumed session {}.", &session.id[..8]));
+                                    // A resumed session does not carry the new-session
+                                    // absorbed context; drop it and do not commit its
+                                    // watermark.
+                                    absorb_commit = None;
+                                    pending_absorb = None;
+                                    let _ = adopt_resumed_session_in_tui(
+                                        resumed_session,
+                                        &mut tool_ctx,
+                                        &mut cmd_ctx,
+                                        &mut app,
+                                        &mut base_query_config,
+                                        &mut session,
+                                        &mut messages,
+                                        &mut current_effort,
+                                        !bare,
+                                    )
+                                    .await;
                                 }
                                 Some(CommandResult::RenameSession(title)) => {
                                     session.title = Some(title.clone());
                                     session.updated_at = chrono::Utc::now();
                                     cmd_ctx.session_title = session.title.clone();
-                                    let _ = clawde_core::history::save_session(&session).await;
+                                    app.session_title = Some(title.clone());
+                                    match clawde_core::session_store::rename_session(
+                                        &session.id,
+                                        &title,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            app.status_message =
+                                                Some(format!("Session renamed to \"{}\".", title));
+                                            app.recent_sessions_pending = true;
+                                            app.session_list_pending = true;
+                                        }
+                                        Err(e) => {
+                                            app.status_message =
+                                                Some(format!("Failed to rename session: {}", e));
+                                        }
+                                    }
                                     clawde_tui::update_terminal_title(Some(&title));
-                                    app.status_message =
-                                        Some(format!("Session renamed to \"{}\".", title));
                                 }
                                 Some(CommandResult::RefreshProviderState) => {
                                     if app.is_streaming || current_query.is_some() {
@@ -6123,8 +6462,40 @@ async fn run_interactive(
                                 }
                             }
 
+                            // A command such as `/teleport import` can change the
+                            // command context's working directory without touching
+                            // the live tool/app state. Detect that drift and run
+                            // the same directory refresh path as resume and /move.
+                            if cmd_ctx.working_dir != tool_ctx.working_dir {
+                                let new_dir = cmd_ctx.working_dir.clone();
+                                let disable_mds = app.config.disable_claude_mds;
+                                session.working_dir = Some(new_dir.display().to_string());
+                                session.project_root = Some(
+                                    clawde_core::git_utils::project_root(&new_dir)
+                                        .display()
+                                        .to_string(),
+                                );
+                                session.updated_at = chrono::Utc::now();
+                                apply_live_working_directory(
+                                    &new_dir,
+                                    &mut tool_ctx,
+                                    &mut cmd_ctx,
+                                    &mut app,
+                                    &mut base_query_config,
+                                    disable_mds,
+                                    !bare,
+                                )
+                                .await;
+                                let _ = clawde_core::history::save_session(&session).await;
+                            }
+
                             // Sync effort visual + API level when CLI handled
                             // /effort with explicit args (/effort high).
+                            if handled_by_cli && matches!(cmd_name.as_str(), "fork" | "rename") {
+                                app.recent_sessions_pending = true;
+                                app.session_list_pending = true;
+                            }
+
                             if handled_by_cli && cmd_name == "effort" && !cmd_args.is_empty() {
                                 if let Some(level) =
                                     clawde_core::effort::EffortLevel::from_str(&cmd_args)
@@ -6337,6 +6708,18 @@ async fn run_interactive(
                                 continue;
                             }
 
+                            // First prompt of a new session: prepend any absorbed
+                            // external history now, so the start screen stayed
+                            // empty until the user chose to start a new session.
+                            if let Some((absorbed_history, commit)) = pending_absorb.take() {
+                                let mut combined = absorbed_history;
+                                combined.extend(messages.clone());
+                                messages = combined;
+                                app.replace_messages(messages.clone());
+                                session.messages = messages.clone();
+                                absorb_commit = Some(commit);
+                            }
+
                             // No oversized files: inject within-limit files and send
                             let file_prefix =
                                 clawde_tui::file_injection::build_file_blocks(&within_limit);
@@ -6379,6 +6762,18 @@ async fn run_interactive(
                             session.messages = messages.clone();
                             session.updated_at = chrono::Utc::now();
                         } else {
+                            // First prompt of a new session: prepend any absorbed
+                            // external history now, so the start screen stayed
+                            // empty until the user chose to start a new session.
+                            if let Some((absorbed_history, commit)) = pending_absorb.take() {
+                                let mut combined = absorbed_history;
+                                combined.extend(messages.clone());
+                                messages = combined;
+                                app.replace_messages(messages.clone());
+                                session.messages = messages.clone();
+                                absorb_commit = Some(commit);
+                            }
+
                             // File injection disabled: send as-is
                             let user_msg = if pending_imgs.is_empty() {
                                 clawde_core::types::Message::user(input.clone())
@@ -6874,42 +7269,23 @@ async fn run_interactive(
             if !session_id.is_empty() {
                 match clawde_core::history::load_session(&session_id).await {
                     Ok(resumed_session) => {
-                        session = resumed_session;
-                        current_effort = session.effort;
-                        messages = session.messages.clone();
-                        app.replace_messages(messages.clone());
-                        cmd_ctx.config.model = Some(session.model.clone());
-                        app.config.model = Some(session.model.clone());
-                        tool_ctx.config.model = Some(session.model.clone());
-                        app.model_name = session.model.clone();
-                        // Release the current session's REPL interpreters +
-                        // shell state before adopting the resumed session id.
-                        teardown_previous_session(&tool_ctx, &session.id).await;
-                        tool_ctx.session_id = session.id.clone();
-                        reset_autonomy_for_session(&mut tool_ctx, &session.id);
-                        app.session_id = session.id.clone();
-                        app.spec_review.set_session_id(session.id.clone());
-                        tool_ctx.file_history = Arc::new(ParkingMutex::new(
-                            clawde_core::file_history::FileHistory::new(),
-                        ));
-                        tool_ctx.current_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        cmd_ctx.session_id = session.id.clone();
-                        cmd_ctx.session_title = session.title.clone();
-                        if let Some(saved_dir) = session.working_dir.as_ref() {
-                            let saved_path = std::path::PathBuf::from(saved_dir);
-                            if saved_path.exists() {
-                                tool_ctx.working_dir = saved_path.clone();
-                                cmd_ctx.working_dir = saved_path;
-                            }
-                        }
-                        app.config.project_dir =
-                            Some(clawde_core::git_utils::project_root(&tool_ctx.working_dir));
-                        app.attach_turn_diff_state(
-                            tool_ctx.file_history.clone(),
-                            tool_ctx.current_turn.clone(),
-                        );
-                        clawde_tui::update_terminal_title(session.title.as_deref());
-                        app.status_message = Some(format!("Resumed session {}.", &session.id[..8]));
+                        // A resumed session does not carry the new-session
+                        // absorbed context; drop it and do not commit its
+                        // watermark.
+                        absorb_commit = None;
+                        pending_absorb = None;
+                        let _ = adopt_resumed_session_in_tui(
+                            resumed_session,
+                            &mut tool_ctx,
+                            &mut cmd_ctx,
+                            &mut app,
+                            &mut base_query_config,
+                            &mut session,
+                            &mut messages,
+                            &mut current_effort,
+                            !bare,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         app.status_message = Some(format!("Failed to resume session: {}", e));
@@ -6929,6 +7305,8 @@ async fn run_interactive(
                 match clawde_core::history::delete_session(&session_id).await {
                     Ok(()) => {
                         app.status_message = Some(format!("Deleted session {}.", short));
+                        app.recent_sessions_pending = true;
+                        app.session_list_pending = true;
                     }
                     Err(e) => {
                         app.status_message = Some(format!("Failed to delete session: {}", e));
@@ -6989,6 +7367,8 @@ async fn run_interactive(
                         Ok(()) => {
                             let short = &forked.id[..forked.id.len().min(8)];
                             app.status_message = Some(format!("Forked into {} — resuming.", short));
+                            app.recent_sessions_pending = true;
+                            app.session_list_pending = true;
                             app.pending_resume_session_id = Some(forked.id.clone());
                         }
                         Err(e) => {
@@ -7059,7 +7439,7 @@ async fn run_interactive(
                                 .filter(|p| !p.as_os_str().is_empty());
                             match path {
                                 Some(path) => {
-                                    match clawde_core::session_storage::write_ai_title(
+                                    match clawde_core::session_store::record_generated_title(
                                         &path,
                                         &session_id,
                                         &title,
@@ -7068,6 +7448,8 @@ async fn run_interactive(
                                     {
                                         Ok(()) => {
                                             app.session_browser.set_title(&session_id, &title);
+                                            app.recent_sessions_pending = true;
+                                            app.session_list_pending = true;
                                             app.status_message =
                                                 Some(format!("Retitled to \"{}\".", title));
                                         }
@@ -7104,42 +7486,23 @@ async fn run_interactive(
             if !session_id.is_empty() {
                 match clawde_core::history::load_session(&session_id).await {
                     Ok(resumed_session) => {
-                        session = resumed_session;
-                        current_effort = session.effort;
-                        messages = session.messages.clone();
-                        app.replace_messages(messages.clone());
-                        cmd_ctx.config.model = Some(session.model.clone());
-                        app.config.model = Some(session.model.clone());
-                        tool_ctx.config.model = Some(session.model.clone());
-                        app.model_name = session.model.clone();
-                        // Release the current session's REPL interpreters +
-                        // shell state before adopting the resumed session id.
-                        teardown_previous_session(&tool_ctx, &session.id).await;
-                        tool_ctx.session_id = session.id.clone();
-                        reset_autonomy_for_session(&mut tool_ctx, &session.id);
-                        app.session_id = session.id.clone();
-                        app.spec_review.set_session_id(session.id.clone());
-                        tool_ctx.file_history = Arc::new(ParkingMutex::new(
-                            clawde_core::file_history::FileHistory::new(),
-                        ));
-                        tool_ctx.current_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        cmd_ctx.session_id = session.id.clone();
-                        cmd_ctx.session_title = session.title.clone();
-                        if let Some(saved_dir) = session.working_dir.as_ref() {
-                            let saved_path = std::path::PathBuf::from(saved_dir);
-                            if saved_path.exists() {
-                                tool_ctx.working_dir = saved_path.clone();
-                                cmd_ctx.working_dir = saved_path;
-                            }
-                        }
-                        app.config.project_dir =
-                            Some(clawde_core::git_utils::project_root(&tool_ctx.working_dir));
-                        app.attach_turn_diff_state(
-                            tool_ctx.file_history.clone(),
-                            tool_ctx.current_turn.clone(),
-                        );
-                        clawde_tui::update_terminal_title(session.title.as_deref());
-                        app.status_message = Some(format!("Resumed session {}.", &session.id[..8]));
+                        // A resumed session does not carry the new-session
+                        // absorbed context; drop it and do not commit its
+                        // watermark.
+                        absorb_commit = None;
+                        pending_absorb = None;
+                        let _ = adopt_resumed_session_in_tui(
+                            resumed_session,
+                            &mut tool_ctx,
+                            &mut cmd_ctx,
+                            &mut app,
+                            &mut base_query_config,
+                            &mut session,
+                            &mut messages,
+                            &mut current_effort,
+                            !bare,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         app.status_message = Some(format!("Failed to resume session: {}", e));
@@ -7151,27 +7514,23 @@ async fn run_interactive(
         // Handle session rename from the session browser (r → type → Enter).
         if let Some((session_id, new_name)) = app.pending_rename.take() {
             if session_id == session.id {
-                // Renaming the current session — update in-place.
+                // Renaming the current session — also update the in-memory copy.
                 session.title = Some(new_name.clone());
                 session.updated_at = chrono::Utc::now();
                 cmd_ctx.session_title = session.title.clone();
                 app.session_title = Some(new_name.clone());
-                let _ = clawde_core::history::save_session(&session).await;
                 clawde_tui::update_terminal_title(Some(&new_name));
-            } else {
-                // Renaming a different session from the browser — load, rename, save.
-                match clawde_core::history::load_session(&session_id).await {
-                    Ok(mut s) => {
-                        s.title = Some(new_name.clone());
-                        s.updated_at = chrono::Utc::now();
-                        let _ = clawde_core::history::save_session(&s).await;
-                    }
-                    Err(e) => {
-                        app.status_message = Some(format!("Failed to rename session: {}", e));
-                    }
+            }
+            match clawde_core::session_store::rename_session(&session_id, &new_name).await {
+                Ok(()) => {
+                    app.status_message = Some(format!("Renamed to: {}", new_name));
+                    app.recent_sessions_pending = true;
+                    app.session_list_pending = true;
+                }
+                Err(e) => {
+                    app.status_message = Some(format!("Failed to rename session: {}", e));
                 }
             }
-            app.status_message = Some(format!("Renamed to: {}", new_name));
         }
 
         if app.permission_request.is_none() {
@@ -8429,73 +8788,9 @@ async fn run_interactive(
                     app.status_message = Some("Auto-compact complete.".to_string());
                 }
 
-                // Save session to JSONL (primary storage)
+                // Save the session through the store: transcript messages,
+                // metadata-only record, and the derived /search index.
                 let _ = clawde_core::history::save_session(&session).await;
-
-                // Also index into SQLite for /search support
-                {
-                    let db_path = clawde_core::config::Settings::config_dir().join("sessions.db");
-                    if let Ok(store) = clawde_core::SqliteSessionStore::open(&db_path) {
-                        if let Err(e) = store.save_session(
-                            &session.id,
-                            session.title.as_deref(),
-                            &session.model,
-                        ) {
-                            tracing::warn!(
-                                "Failed to save session {} to SQLite index: {}",
-                                session.id,
-                                e
-                            );
-                        }
-                        for msg in &session.messages {
-                            let content_str = match &msg.content {
-                                clawde_core::types::MessageContent::Text(t) => t.clone(),
-                                clawde_core::types::MessageContent::Blocks(blocks) => blocks
-                                    .iter()
-                                    .filter_map(|b| {
-                                        if let clawde_core::types::ContentBlock::Text { text } = b {
-                                            Some(text.as_str())
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" "),
-                            };
-                            let role = match msg.role {
-                                clawde_core::types::Role::User => "user",
-                                clawde_core::types::Role::Assistant => "assistant",
-                            };
-                            let msg_id = msg.uuid.as_deref().unwrap_or("unknown");
-                            if let Err(e) = store.save_message(
-                                &session.id,
-                                msg_id,
-                                role,
-                                &content_str,
-                                msg.cost.as_ref().map(|c| c.cost_usd),
-                                msg.turn_meta
-                                    .as_ref()
-                                    .and_then(|m| m.upstream_id.as_deref()),
-                                msg.turn_meta.as_ref().and_then(|m| m.started_at.as_deref()),
-                                msg.turn_meta
-                                    .as_ref()
-                                    .and_then(|m| m.completed_at.as_deref()),
-                            ) {
-                                tracing::warn!(
-                                    "Failed to save message {} for session {} to SQLite index: {}",
-                                    msg_id,
-                                    session.id,
-                                    e
-                                );
-                            }
-                        }
-                    } else {
-                        tracing::warn!(
-                            "Failed to open SQLite session store for session {}",
-                            session.id
-                        );
-                    }
-                }
 
                 // --- Post-task file check ---
                 // When the user asked to write/create a file, check if it was
@@ -8706,29 +9001,23 @@ async fn run_interactive(
         // from the cut count, not the pre-rewind length (which would strand
         // every new message unmirrored until exit).
         if let Some(cut) = app.pending_state_cut.take() {
-            if let Ok(path) =
-                clawde_core::session_storage::transcript_path(&transcript_project_root, &session.id)
-            {
+            let root = clawde_core::git_utils::project_root(&tool_ctx.working_dir);
+            if let Ok(path) = clawde_core::session_storage::transcript_path(&root, &session.id) {
                 let entry = clawde_core::session_storage::make_state_cut_entry(cut);
                 let _ = clawde_core::session_storage::write_transcript_entry(&path, &entry).await;
             }
-            transcript_written = transcript_written.min(cut as usize);
         }
 
         // Periodic auto-save every 30 seconds (protects against crashes)
         if last_auto_save.elapsed() >= std::time::Duration::from_secs(30) {
+            session.working_dir = Some(tool_ctx.working_dir.display().to_string());
+            session.project_root = Some(
+                clawde_core::git_utils::project_root(&tool_ctx.working_dir)
+                    .display()
+                    .to_string(),
+            );
             session.updated_at = chrono::Utc::now();
             let _ = clawde_core::history::save_session(&session).await;
-            // Mirror new messages into the project-scoped JSONL transcript so
-            // the welcome screen recents stay current even mid-session.
-            sync_transcript_to_disk(
-                &session,
-                &transcript_project_root,
-                &transcript_cwd,
-                &mut transcript_written,
-                &mut transcript_written_id,
-            )
-            .await;
             last_auto_save = std::time::Instant::now();
         }
 
@@ -8744,15 +9033,15 @@ async fn run_interactive(
     // Finalise the project transcript before terminal restore (also covers the
     // SIGTERM path where the event loop breaks and bypasses the per-turn save
     // points): mirror any remaining messages, then append the session-exit
-    // metadata (last prompt + auto-generated short title).
-    sync_transcript_to_disk(
-        &session,
-        &transcript_project_root,
-        &transcript_cwd,
-        &mut transcript_written,
-        &mut transcript_written_id,
-    )
-    .await;
+    // metadata (last prompt + auto-generated short title). The transcript root
+    // and cwd are taken from the live working directory at write time.
+    session.working_dir = Some(tool_ctx.working_dir.display().to_string());
+    session.project_root = Some(
+        clawde_core::git_utils::project_root(&tool_ctx.working_dir)
+            .display()
+            .to_string(),
+    );
+    let _ = clawde_core::history::save_session(&session).await;
     // The imported history is now durable in the session transcript (the exit
     // sync above mirrors session.messages to disk), so it is safe to record the
     // external-import watermark. Committing here (not at absorb time) means a
@@ -8761,8 +9050,9 @@ async fn run_interactive(
         commit.commit();
     }
     if !session.messages.is_empty() {
+        let transcript_root = clawde_core::git_utils::project_root(&tool_ctx.working_dir);
         if let Ok(path) =
-            clawde_core::session_storage::transcript_path(&transcript_project_root, &session.id)
+            clawde_core::session_storage::transcript_path(&transcript_root, &session.id)
         {
             // Record the most recent user prompt for cheap tail-read previews.
             if let Some(last_prompt) = session
@@ -8837,7 +9127,7 @@ async fn run_interactive(
                         if let Some(title) = title {
                             let title = title.trim().to_string();
                             if !title.is_empty() {
-                                let _ = clawde_core::session_storage::write_ai_title(
+                                let _ = clawde_core::session_store::record_generated_title(
                                     &path,
                                     &session_id,
                                     &title,
@@ -10355,6 +10645,327 @@ mod continuation_mode_tests {
                 clawde_query::ContinuationMode::SemanticVerify(_)
             ));
         });
+    }
+}
+
+#[cfg(test)]
+mod resume_request_tests {
+    use super::{effective_resume_request, resolve_resume_request_for_scope, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn no_resume_flags_start_a_new_session() {
+        assert_eq!(effective_resume_request(None, false), None);
+    }
+
+    #[test]
+    fn continue_flag_resumes_the_most_recent_session() {
+        assert_eq!(
+            effective_resume_request(None, true),
+            Some("__last__".to_string())
+        );
+    }
+
+    #[test]
+    fn explicit_resume_wins_over_continue() {
+        assert_eq!(
+            effective_resume_request(Some("session-id".to_string()), true),
+            Some("session-id".to_string())
+        );
+        assert_eq!(
+            effective_resume_request(Some("__last__".to_string()), false),
+            Some("__last__".to_string())
+        );
+    }
+
+    #[test]
+    fn all_projects_flag_parses_and_help_names_the_scope() {
+        let cli = Cli::parse_from(["clawde", "--continue", "--all-projects"]);
+        assert!(cli.all_projects);
+        assert!(cli.continue_session);
+        assert_eq!(
+            effective_resume_request(cli.resume.clone(), cli.continue_session),
+            Some("__last__".to_string())
+        );
+        let default = Cli::parse_from(["clawde"]);
+        assert!(!default.all_projects);
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--all-projects"), "{help}");
+        assert!(help.contains("all projects"), "{help}");
+        assert!(help.contains("this project"), "{help}");
+    }
+
+    #[tokio::test]
+    async fn no_id_resume_uses_the_selected_scope() {
+        let _guard = super::ENV_LOCK.lock().await;
+        let previous_home = std::env::var_os("CLAWDE_HOME");
+        let home = tempfile::tempdir().expect("scratch home");
+        std::env::set_var("CLAWDE_HOME", home.path());
+
+        let project_a = tempfile::tempdir().expect("project a");
+        let project_b = tempfile::tempdir().expect("project b");
+        let project_c = tempfile::tempdir().expect("project c");
+
+        let (id, warning) =
+            resolve_resume_request_for_scope(Some("__last__".to_string()), project_a.path(), false)
+                .await;
+        assert!(id.is_none());
+        let warning = warning.expect("empty project warning");
+        assert!(warning.contains("project"), "{warning}");
+        assert!(
+            warning.contains(&project_a.path().display().to_string()),
+            "{warning}"
+        );
+
+        let (id, warning) =
+            resolve_resume_request_for_scope(Some("__last__".to_string()), project_a.path(), true)
+                .await;
+        assert!(id.is_none());
+        assert!(warning
+            .expect("all-projects warning")
+            .contains("all projects"));
+
+        let mut session_a =
+            clawde_core::history::ConversationSession::new("test-model".to_string());
+        session_a.working_dir = Some(project_a.path().display().to_string());
+        session_a.messages = vec![
+            clawde_core::types::Message::user("from a"),
+            clawde_core::types::Message::assistant("ok"),
+        ];
+        clawde_core::history::save_session(&session_a)
+            .await
+            .expect("save a");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let mut session_b =
+            clawde_core::history::ConversationSession::new("test-model".to_string());
+        session_b.working_dir = Some(project_b.path().display().to_string());
+        session_b.messages = vec![
+            clawde_core::types::Message::user("from b"),
+            clawde_core::types::Message::assistant("ok"),
+        ];
+        clawde_core::history::save_session(&session_b)
+            .await
+            .expect("save b");
+
+        let (id, warning) =
+            resolve_resume_request_for_scope(Some("__last__".to_string()), project_a.path(), false)
+                .await;
+        assert_eq!(id.as_deref(), Some(session_a.id.as_str()));
+        assert!(warning.is_none());
+
+        let (id, warning) =
+            resolve_resume_request_for_scope(Some("__last__".to_string()), project_b.path(), false)
+                .await;
+        assert_eq!(id.as_deref(), Some(session_b.id.as_str()));
+        assert!(warning.is_none());
+
+        let (id, _) =
+            resolve_resume_request_for_scope(Some("__last__".to_string()), project_c.path(), false)
+                .await;
+        assert!(id.is_none());
+
+        let (id, warning) =
+            resolve_resume_request_for_scope(Some("__last__".to_string()), project_c.path(), true)
+                .await;
+        assert_eq!(id.as_deref(), Some(session_b.id.as_str()));
+        assert!(warning.is_none());
+
+        let (id, warning) =
+            resolve_resume_request_for_scope(Some(session_b.id.clone()), project_a.path(), false)
+                .await;
+        assert_eq!(id.as_deref(), Some(session_b.id.as_str()));
+        assert!(warning.is_none());
+
+        match previous_home {
+            Some(value) => std::env::set_var("CLAWDE_HOME", value),
+            None => std::env::remove_var("CLAWDE_HOME"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod resume_working_dir_tests {
+    use super::{resolve_resume_working_dir, Config, CostTracker};
+
+    #[test]
+    fn valid_saved_directory_wins_and_reports_the_switch() {
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        let resolved = resolve_resume_working_dir(
+            Some(project_a.path().display().to_string().as_str()),
+            project_b.path(),
+        );
+        assert_eq!(resolved.working_dir, project_a.path());
+        let notice = resolved.notice.expect("switch notice");
+        assert!(!notice.is_warning);
+        assert_eq!(
+            notice.text,
+            format!(
+                "Resumed session from {}. Working directory is {}.",
+                project_a.path().display(),
+                project_a.path().display()
+            )
+        );
+    }
+
+    #[test]
+    fn missing_saved_directory_keeps_current_and_warns() {
+        let current = tempfile::tempdir().unwrap();
+        let missing = current.path().join("gone");
+        let resolved = resolve_resume_working_dir(
+            Some(missing.display().to_string().as_str()),
+            current.path(),
+        );
+        assert_eq!(resolved.working_dir, current.path());
+        let notice = resolved.notice.expect("missing-directory warning");
+        assert!(notice.is_warning);
+        assert!(notice.text.contains("is missing"));
+        assert!(notice.text.contains(&current.path().display().to_string()));
+    }
+
+    #[test]
+    fn saved_file_is_not_treated_as_a_directory() {
+        let current = tempfile::tempdir().unwrap();
+        let file = current.path().join("not-a-dir.txt");
+        std::fs::write(&file, "x").unwrap();
+        let resolved =
+            resolve_resume_working_dir(Some(file.display().to_string().as_str()), current.path());
+        assert_eq!(resolved.working_dir, current.path());
+        let notice = resolved.notice.expect("file warning");
+        assert!(notice.is_warning);
+        assert!(notice.text.contains("is not a directory"));
+    }
+
+    #[test]
+    fn same_directory_has_no_switch_notice() {
+        let current = tempfile::tempdir().unwrap();
+        let resolved = resolve_resume_working_dir(
+            Some(current.path().display().to_string().as_str()),
+            current.path(),
+        );
+        assert_eq!(resolved.working_dir, current.path());
+        assert!(resolved.notice.is_none());
+    }
+
+    #[test]
+    fn absent_saved_directory_keeps_current_silently() {
+        let current = tempfile::tempdir().unwrap();
+        let resolved = resolve_resume_working_dir(None, current.path());
+        assert_eq!(resolved.working_dir, current.path());
+        assert!(resolved.notice.is_none());
+    }
+
+    #[test]
+    fn sync_live_project_fields_moves_all_tui_project_state() {
+        use super::sync_live_project_fields;
+        use clawde_commands::CommandContext;
+        use clawde_tui::App;
+
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        for (project, branch) in [
+            (project_a.path(), "branch-a"),
+            (project_b.path(), "branch-b"),
+        ] {
+            std::fs::create_dir_all(project.join(".clawde")).unwrap();
+            std::fs::write(project.join(".clawde/settings.json"), "{}").unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(project)
+                .status()
+                .unwrap()
+                .success());
+            assert!(std::process::Command::new("git")
+                .args(["checkout", "-q", "-b", branch])
+                .current_dir(project)
+                .status()
+                .unwrap()
+                .success());
+            assert!(std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init",
+                ])
+                .current_dir(project)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.set_working_directory(project_b.path());
+        app.config.project_dir = Some(project_b.path().to_path_buf());
+        app.mcp_project_root = Some(project_b.path().to_path_buf());
+        app.session_browser.visible = true;
+        app.session_list_pending = false;
+        app.recent_sessions_pending = false;
+        let mut cmd_ctx = CommandContext {
+            config: Config {
+                project_dir: Some(project_b.path().to_path_buf()),
+                ..Default::default()
+            },
+            cost_tracker: CostTracker::new(),
+            messages: Vec::new(),
+            working_dir: project_b.path().to_path_buf(),
+            session_id: "sync-test".to_string(),
+            session_title: None,
+            remote_session_url: None,
+            mcp_manager: None,
+            mcp_auth_runner: None,
+            provider_registry: None,
+            test_provider: None,
+            effort: None,
+            tool_use_tracker: None,
+            autonomy: None,
+            transient_prev_config: None,
+        };
+
+        sync_live_project_fields(project_a.path(), &mut cmd_ctx, &mut app);
+
+        assert_eq!(cmd_ctx.working_dir, project_a.path());
+        assert_eq!(
+            cmd_ctx.config.project_dir.as_deref(),
+            Some(project_a.path())
+        );
+        assert_eq!(app.config.project_dir.as_deref(), Some(project_a.path()));
+        assert_eq!(
+            app.current_dir.as_deref(),
+            Some(project_a.path().display().to_string().as_str())
+        );
+        assert_eq!(app.git_branch.as_deref(), Some("branch-a"));
+        assert_eq!(app.mcp_project_root.as_deref(), Some(project_a.path()));
+        assert!(app.recent_sessions_pending);
+        assert!(app.session_list_pending);
+    }
+
+    #[test]
+    fn resume_notice_sets_status_and_persistent_system_message() {
+        use super::{show_resume_notice, ResumeNotice};
+        use clawde_tui::app::SystemMessageStyle;
+        use clawde_tui::App;
+
+        let mut app = App::new(Config::default(), CostTracker::new());
+        let notice = ResumeNotice {
+            text: "Resumed session from /a. Working directory is /a.".to_string(),
+            is_warning: false,
+        };
+        show_resume_notice(&mut app, &notice);
+        assert_eq!(app.status_message.as_deref(), Some(notice.text.as_str()));
+        assert!(
+            app.system_annotations
+                .iter()
+                .any(|annotation| annotation.text == notice.text
+                    && annotation.style == SystemMessageStyle::Info),
+            "notice should persist as a system annotation"
+        );
     }
 }
 

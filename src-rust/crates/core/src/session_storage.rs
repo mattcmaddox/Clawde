@@ -624,7 +624,11 @@ pub fn migrate_cwd_transcript_buckets(config_dir: &Path) -> usize {
 /// Returns `crate::ClaudeError::Other` if `session_id` contains path components
 /// (`/`, `\`, or `..`) that could be used for directory traversal (issue #204).
 pub fn transcript_path(project_root: &Path, session_id: &str) -> crate::Result<PathBuf> {
-    if session_id.contains('/') || session_id.contains('\\') || session_id.contains("..") {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
         return Err(crate::ClaudeError::Other(
             "session_id contains illegal characters".into(),
         ));
@@ -918,6 +922,20 @@ pub async fn write_ai_title(path: &Path, session_id: &str, ai_title: &str) -> cr
     let entry = TranscriptEntry::AiTitle(AiTitleEntry {
         session_id: session_id.to_string(),
         ai_title: ai_title.to_string(),
+    });
+    write_transcript_entry(path, &entry).await
+}
+
+/// Append a `custom-title` metadata entry set by the user (`/rename`, browser
+/// rename). The last `custom-title` in the file wins in tail reads.
+pub async fn write_custom_title(
+    path: &Path,
+    session_id: &str,
+    custom_title: &str,
+) -> crate::Result<()> {
+    let entry = TranscriptEntry::CustomTitle(CustomTitleEntry {
+        session_id: session_id.to_string(),
+        custom_title: custom_title.to_string(),
     });
     write_transcript_entry(path, &entry).await
 }

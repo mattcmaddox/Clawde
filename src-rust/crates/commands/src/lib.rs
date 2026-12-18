@@ -1918,20 +1918,33 @@ impl SlashCommand for ResumeCommand {
         vec!["r", "continue"]
     }
     fn description(&self) -> &str {
-        "Resume a previous conversation"
+        "Resume a previous conversation (current project by default)"
+    }
+    fn help(&self) -> &str {
+        "Usage: /resume [session-id]\n\n\
+         With no ID, resumes the most recent session in the current project.\n\
+         An explicit ID works from any project.\n\n\
+         Examples:\n\
+           /resume             \u{2014} resume the latest session for this project\n\
+           /resume <session-id> \u{2014} resume a session from any project"
     }
 
-    async fn execute(&self, args: &str, _ctx: &mut CommandContext) -> CommandResult {
-        if args.is_empty() {
-            let sessions = clawde_core::history::list_sessions().await;
-            if sessions.is_empty() {
-                return CommandResult::Message("No previous sessions found.".to_string());
-            }
-            let last = &sessions[0];
-            match clawde_core::history::load_session(&last.id).await {
+    async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {
+        if args.trim().is_empty() {
+            let project_root = clawde_core::git_utils::project_root(&ctx.working_dir);
+            let latest =
+                clawde_core::session_store::latest_session_in_scope(&project_root, false).await;
+            let Some(latest) = latest else {
+                return CommandResult::Message(format!(
+                    "No saved sessions for this project yet. Project: {}",
+                    project_root.display()
+                ));
+            };
+            let last_id = &latest.summary.session_id;
+            match clawde_core::history::load_session(last_id).await {
                 Ok(session) => CommandResult::ResumeSession(session),
                 Err(e) => {
-                    CommandResult::Error(format!("Failed to load session {}: {}", last.id, e))
+                    CommandResult::Error(format!("Failed to load session {}: {}", last_id, e))
                 }
             }
         } else {

@@ -258,6 +258,63 @@ impl SlashCommand for TasksCommand {
 
 // ---- /session ------------------------------------------------------------
 
+fn scoped_session_label(entry: &clawde_core::session_store::ScopedSessionSummary) -> String {
+    let summary = &entry.summary;
+    summary
+        .title
+        .clone()
+        .or_else(|| summary.ai_title.clone())
+        .or_else(|| summary.last_prompt.clone())
+        .map(|text| {
+            text.lines()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_string())
+                .unwrap_or_else(|| "(untitled)".to_string())
+        })
+        .unwrap_or_else(|| "(untitled)".to_string())
+}
+
+fn push_scoped_session_lines(
+    output: &mut String,
+    sessions: &[clawde_core::session_store::ScopedSessionSummary],
+    all_projects: bool,
+    current_id: &str,
+    limit: usize,
+) {
+    for entry in sessions.iter().take(limit) {
+        let summary = &entry.summary;
+        let updated = chrono::DateTime::<chrono::Utc>::from(summary.mtime)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let id_short = &summary.session_id[..summary.session_id.len().min(8)];
+        let marker = if summary.session_id == current_id {
+            " \u{25C0} current"
+        } else {
+            ""
+        };
+        if all_projects {
+            output.push_str(&format!(
+                "  {} | {} | {} messages | {} | {}{}\n",
+                id_short,
+                updated,
+                summary.message_count,
+                scoped_session_label(entry),
+                entry.project_root.display(),
+                marker,
+            ));
+        } else {
+            output.push_str(&format!(
+                "  {} | {} | {} messages | {}{}\n",
+                id_short,
+                updated,
+                summary.message_count,
+                scoped_session_label(entry),
+                marker,
+            ));
+        }
+    }
+}
+
 #[async_trait]
 impl SlashCommand for SessionCommand {
     fn name(&self) -> &str {
@@ -269,19 +326,36 @@ impl SlashCommand for SessionCommand {
     fn description(&self) -> &str {
         "Show or manage conversation sessions"
     }
+    fn help(&self) -> &str {
+        "Usage: /session [list [--all] | delete <session-id> | prune [--all] [days]]\n\n\
+         Commands without --all use the current project only.\n\
+         Explicit session IDs work from any project.\n\n\
+         Examples:\n\
+           /session list              \u{2014} list sessions for this project\n\
+           /session list --all        \u{2014} list sessions across all projects\n\
+           /session prune --all 30    \u{2014} delete sessions older than 30 days\n\
+           /session delete <id>       \u{2014} delete a session from any project"
+    }
     fn arg_completions(&self, partial: &str) -> Vec<ArgCompletion> {
-        let completions = vec!["list", "delete", "prune"];
+        let completions = vec![
+            ("list", "List sessions for this project"),
+            ("list --all", "List sessions across all projects"),
+            ("delete", "Delete a session by ID (any project)"),
+            (
+                "prune",
+                "Delete this project's sessions older than N days (default: 30)",
+            ),
+            (
+                "prune --all",
+                "Delete sessions older than N days across all projects",
+            ),
+        ];
         completions
             .into_iter()
-            .filter(|c| c.starts_with(partial))
-            .map(|c| ArgCompletion {
+            .filter(|(c, _)| c.starts_with(partial))
+            .map(|(c, description)| ArgCompletion {
                 value: c.to_string(),
-                description: match c {
-                    "list" => "List all saved sessions".to_string(),
-                    "delete" => "Delete a session by ID".to_string(),
-                    "prune" => "Delete sessions older than N days (default: 30)".to_string(),
-                    _ => String::new(),
-                },
+                description: description.to_string(),
                 available: true,
             })
             .collect()
@@ -289,26 +363,39 @@ impl SlashCommand for SessionCommand {
 
     async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {
         let trimmed = args.trim();
-        if trimmed == "list" {
-            let sessions = clawde_core::history::list_sessions().await;
-            if sessions.is_empty() {
-                CommandResult::Message("No saved sessions found.".to_string())
-            } else {
-                let mut output = String::from("Recent sessions:\n\n");
-                for sess in sessions.iter().take(10) {
-                    let updated = sess.updated_at.format("%Y-%m-%d %H:%M").to_string();
-                    let id_short = &sess.id[..sess.id.len().min(8)];
-                    output.push_str(&format!(
-                        "  {} | {} | {} messages | {}\n",
-                        id_short,
-                        updated,
-                        sess.messages.len(),
-                        sess.title.as_deref().unwrap_or("(untitled)")
-                    ));
-                }
-                output.push_str("\nUse /resume <id> to resume a session.");
-                CommandResult::Message(output)
+        let project_root = clawde_core::git_utils::project_root(&ctx.working_dir);
+        if trimmed == "list" || trimmed.starts_with("list ") {
+            let rest = trimmed.strip_prefix("list").unwrap_or("").trim();
+            let all_projects = rest == "--all";
+            if !rest.is_empty() && !all_projects {
+                return CommandResult::Error(
+                    "Usage: /session list [--all]\n\n\
+                     Lists sessions for the current project by default.\n\
+                     Use --all to include every project."
+                        .to_string(),
+                );
             }
+            let sessions =
+                clawde_core::session_store::list_sessions_in_scope(&project_root, all_projects)
+                    .await;
+            if sessions.is_empty() {
+                return CommandResult::Message(if all_projects {
+                    "No saved sessions found in any project.".to_string()
+                } else {
+                    format!(
+                        "No saved sessions for this project yet. Project: {}",
+                        project_root.display()
+                    )
+                });
+            }
+            let mut output = if all_projects {
+                String::from("Recent sessions across all projects:\n\n")
+            } else {
+                format!("Recent sessions in {}:\n\n", project_root.display())
+            };
+            push_scoped_session_lines(&mut output, &sessions, all_projects, &ctx.session_id, 10);
+            output.push_str("\nUse /resume <id> to resume a session.");
+            CommandResult::Message(output)
         } else if trimmed.is_empty() {
             // If a bridge remote URL is active, show it prominently.
             if let Some(ref url) = ctx.remote_session_url {
@@ -328,8 +415,17 @@ impl SlashCommand for SessionCommand {
                     ctx.session_id,
                 ))
             } else {
-                // Show current session info + recent sessions list.
-                let sessions = clawde_core::history::list_sessions().await;
+                // Show current session info + recent sessions for this project.
+                let sessions = clawde_core::session_store::list_project_sessions(&project_root)
+                    .await
+                    .unwrap_or_default();
+                let scoped: Vec<_> = sessions
+                    .into_iter()
+                    .map(|summary| clawde_core::session_store::ScopedSessionSummary {
+                        summary,
+                        project_root: project_root.clone(),
+                    })
+                    .collect();
                 let mut output = format!(
                     "Current session\n\
                      \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
@@ -343,27 +439,17 @@ impl SlashCommand for SessionCommand {
                     ctx.config.effective_model()
                 );
 
-                if !sessions.is_empty() {
-                    output.push_str("\nRecent sessions:\n\n");
-                    for sess in sessions.iter().take(5) {
-                        let updated = sess.updated_at.format("%Y-%m-%d %H:%M").to_string();
-                        let id_short = &sess.id[..sess.id.len().min(8)];
-                        let marker = if sess.id == ctx.session_id {
-                            " \u{25C0} current"
-                        } else {
-                            ""
-                        };
-                        output.push_str(&format!(
-                            "  {} | {} | {} messages | {}{}\n",
-                            id_short,
-                            updated,
-                            sess.messages.len(),
-                            sess.title.as_deref().unwrap_or("(untitled)"),
-                            marker,
-                        ));
-                    }
-                    output
-                        .push_str("\nUse /session list for all sessions, /resume <id> to switch.");
+                if scoped.is_empty() {
+                    output.push_str(&format!(
+                        "\nNo saved sessions for this project yet.\nProject: {}",
+                        project_root.display()
+                    ));
+                } else {
+                    output.push_str("\nRecent sessions in this project:\n\n");
+                    push_scoped_session_lines(&mut output, &scoped, false, &ctx.session_id, 5);
+                    output.push_str(
+                        "\nUse /session list --all for all projects, /resume <id> to switch.",
+                    );
                 }
 
                 CommandResult::Message(output)
@@ -374,7 +460,7 @@ impl SlashCommand for SessionCommand {
                 return CommandResult::Error(
                     "Usage: /session delete <session-id>\n\n\
                      Delete a session and all its transcripts.\n\
-                     Use /session list to find session IDs."
+                     Use /session list --all to find session IDs."
                         .to_string(),
                 );
             }
@@ -390,41 +476,85 @@ impl SlashCommand for SessionCommand {
                 )),
                 Err(e) => CommandResult::Error(format!("Failed to delete session: {e}")),
             }
-        } else if trimmed.starts_with("prune ") {
-            let rest = trimmed.strip_prefix("prune ").unwrap_or("").trim();
-            let days: u64 = rest.parse().unwrap_or(30);
+        } else if trimmed == "prune" || trimmed.starts_with("prune ") {
+            let rest = trimmed.strip_prefix("prune").unwrap_or("").trim();
+            let mut all_projects = false;
+            let mut days_arg: Option<u64> = None;
+            let mut valid = true;
+            for token in rest.split_whitespace() {
+                if token == "--all" {
+                    all_projects = true;
+                } else if let Ok(days) = token.parse::<u64>() {
+                    if days_arg.replace(days).is_some() {
+                        valid = false;
+                    }
+                } else {
+                    valid = false;
+                }
+            }
+            if !valid {
+                return CommandResult::Error(
+                    "Usage: /session prune [--all] [days]\n\n\
+                     Deletes sessions older than N days for the current project.\n\
+                     Use --all to prune sessions across every project."
+                        .to_string(),
+                );
+            }
+            let days = days_arg.unwrap_or(30);
             if days == 0 {
                 return CommandResult::Error("Days must be at least 1.".to_string());
             }
-            let sessions = clawde_core::history::list_sessions().await;
+            let sessions =
+                clawde_core::session_store::list_sessions_in_scope(&project_root, all_projects)
+                    .await;
             let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
-            let stale: Vec<_> = sessions
-                .iter()
-                .filter(|s| s.updated_at < cutoff && s.id != ctx.session_id)
-                .collect();
+            let mut stale: Vec<String> = Vec::new();
+            for entry in sessions {
+                let id = entry.summary.session_id;
+                if id == ctx.session_id {
+                    continue;
+                }
+                let updated_at = match clawde_core::history::load_session(&id).await {
+                    Ok(session) => session.updated_at,
+                    Err(_) => chrono::DateTime::<chrono::Utc>::from(entry.summary.mtime),
+                };
+                if updated_at < cutoff {
+                    stale.push(id);
+                }
+            }
             if stale.is_empty() {
+                let scope = if all_projects {
+                    "in any project".to_string()
+                } else {
+                    format!("for project {}", project_root.display())
+                };
                 return CommandResult::Message(format!(
-                    "No sessions older than {days} day{} found.",
+                    "No sessions older than {days} day{} found {scope}.",
                     if days == 1 { "" } else { "s" }
                 ));
             }
             let mut deleted = 0;
-            for session in &stale {
-                if clawde_core::history::delete_session(&session.id)
+            for session_id in &stale {
+                if clawde_core::history::delete_session(session_id)
                     .await
                     .is_ok()
                 {
                     deleted += 1;
                 }
             }
+            let scope = if all_projects {
+                "across all projects".to_string()
+            } else {
+                format!("from project {}", project_root.display())
+            };
             CommandResult::Message(format!(
-                "Pruned {deleted} session{} older than {days} day{}.",
+                "Pruned {deleted} session{} older than {days} day{} {scope}.",
                 if deleted == 1 { "" } else { "s" },
                 if days == 1 { "" } else { "s" }
             ))
         } else {
             CommandResult::Error(format!(
-                "Unknown subcommand: {}\n\nUsage: /session [list|delete|prune]",
+                "Unknown subcommand: {}\n\nUsage: /session [list|delete|prune] (--all is supported for list and prune)",
                 args
             ))
         }
@@ -457,21 +587,23 @@ impl SlashCommand for HistoryCommand {
          errored, committed, uncommitted, no edits).\n\n\
          Keys: type to filter (every word must match, best match first, matches\n\
          highlighted), Up/Down or j/k to move, Home/End to jump, PgUp/PgDn to\n\
-         page, Enter to resume, ^F to cycle the status filter, ^D to delete\n\
-         (confirmed), ^E to export, ^B to fork into a new session, ^T to\n\
-         regenerate the model title, ^R to rename, F5 to reload. A filter term\n\
-         given here pre-fills the search box (e.g. /history karaoke).\n\n\
+         page, Enter to resume, Tab to switch Project / All projects scope,\n\
+         ^F to cycle the status filter, ^D to delete (confirmed), ^E to export,\n\
+         ^B to fork into a new session, ^T to regenerate the model title,\n\
+         ^R to rename, F5 to reload. A filter term given here pre-fills the\n\
+         search box (e.g. /history karaoke).\n\n\
          Headless (--print) or non-TUI: lists the most recent sessions for\n\
          the current project (the git repo root, or the working directory\n\
          when not in a repo), newest first, with timestamps and titles, plus\n\
          pointers to the on-disk stores.\n\n\
-         See also: /session list (all sessions), /resume <id>, /stats."
+         See also: /session list --all, /resume <id>, /stats."
     }
 
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         let project_root = clawde_core::git_utils::project_root(&ctx.working_dir);
 
-        let sessions = match clawde_core::session_storage::list_sessions(&project_root).await {
+        let sessions = match clawde_core::session_store::list_project_sessions(&project_root).await
+        {
             Ok(s) => s,
             Err(e) => return CommandResult::Error(format!("Failed to read session history: {e}")),
         };
@@ -514,7 +646,7 @@ impl SlashCommand for HistoryCommand {
             }
             if sessions.len() > 15 {
                 lines.push(format!(
-                    "  ... and {} more (use /session list)",
+                    "  ... and {} more (use /session list --all)",
                     sessions.len() - 15
                 ));
             }
@@ -523,10 +655,15 @@ impl SlashCommand for HistoryCommand {
         lines.push(String::new());
         lines.push("Where history lives:".to_string());
         lines.push(
-            "  - Session store:    ~/.clawde/sessions/<id>.json    (/session, /resume)".to_string(),
+            "  - Session metadata: ~/.clawde/sessions/<id>.json  (model, cwd, tags; not messages)"
+                .to_string(),
         );
         lines.push(
-            "  - Project history:  ~/.clawde/projects/<dir>/<id>.jsonl  (recents, /stats)"
+            "  - Transcript store: ~/.clawde/projects/<base64(root)>/<id>.jsonl  (canonical messages)"
+                .to_string(),
+        );
+        lines.push(
+            "  - Search index:     ~/.clawde/sessions.db  (/search only; derived, never for lists/resume)"
                 .to_string(),
         );
         lines.push(
@@ -594,11 +731,15 @@ mod tests {
     use std::path::PathBuf;
 
     fn test_ctx(session_id: &str) -> CommandContext {
+        test_ctx_in(PathBuf::from("."), session_id)
+    }
+
+    fn test_ctx_in(working_dir: PathBuf, session_id: &str) -> CommandContext {
         CommandContext {
             config: clawde_core::config::Config::default(),
             cost_tracker: clawde_core::cost::CostTracker::new(),
             messages: vec![],
-            working_dir: PathBuf::from("."),
+            working_dir,
             session_id: session_id.to_string(),
             session_title: None,
             remote_session_url: None,
@@ -611,6 +752,24 @@ mod tests {
             autonomy: None,
             transient_prev_config: None,
         }
+    }
+
+    async fn save_scoped_session(project: &std::path::Path, title: &str, age_days: i64) -> String {
+        let mut session = clawde_core::history::ConversationSession::new("test-model".to_string());
+        session.title = Some(title.to_string());
+        session.working_dir = Some(project.display().to_string());
+        session.messages = vec![
+            clawde_core::types::Message::user(format!("hello {title}")),
+            clawde_core::types::Message::assistant("hi"),
+        ];
+        if age_days > 0 {
+            session.updated_at = chrono::Utc::now() - chrono::Duration::days(age_days);
+        }
+        let id = session.id.clone();
+        clawde_core::history::save_session(&session)
+            .await
+            .expect("save scoped session");
+        id
     }
 
     #[tokio::test]
@@ -690,5 +849,140 @@ mod tests {
             }
             other => panic!("expected Error, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn session_list_and_resume_use_project_scope_and_allow_all_or_explicit_ids() {
+        let _home = crate::keys::tests::TestHome::new();
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        let id_a = save_scoped_session(project_a.path(), "Alpha project session", 0).await;
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let id_b = save_scoped_session(project_b.path(), "Beta project session", 0).await;
+
+        let mut ctx_a = test_ctx_in(project_a.path().to_path_buf(), "active-session");
+        match SessionCommand.execute("list", &mut ctx_a).await {
+            CommandResult::Message(msg) => {
+                assert!(msg.contains("Alpha project session"), "{msg}");
+                assert!(!msg.contains("Beta project session"), "{msg}");
+                assert!(
+                    msg.contains(&project_a.path().display().to_string()),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+
+        match SessionCommand.execute("list --all", &mut ctx_a).await {
+            CommandResult::Message(msg) => {
+                assert!(msg.contains("Alpha project session"), "{msg}");
+                assert!(msg.contains("Beta project session"), "{msg}");
+                assert!(
+                    msg.contains(&project_a.path().display().to_string()),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains(&project_b.path().display().to_string()),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+
+        match crate::ResumeCommand.execute("", &mut ctx_a).await {
+            CommandResult::ResumeSession(session) => assert_eq!(session.id, id_a),
+            other => panic!("expected ResumeSession, got {:?}", other),
+        }
+
+        match crate::ResumeCommand.execute(&id_b, &mut ctx_a).await {
+            CommandResult::ResumeSession(session) => assert_eq!(session.id, id_b),
+            other => panic!("expected cross-project ResumeSession, got {:?}", other),
+        }
+
+        let mut ctx_b = test_ctx_in(project_b.path().to_path_buf(), "active-session");
+        match SessionCommand.execute("list", &mut ctx_b).await {
+            CommandResult::Message(msg) => {
+                assert!(msg.contains("Beta project session"), "{msg}");
+                assert!(!msg.contains("Alpha project session"), "{msg}");
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+        match crate::ResumeCommand.execute("", &mut ctx_b).await {
+            CommandResult::ResumeSession(session) => assert_eq!(session.id, id_b),
+            other => panic!("expected ResumeSession, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_list_and_resume_name_scope_when_empty() {
+        let _home = crate::keys::tests::TestHome::new();
+        let project = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx_in(project.path().to_path_buf(), "active-session");
+        match SessionCommand.execute("list", &mut ctx).await {
+            CommandResult::Message(msg) => {
+                assert!(
+                    msg.contains("No saved sessions for this project yet"),
+                    "{msg}"
+                );
+                assert!(msg.contains(&project.path().display().to_string()), "{msg}");
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+        match crate::ResumeCommand.execute("", &mut ctx).await {
+            CommandResult::Message(msg) => {
+                assert!(
+                    msg.contains("No saved sessions for this project yet"),
+                    "{msg}"
+                );
+                assert!(msg.contains(&project.path().display().to_string()), "{msg}");
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_prune_is_project_scoped_and_all_flag_prunes_every_project() {
+        let _home = crate::keys::tests::TestHome::new();
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        let old_a = save_scoped_session(project_a.path(), "Old A", 60).await;
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let old_b = save_scoped_session(project_b.path(), "Old B", 60).await;
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let fresh_a = save_scoped_session(project_a.path(), "Fresh A", 0).await;
+
+        let mut ctx_a = test_ctx_in(project_a.path().to_path_buf(), "active-session");
+        match SessionCommand.execute("prune 30", &mut ctx_a).await {
+            CommandResult::Message(msg) => {
+                assert!(msg.contains("Pruned 1 session"), "{msg}");
+                assert!(
+                    msg.contains(&project_a.path().display().to_string()),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+        assert!(
+            clawde_core::history::load_session(&old_a).await.is_err(),
+            "old session in current project is pruned"
+        );
+        assert!(
+            clawde_core::history::load_session(&old_b).await.is_ok(),
+            "old session in another project is kept"
+        );
+        assert!(clawde_core::history::load_session(&fresh_a).await.is_ok());
+
+        match SessionCommand.execute("prune --all 30", &mut ctx_a).await {
+            CommandResult::Message(msg) => {
+                assert!(msg.contains("Pruned 1 session"), "{msg}");
+                assert!(msg.contains("across all projects"), "{msg}");
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+        assert!(
+            clawde_core::history::load_session(&old_b).await.is_err(),
+            "--all prunes another project's stale session"
+        );
+        assert!(clawde_core::history::load_session(&fresh_a).await.is_ok());
     }
 }

@@ -2223,6 +2223,7 @@ fn context_label(ctx: &clawde_core::keybindings::KeyContext) -> &'static str {
         KeyContext::KatbanControls => "Katban Controls",
         KeyContext::AgentsMenu => "/agents Menu",
         KeyContext::TextEditor => "Text Editor",
+        KeyContext::SessionBrowser => "Session Browser",
     }
 }
 
@@ -2403,6 +2404,7 @@ pub fn render_keybindings_overlay(
             "openCommandPalette" => "Command palette",
             "openKatbanControls" => "Katban controls",
             "openOllamaConfig" => "Ollama config screen",
+            "toggleScope" => "Switch project scope",
             _ => &action,
         };
 

@@ -443,9 +443,26 @@ fn headless_resume_survives_two_processes_and_tool_result_boundary() {
     let session: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(session_path).expect("saved session"))
             .expect("valid saved session JSON");
-    assert!(session["messages"]
-        .as_array()
-        .is_some_and(|messages| messages.len() >= 3));
+    assert!(
+        session["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.is_empty()),
+        "the session record must be metadata-only after migration"
+    );
+    let project_root = clawde_core::git_utils::project_root(&fixture);
+    let transcript_path = clawde_core::session_storage::transcript_dir_in(&home, &project_root)
+        .join(format!("{session_id}.jsonl"));
+    let transcript = std::fs::read_to_string(&transcript_path).expect("saved project transcript");
+    let message_lines = transcript
+        .lines()
+        .filter(|line| {
+            line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"")
+        })
+        .count();
+    assert!(
+        message_lines >= 3,
+        "the project transcript must hold the full conversation"
+    );
 
     std::fs::remove_dir_all(fixture).expect("remove fixture");
     std::fs::remove_dir_all(home).expect("remove home");
@@ -983,5 +1000,175 @@ fn headless_task_context_reaches_provider_and_eval_toggle_suppresses_it() {
     );
 
     std::fs::remove_dir_all(fixture).expect("remove fixture");
+    std::fs::remove_dir_all(home).expect("remove home");
+}
+
+/// Headless resume launched from a different project must move the model
+/// context, state replay, and transcript writes to the session's saved folder
+/// without overwriting that saved working directory with the launch folder.
+#[test]
+fn headless_resume_from_other_project_adopts_saved_working_directory() {
+    let base = std::env::temp_dir().join(format!(
+        "clawde-resume-cwd-fixture-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let home =
+        std::env::temp_dir().join(format!("clawde-resume-cwd-home-{}", uuid::Uuid::new_v4()));
+    let project_a = base.join("project-a");
+    let project_b = base.join("project-b");
+    std::fs::create_dir_all(&project_a).expect("project a");
+    std::fs::create_dir_all(&project_b).expect("project b");
+    std::fs::create_dir_all(&home).expect("home");
+
+    for (project, branch, memory) in [
+        (&project_a, "branch-a", "PROJECT_A_MEMORY_RULE"),
+        (&project_b, "branch-b", "PROJECT_B_MEMORY_RULE"),
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(project)
+                .status()
+                .expect("git init")
+                .success(),
+            "git init failed in {}",
+            project.display()
+        );
+        assert!(
+            Command::new("git")
+                .args(["checkout", "-q", "-b", branch])
+                .current_dir(project)
+                .status()
+                .expect("git checkout")
+                .success(),
+            "git checkout -b failed in {}",
+            project.display()
+        );
+        std::fs::write(project.join("AGENTS.md"), format!("{memory}\n")).expect("write AGENTS.md");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind resume-cwd fixture");
+    let address = listener.local_addr().expect("fixture address");
+    let request_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bodies_for_server = request_bodies.clone();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept provider request");
+            let body = read_request(&mut stream);
+            bodies_for_server.lock().unwrap().push(body);
+            write_response(
+                &mut stream,
+                "200 OK",
+                resumed_response(),
+                "text/event-stream",
+            );
+        }
+    });
+
+    let api_base = format!("http://{}", address);
+    let session_id = "cross-project-resume-session";
+    let context_args = |cwd: &Path| {
+        let mut args = common_args(&api_base, cwd, session_id);
+        args.retain(|arg| arg != "--bare");
+        args
+    };
+
+    let first = run_child(
+        spawn_child(&context_args(&project_a), "SEED_PROJECT_A_SESSION", &home),
+        Duration::from_secs(30),
+    );
+    assert!(
+        first.status.success(),
+        "seed run must succeed; stderr={}\nstdout={}",
+        String::from_utf8_lossy(&first.stderr),
+        String::from_utf8_lossy(&first.stdout)
+    );
+
+    let mut second_args = context_args(&project_b);
+    second_args.extend(["--resume".to_string(), session_id.to_string()]);
+    let second = run_child(
+        spawn_child(&second_args, "RESUME_FROM_PROJECT_B", &home),
+        Duration::from_secs(30),
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        second.status.success(),
+        "resume from project B must succeed; stderr={}\nstdout={}",
+        stderr,
+        String::from_utf8_lossy(&second.stdout)
+    );
+    assert!(
+        stderr.contains(&format!(
+            "Resumed session from {}. Working directory is {}.",
+            project_a.display(),
+            project_a.display()
+        )),
+        "switch notice must go to stderr: {stderr}"
+    );
+    server.join().expect("provider fixture server");
+
+    let bodies = request_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "expected seed + resumed request bodies");
+    let resumed_body = bodies
+        .iter()
+        .find(|body| body.contains("RESUME_FROM_PROJECT_B"))
+        .expect("resumed request body");
+    let a_path = project_a.display().to_string();
+    let b_path = project_b.display().to_string();
+    for marker in [
+        "PROJECT_A_MEMORY_RULE".to_string(),
+        "branch-a".to_string(),
+        format!("Working directory: {a_path}"),
+        "SEED_PROJECT_A_SESSION".to_string(),
+    ] {
+        assert!(
+            resumed_body.contains(&marker),
+            "resumed request must carry project A's context/message; missing '{marker}': {resumed_body}"
+        );
+    }
+    for marker in [
+        "PROJECT_B_MEMORY_RULE".to_string(),
+        "branch-b".to_string(),
+        format!("Working directory: {b_path}"),
+    ] {
+        assert!(
+            !resumed_body.contains(&marker),
+            "resumed request must not carry project B's launch context; found '{marker}'"
+        );
+    }
+
+    let root_a = clawde_core::git_utils::project_root(&project_a);
+    let root_b = clawde_core::git_utils::project_root(&project_b);
+    let transcript_a = clawde_core::session_storage::transcript_dir_in(&home, &root_a)
+        .join(format!("{session_id}.jsonl"));
+    let transcript_b = clawde_core::session_storage::transcript_dir_in(&home, &root_b)
+        .join(format!("{session_id}.jsonl"));
+    let transcript = std::fs::read_to_string(&transcript_a).expect("project A transcript");
+    assert!(
+        transcript.contains("RESUME_FROM_PROJECT_B"),
+        "resumed turn must be written to project A's transcript"
+    );
+    assert!(
+        !transcript_b.exists(),
+        "launch folder B must not receive a duplicate transcript"
+    );
+    let record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("sessions").join(format!("{session_id}.json")))
+            .expect("session record"),
+    )
+    .expect("valid record JSON");
+    assert_eq!(record["working_dir"].as_str(), Some(a_path.as_str()));
+    assert_eq!(
+        record["project_root"].as_str(),
+        Some(root_a.display().to_string().as_str())
+    );
+    assert!(
+        record["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.is_empty()),
+        "record stays metadata-only"
+    );
+
+    std::fs::remove_dir_all(base).expect("remove fixture");
     std::fs::remove_dir_all(home).expect("remove home");
 }

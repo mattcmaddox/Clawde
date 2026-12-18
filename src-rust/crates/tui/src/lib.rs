@@ -1863,6 +1863,7 @@ mod tests {
                 synopsis_left_off: String::new(),
                 transcript_path: std::path::PathBuf::new(),
                 is_current: false,
+                project_path: String::new(),
             },
             SessionEntry {
                 id: "b".to_string(),
@@ -1878,6 +1879,7 @@ mod tests {
                 synopsis_left_off: String::new(),
                 transcript_path: std::path::PathBuf::new(),
                 is_current: false,
+                project_path: String::new(),
             },
             SessionEntry {
                 id: "c".to_string(),
@@ -1893,6 +1895,7 @@ mod tests {
                 synopsis_left_off: String::new(),
                 transcript_path: std::path::PathBuf::new(),
                 is_current: false,
+                project_path: String::new(),
             },
         ]);
 
@@ -1945,6 +1948,7 @@ mod tests {
             synopsis_left_off: String::new(),
             transcript_path: std::path::PathBuf::new(),
             is_current: false,
+            project_path: String::new(),
         }]);
         // Without vim, letters filter immediately and j/k stay as filter text.
         app.handle_key_event(key(KeyCode::Char('l')));
@@ -2845,6 +2849,54 @@ mod tests {
     }
 
     // ---- HistorySearch --------------------------------------------------
+
+    #[test]
+    fn session_browser_tab_toggles_scope_and_reregisters_through_keybindings() {
+        let mut app = make_app();
+        app.session_browser.open();
+        assert_eq!(
+            app.session_browser.scope,
+            crate::session_browser::SessionScope::Project
+        );
+        app.handle_key_event(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            app.session_browser.scope,
+            crate::session_browser::SessionScope::AllProjects
+        );
+        assert!(app.session_list_pending);
+        app.handle_key_event(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            app.session_browser.scope,
+            crate::session_browser::SessionScope::Project
+        );
+
+        let bindings = clawde_core::keybindings::default_bindings();
+        assert!(bindings.iter().any(|binding| {
+            binding.context == clawde_core::keybindings::KeyContext::SessionBrowser
+                && binding.action.as_deref() == Some("toggleScope")
+        }));
+    }
+
+    #[test]
+    fn clear_and_new_clear_external_import_notice() {
+        let mut app = make_app();
+        app.external_import_notice = Some(crate::app::ExternalImportNotice::added(
+            "Found 1 cline session for /tmp/a.",
+        ));
+        assert!(app.intercept_slash_command("clear"));
+        assert!(app.external_import_notice.is_none());
+        app.external_import_notice = Some(crate::app::ExternalImportNotice::added(
+            "Found 1 cline session for /tmp/a.",
+        ));
+        assert!(app.intercept_slash_command("new"));
+        assert!(app.external_import_notice.is_none());
+    }
 
     #[test]
     fn test_history_search_matches() {

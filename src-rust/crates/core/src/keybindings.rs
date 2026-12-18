@@ -104,6 +104,10 @@ pub enum KeyContext {
     /// typing and cursor movement stay hard-wired so text entry can never be
     /// rebound or swallowed by a stale binding.
     TextEditor,
+    /// The interactive session browser. The scope toggle lives here; existing
+    /// navigation/action keys stay hard-wired because letters must keep
+    /// typing into the filter.
+    SessionBrowser,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -635,6 +639,10 @@ pub fn default_bindings() -> Vec<ParsedBinding> {
         ("ctrl+k", "editorDeleteLine", KeyContext::TextEditor),
         ("ctrl+a", "editorLineStart", KeyContext::TextEditor),
         ("ctrl+e", "editorLineEnd", KeyContext::TextEditor),
+        // ========== SESSION BROWSER ==========
+        // Toggle Project / All projects. The browser handles its own modal
+        // keys directly; this new action flows through the resolver.
+        ("tab", "toggleScope", KeyContext::SessionBrowser),
     ];
 
     defaults
@@ -2264,6 +2272,21 @@ mod tests {
         // mode-cycling action.
         let result = resolver.process(ks("h"), &KeyContext::Chat);
         assert!(!matches!(result, KeybindingResult::Action(action) if action == "cycleAgentMode"));
+    }
+
+    #[test]
+    fn session_browser_scope_toggle_is_registered() {
+        let bindings = default_bindings();
+        let binding = bindings
+            .iter()
+            .find(|binding| {
+                binding.context == KeyContext::SessionBrowser
+                    && binding.action.as_deref() == Some("toggleScope")
+            })
+            .expect("SessionBrowser toggleScope binding must exist");
+        assert_eq!(binding.chord.len(), 1);
+        assert_eq!(binding.chord[0].key, "tab");
+        assert!(!binding.chord[0].ctrl && !binding.chord[0].alt);
     }
 
     #[test]

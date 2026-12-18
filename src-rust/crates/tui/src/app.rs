@@ -1300,6 +1300,38 @@ pub fn recent_session_label(
         .unwrap_or_else(|| "(untitled)".to_string())
 }
 
+/// Kind of external-history notice shown on the start screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalImportNoticeKind {
+    /// New external sessions were added to the pending first message.
+    Added,
+    /// This project's external history was already imported earlier.
+    AlreadyImported,
+}
+
+/// Start-screen notice for external session import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalImportNotice {
+    pub text: String,
+    pub kind: ExternalImportNoticeKind,
+}
+
+impl ExternalImportNotice {
+    pub fn added(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: ExternalImportNoticeKind::Added,
+        }
+    }
+
+    pub fn already_imported(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: ExternalImportNoticeKind::AlreadyImported,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App struct
 // ---------------------------------------------------------------------------
@@ -1765,6 +1797,9 @@ pub struct App {
     pub recent_sessions_pending: bool,
     /// Receiver for the background recent-sessions load.
     pub recent_sessions_rx: Option<tokio::sync::mpsc::Receiver<Vec<RecentSession>>>,
+    /// External session-import notice shown on the start screen. Cleared on
+    /// resume, /clear, and /new.
+    pub external_import_notice: Option<ExternalImportNotice>,
     /// Credential store for provider API keys and OAuth tokens.
     pub auth_store: clawde_core::AuthStore,
     /// Messages typed by the user while a query was streaming. They will be
@@ -2237,6 +2272,9 @@ impl App {
         self.current_dir = Some(directory.display().to_string());
         self.git_branch = clawde_core::git_utils::get_repo_root(directory)
             .map(|repo_root| clawde_core::git_utils::get_current_branch(&repo_root));
+        self.session_browser.project_root = clawde_core::git_utils::project_root(directory)
+            .display()
+            .to_string();
     }
 
     pub fn new(config: Config, cost_tracker: Arc<CostTracker>) -> Self {
@@ -2501,6 +2539,7 @@ impl App {
             // Load recent activity once, lazily, on the first run-loop iteration.
             recent_sessions_pending: true,
             recent_sessions_rx: None,
+            external_import_notice: None,
             auth_store,
             queued_messages: std::collections::VecDeque::new(),
             pending_auto_submit: false,
@@ -5927,6 +5966,7 @@ impl App {
             }
             "session" | "resume" => {
                 self.session_browser.open();
+                self.session_browser.project_root = self.project_root().display().to_string();
                 self.session_list_pending = true;
                 true
             }
@@ -5937,6 +5977,7 @@ impl App {
             // still fall through to the text command via the args handler.
             "history" => {
                 self.session_browser.open();
+                self.session_browser.project_root = self.project_root().display().to_string();
                 self.session_list_pending = true;
                 true
             }
@@ -5957,6 +5998,7 @@ impl App {
                 self.turn_metadata.clear();
                 self.cost_usd = 0.0;
                 self.invalidate_transcript();
+                self.external_import_notice = None;
                 self.status_message = Some("Conversation cleared.".to_string());
                 true
             }
@@ -6516,6 +6558,11 @@ impl App {
         self.config
             .project_dir
             .clone()
+            .or_else(|| {
+                self.current_dir
+                    .as_deref()
+                    .map(|dir| clawde_core::git_utils::project_root(std::path::Path::new(dir)))
+            })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
@@ -6795,6 +6842,7 @@ impl App {
     }
 
     pub fn replace_messages(&mut self, messages: Vec<Message>) {
+        let returning_to_start_screen = messages.is_empty();
         self.messages = messages;
         // The verify badge reflects the current conversation's last round;
         // swapping in a different conversation must not carry a stale badge
@@ -6805,6 +6853,11 @@ impl App {
         self.last_verify_box_line.set(None);
         self.sync_turn_metadata_to_messages();
         self.invalidate_transcript();
+        if returning_to_start_screen {
+            // Refresh the welcome screen's recent-activity list when a session
+            // is cleared or replaced, so a just-saved conversation appears.
+            self.recent_sessions_pending = true;
+        }
     }
 
     pub fn push_message(&mut self, message: Message) {
@@ -9298,6 +9351,19 @@ impl App {
                 }
                 VimSearchKey::Passthrough => {}
             }
+            if self.session_browser.mode == SessionBrowserMode::Browse {
+                if let Some(action) = self.resolve_dialog_action(
+                    &key,
+                    &clawde_core::keybindings::KeyContext::SessionBrowser,
+                ) {
+                    if action == "toggleScope" {
+                        self.session_browser.toggle_scope();
+                        self.session_browser.loading = true;
+                        self.session_list_pending = true;
+                        return false;
+                    }
+                }
+            }
             match self.session_browser.mode {
                 SessionBrowserMode::Browse => match (key.code, key.modifiers) {
                     (KeyCode::Esc, _) => self.session_browser.close(),
@@ -10658,6 +10724,10 @@ impl App {
             KeyContext::Select
         } else if self.paste_viewer.visible {
             KeyContext::PasteViewer
+        } else if self.session_browser.visible
+            && self.session_browser.mode == crate::session_browser::SessionBrowserMode::Browse
+        {
+            KeyContext::SessionBrowser
         } else if self.tasks_overlay.visible {
             KeyContext::Task
         } else if self.plugin_list_overlay.is_some() {
@@ -14761,21 +14831,26 @@ impl App {
         if self.session_list_pending {
             self.session_list_pending = false;
             let root = self.project_root();
+            self.session_browser.project_root = root.display().to_string();
+            let scope = self.session_browser.scope;
+            let all_projects = scope == crate::session_browser::SessionScope::AllProjects;
             // The browser marks the session being run so it is never resumed
             // or deleted by accident; the id travels with the load.
             let current_session_id = self.session_id.clone();
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             self.session_list_rx = Some(rx);
             tokio::spawn(async move {
-                let mut summaries = clawde_core::session_storage::list_sessions(&root)
-                    .await
-                    .unwrap_or_default();
-                // Recency order is the list's grouping order, so make it
-                // explicit rather than trusting the directory walk.
-                summaries.sort_by_key(|a| std::cmp::Reverse(a.mtime));
+                let scoped =
+                    clawde_core::session_store::list_sessions_in_scope(&root, all_projects).await;
                 let mut entries: Vec<crate::session_browser::SessionEntry> =
-                    Vec::with_capacity(summaries.len());
-                for s in summaries {
+                    Vec::with_capacity(scoped.len());
+                for item in scoped {
+                    let s = item.summary;
+                    let project_path = if all_projects {
+                        item.project_root.display().to_string()
+                    } else {
+                        String::new()
+                    };
                     let mtime_ms = s
                         .mtime
                         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -14807,6 +14882,10 @@ impl App {
                     // Search covers every row the user can see, so filtering by
                     // a keyword found in the opening or middle row matches.
                     let mut searchable_text = title.clone();
+                    if !project_path.is_empty() {
+                        searchable_text.push('\n');
+                        searchable_text.push_str(&project_path);
+                    }
                     for field in [digest.opening(), digest.middle(), digest.status().as_str()] {
                         if !field.is_empty() {
                             searchable_text.push('\n');
@@ -14831,8 +14910,10 @@ impl App {
                         synopsis_left_off: s.synopsis_left_off.unwrap_or_default(),
                         transcript_path: s.path,
                         is_current: s.session_id == current_session_id,
+                        project_path,
                     });
                 }
+                entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime_ms));
                 let _ = tx.send(entries).await;
             });
         }
@@ -14860,7 +14941,7 @@ impl App {
             tokio::spawn(async move {
                 // Show at most a handful; list_sessions is already newest-first.
                 const MAX_RECENT: usize = 5;
-                let summaries = clawde_core::session_storage::list_sessions(&root)
+                let summaries = clawde_core::session_store::list_project_sessions(&root)
                     .await
                     .unwrap_or_default();
                 let mut recent: Vec<RecentSession> = Vec::with_capacity(MAX_RECENT);

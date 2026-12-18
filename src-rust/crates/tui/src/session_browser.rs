@@ -77,6 +77,32 @@ impl FacetFilter {
 // Types
 // ---------------------------------------------------------------------------
 
+/// Which projects the session browser lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionScope {
+    /// Current project only (default).
+    #[default]
+    Project,
+    /// Every project that has saved sessions.
+    AllProjects,
+}
+
+impl SessionScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::AllProjects => "All projects",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Project => Self::AllProjects,
+            Self::AllProjects => Self::Project,
+        }
+    }
+}
+
 /// The interaction mode of the session browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionBrowserMode {
@@ -128,6 +154,8 @@ pub struct SessionEntry {
     /// True for the session currently being run. Marked in the list so it is
     /// never resumed or deleted by accident.
     pub is_current: bool,
+    /// Project root shown when the browser is in All projects scope.
+    pub project_path: String,
 }
 
 /// State for the session browser overlay.
@@ -158,6 +186,10 @@ pub struct SessionBrowserState {
     pub loading: bool,
     /// Which digest flags the list is restricted to (`^F` cycles it).
     pub facet: FacetFilter,
+    /// Current project scope (Project / All projects).
+    pub scope: SessionScope,
+    /// Current project root path shown in the header.
+    pub project_root: String,
     /// Entry density (`^L` cycles it). Kept for the whole session, across
     /// opens: it is a reading preference, not per-list state.
     pub layout: LayoutMode,
@@ -206,6 +238,8 @@ impl SessionBrowserState {
             tail_loading: false,
             loading: false,
             facet: FacetFilter::All,
+            scope: SessionScope::Project,
+            project_root: String::new(),
             layout: LayoutMode::Adaptive,
             hover_idx: None,
             last_selected_id: String::new(),
@@ -232,6 +266,7 @@ impl SessionBrowserState {
         self.confirm_session_id.clear();
         self.vim_search.reset();
         self.facet = FacetFilter::All;
+        self.scope = SessionScope::Project;
         self.hover_idx = None;
         self.loading = true;
         self.tail_preview = None;
@@ -413,6 +448,13 @@ impl SessionBrowserState {
     /// a list that is about to be replaced).
     pub fn cycle_facet(&mut self) {
         self.facet = self.facet.next();
+        self.selected_idx = 0;
+        self.invalidate_tail();
+    }
+
+    /// Switch between current-project and all-project scope.
+    pub fn toggle_scope(&mut self) {
+        self.scope = self.scope.toggled();
         self.selected_idx = 0;
         self.invalidate_tail();
     }
@@ -1040,7 +1082,11 @@ pub fn render_session_browser(state: &SessionBrowserState, area: Rect, buf: &mut
         } else if state.facet != FacetFilter::All {
             "  No sessions with that status."
         } else if state.search_query.is_empty() {
-            "  No sessions found."
+            if state.scope == SessionScope::AllProjects {
+                "  No sessions found in any project."
+            } else {
+                "  No sessions found."
+            }
         } else {
             "  No sessions match your search."
         };
@@ -1275,7 +1321,18 @@ pub fn render_session_browser(state: &SessionBrowserState, area: Rect, buf: &mut
                 } else {
                     session.middle.as_str()
                 };
-                let opening_cell = truncate_display(opening, row_w);
+                let opening_text = if state.scope == SessionScope::AllProjects
+                    && !session.project_path.is_empty()
+                {
+                    if session.opening.is_empty() {
+                        format!("[{}]", session.project_path)
+                    } else {
+                        format!("[{}] {}", session.project_path, session.opening)
+                    }
+                } else {
+                    opening.to_string()
+                };
+                let opening_cell = truncate_display(&opening_text, row_w);
                 let middle_cell = truncate_display(middle, row_w);
                 let mut opening_spans = vec![Span::styled("    \u{276f} ", keyword_style)];
                 opening_spans.extend(highlight_spans(
@@ -1367,6 +1424,7 @@ pub fn render_session_browser(state: &SessionBrowserState, area: Rect, buf: &mut
                     ("Type", " filter   "),
                     ("\u{2191}\u{2193}", " move   "),
                     ("Enter", " resume   "),
+                    ("Tab", " scope   "),
                     ("^F", " facet   "),
                     ("^D", " delete   "),
                     ("Esc", " close"),
@@ -1456,9 +1514,27 @@ pub fn render_session_browser(state: &SessionBrowserState, area: Rect, buf: &mut
         }
     }
 
+    let header = match state.scope {
+        SessionScope::Project => {
+            let root = if state.project_root.is_empty() {
+                "(no project)"
+            } else {
+                state.project_root.as_str()
+            };
+            format!(" Sessions \u{2014} Scope: Project \u{b7} {root} ")
+        }
+        SessionScope::AllProjects => {
+            let root = if state.project_root.is_empty() {
+                String::new()
+            } else {
+                format!(" \u{b7} Project: {}", state.project_root)
+            };
+            format!(" Sessions \u{2014} Scope: All projects{root} ")
+        }
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Sessions ")
+        .title(truncate_display(&header, inner_w))
         .title_alignment(Alignment::Center)
         .border_style(Style::default().fg(Color::Cyan));
 
@@ -1744,6 +1820,7 @@ mod tests {
             synopsis_left_off: String::new(),
             transcript_path: std::path::PathBuf::new(),
             is_current: false,
+            project_path: String::new(),
         }
     }
 
@@ -1795,6 +1872,7 @@ mod tests {
                 synopsis_left_off: "Mid-refactor of the refresh flow".to_string(),
                 transcript_path: std::path::PathBuf::new(),
                 is_current: false,
+                project_path: String::new(),
             },
             SessionEntry {
                 id: "sess-002".to_string(),
@@ -1810,6 +1888,7 @@ mod tests {
                 synopsis_left_off: String::new(),
                 transcript_path: std::path::PathBuf::new(),
                 is_current: false,
+                project_path: String::new(),
             },
             SessionEntry {
                 id: "sess-003".to_string(),
@@ -1825,6 +1904,7 @@ mod tests {
                 synopsis_left_off: String::new(),
                 transcript_path: std::path::PathBuf::new(),
                 is_current: false,
+                project_path: String::new(),
             },
         ]
     }
@@ -2069,6 +2149,7 @@ mod tests {
             synopsis_left_off: String::new(),
             transcript_path: std::path::PathBuf::new(),
             is_current: false,
+            project_path: String::new(),
         }]);
         let area = Rect::new(0, 0, 120, 40);
         let mut buf = Buffer::empty(area);
@@ -2115,6 +2196,7 @@ mod tests {
             synopsis_left_off: String::new(),
             transcript_path: std::path::PathBuf::new(),
             is_current: false,
+            project_path: String::new(),
         };
         let mut s = SessionBrowserState::new();
         s.open();
@@ -2748,5 +2830,52 @@ mod tests {
             2,
             "with no room at all the list compacts to title + status"
         );
+    }
+
+    #[test]
+    fn scope_defaults_to_project_and_toggles() {
+        let mut s = SessionBrowserState::new();
+        assert_eq!(s.scope, SessionScope::Project);
+        s.open();
+        assert_eq!(s.scope, SessionScope::Project);
+        s.selected_idx = 2;
+        s.toggle_scope();
+        assert_eq!(s.scope, SessionScope::AllProjects);
+        assert_eq!(s.selected_idx, 0);
+        s.toggle_scope();
+        assert_eq!(s.scope, SessionScope::Project);
+        s.close();
+        s.open();
+        assert_eq!(s.scope, SessionScope::Project, "open resets to Project");
+    }
+
+    #[test]
+    fn header_shows_scope_and_project_path_and_rows_show_paths_in_all_scope() {
+        let render = |scope: SessionScope| -> String {
+            let mut s = SessionBrowserState::new();
+            s.open();
+            s.scope = scope;
+            s.project_root = "/tmp/project-a".to_string();
+            let mut entry = plain_session(1);
+            entry.title = "Cross project session".to_string();
+            entry.project_path = "/tmp/project-b".to_string();
+            entry.opening = "opening words".to_string();
+            s.set_sessions(vec![entry]);
+            let area = Rect::new(0, 0, 120, 40);
+            let mut buf = Buffer::empty(area);
+            render_session_browser(&s, area, &mut buf);
+            buf.content.iter().map(|c| c.symbol().to_string()).collect()
+        };
+        let project = render(SessionScope::Project);
+        assert!(project.contains("Scope: Project"), "{project}");
+        assert!(project.contains("/tmp/project-a"), "{project}");
+        assert!(
+            !project.contains("/tmp/project-b"),
+            "project scope must not show another session's path: {project}"
+        );
+
+        let all = render(SessionScope::AllProjects);
+        assert!(all.contains("Scope: All projects"), "{all}");
+        assert!(all.contains("/tmp/project-b"), "row project path: {all}");
     }
 }

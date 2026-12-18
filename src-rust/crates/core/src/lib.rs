@@ -36,6 +36,7 @@ pub use modes::{
 pub mod session_digest;
 pub mod session_import;
 pub mod session_storage;
+pub mod session_store;
 
 // Cross-agent session history absorption with persistence + dedup watermarking.
 pub mod external_absorb;
@@ -8139,6 +8140,11 @@ pub mod history {
         pub effort: Option<crate::effort::EffortLevel>,
         pub title: Option<String>,
         pub working_dir: Option<String>,
+        /// Project root derived from the working directory (git root, or the
+        /// working directory when outside a repo). Metadata-only cache used by
+        /// `/move` and resume diagnostics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub project_root: Option<String>,
         /// Tags for filtering / searching sessions.
         #[serde(default)]
         pub tags: Vec<String>,
@@ -8180,6 +8186,7 @@ pub mod history {
                 effort: None,
                 title: None,
                 working_dir: None,
+                project_root: None,
                 tags: vec![],
                 branch_from: None,
                 branch_at_message: None,
@@ -8249,23 +8256,9 @@ pub mod history {
     // Persistent storage helpers
     // -------------------------------------------------------------------------
 
-    /// The on-disk directory for conversation sessions.
-    fn sessions_dir() -> std::path::PathBuf {
-        crate::config::Settings::config_dir().join("sessions")
-    }
-
-    /// Save a session to `~/.clawde/sessions/<id>.json`.
+    /// Save a session: transcript messages first, then the metadata record.
     pub async fn save_session(session: &ConversationSession) -> anyhow::Result<()> {
-        let dir = sessions_dir();
-        tokio::fs::create_dir_all(&dir).await?;
-        crate::accounts::set_user_only_dir_perms(&dir);
-        let path = dir.join(format!("{}.json", session.id));
-        let content = serde_json::to_string_pretty(session)?;
-        tokio::fs::write(&path, content).await?;
-        // Session transcripts can contain secrets pulled into context; keep
-        // them owner-only (issue #212).
-        crate::accounts::set_user_only_perms(&path);
-        Ok(())
+        crate::session_store::save_session(session).await
     }
 
     /// Point an existing session record at `model`.
@@ -8279,84 +8272,22 @@ pub mod history {
     /// the session on its own schedule; creating one here would race its id,
     /// timestamps and message list.
     pub async fn update_session_model(id: &str, model: &str) -> anyhow::Result<bool> {
-        let path = sessions_dir().join(format!("{id}.json"));
-        if !path.exists() {
-            return Ok(false);
-        }
-        let content = tokio::fs::read_to_string(&path).await?;
-        let mut session: ConversationSession = serde_json::from_str(&content)?;
-        if session.model == model {
-            return Ok(true);
-        }
-        session.model = model.to_string();
-        session.updated_at = chrono::Utc::now();
-        save_session(&session).await?;
-        Ok(true)
+        crate::session_store::update_session_model(id, model).await
     }
 
     /// Load a specific session by ID.
     pub async fn load_session(id: &str) -> anyhow::Result<ConversationSession> {
-        let path = sessions_dir().join(format!("{}.json", id));
-        let content = tokio::fs::read_to_string(&path).await?;
-        Ok(serde_json::from_str(&content)?)
+        crate::session_store::load_session(id).await
     }
 
     /// List all sessions, sorted by most-recently-updated first.
     pub async fn list_sessions() -> Vec<ConversationSession> {
-        let dir = sessions_dir();
-        if !dir.exists() {
-            return vec![];
-        }
-
-        let mut sessions = vec![];
-        if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Ok(content) = tokio::fs::read_to_string(&path).await {
-                        if let Ok(session) = serde_json::from_str::<ConversationSession>(&content) {
-                            sessions.push(session);
-                        }
-                    }
-                }
-            }
-        }
-
-        sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
-        sessions
+        crate::session_store::list_all_sessions().await
     }
 
-    /// Delete a session by ID.
+    /// Delete a session by ID (record, project transcripts, and search rows).
     pub async fn delete_session(id: &str) -> anyhow::Result<()> {
-        // 1. Remove the session JSON from ~/.clawde/sessions/
-        let path = sessions_dir().join(format!("{}.json", id));
-        if path.exists() {
-            tokio::fs::remove_file(&path).await?;
-        }
-        // 2. Remove JSONL transcripts from ~/.clawde/projects/<dir>/*.jsonl
-        //    that match this session ID.
-        let projects_dir = crate::session_storage::projects_dir();
-        if let Ok(mut project_entries) = tokio::fs::read_dir(&projects_dir).await {
-            while let Ok(Some(project_entry)) = project_entries.next_entry().await {
-                if !project_entry.path().is_dir() {
-                    continue;
-                }
-                let transcript = project_entry.path().join(format!("{}.jsonl", id));
-                if transcript.exists() {
-                    let _ = tokio::fs::remove_file(&transcript).await;
-                }
-            }
-        }
-        // 3. Remove from SQLite session index if the DB exists.
-        let db_path = crate::config::Settings::config_dir().join("sessions.db");
-        if db_path.exists() {
-            if let Ok(store) = crate::SqliteSessionStore::open(&db_path) {
-                if let Err(e) = store.delete_session(id) {
-                    tracing::warn!("Failed to delete session {} from SQLite index: {}", id, e);
-                }
-            }
-        }
-        Ok(())
+        crate::session_store::delete_session(id).await
     }
 
     /// Delete sessions older than the given age threshold.
@@ -8400,10 +8331,7 @@ pub mod history {
     /// Rename (set the title of) a session.
     #[allow(dead_code)]
     pub async fn rename_session(id: &str, new_title: &str) -> anyhow::Result<()> {
-        let mut session = load_session(id).await?;
-        session.title = Some(new_title.to_string());
-        session.updated_at = chrono::Utc::now();
-        save_session(&session).await
+        crate::session_store::rename_session(id, new_title).await
     }
 
     /// Add a tag to a session (idempotent — duplicate tags are ignored).
@@ -8452,6 +8380,7 @@ pub mod history {
                 .map(|t| t.to_string())
                 .or_else(|| source.title.as_ref().map(|t| format!("{} (branch)", t))),
             working_dir: source.working_dir.clone(),
+            project_root: source.project_root.clone(),
             tags: source.tags.clone(),
             branch_from: Some(source_id.to_string()),
             branch_at_message: Some(clamped_idx),

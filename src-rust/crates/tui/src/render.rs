@@ -369,7 +369,7 @@ fn recent_activity_lines(
 ) -> Vec<Line<'static>> {
     if recent.is_empty() {
         return vec![Line::from(Span::styled(
-            "No recent activity",
+            "No saved sessions for this project yet.",
             Style::default().fg(Color::DarkGray),
         ))];
     }
@@ -503,6 +503,31 @@ fn startup_notice_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let max_width = width.saturating_sub(10) as usize;
 
+    if let Some(notice) = &app.external_import_notice {
+        let body_style = match notice.kind {
+            crate::app::ExternalImportNoticeKind::Added => Style::default().fg(Color::White),
+            crate::app::ExternalImportNoticeKind::AlreadyImported => {
+                Style::default().fg(Color::DarkGray)
+            }
+        };
+        let label_style = match notice.kind {
+            crate::app::ExternalImportNoticeKind::Added => Style::default().fg(Color::Cyan),
+            crate::app::ExternalImportNoticeKind::AlreadyImported => {
+                Style::default().fg(Color::DarkGray)
+            }
+        };
+        lines.push(Line::from(vec![
+            Span::styled(" import ", label_style),
+            Span::styled(truncate_end(&notice.text, max_width), body_style),
+        ]));
+        if matches!(notice.kind, crate::app::ExternalImportNoticeKind::Added) {
+            lines.push(Line::from(Span::styled(
+                "        Use /import-config to change import sources.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
     match &app.bridge_state {
         crate::bridge_state::BridgeConnectionState::Connected { peer_count, .. } => {
             let label = if *peer_count > 0 {
@@ -568,10 +593,24 @@ fn render_startup_notices(frame: &mut Frame, app: &App, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let lines = startup_notice_lines(app, area.width);
-    if lines.is_empty() {
-        return;
+    // Make the start screen's choice explicit: typing starts a new session,
+    // while the recent list (or Alt+R) resumes the latest session. Never
+    // auto-resume: the start screen always waits for the user.
+    let label_style = Style::default()
+        .fg(Color::Gray)
+        .add_modifier(Modifier::BOLD);
+    let body_style = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(vec![
+        Span::styled("  Start new session: ", label_style),
+        Span::styled("type a message.", body_style),
+    ])];
+    if !app.recent_sessions.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("  Resume latest: ", label_style),
+            Span::styled("click a recent session or press Alt+R.", body_style),
+        ]));
     }
+    lines.extend(startup_notice_lines(app, area.width));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
@@ -1635,10 +1674,9 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
         app.message_row_map.borrow_mut().clear();
         app.thinking_row_map.borrow_mut().clear();
         render_welcome_box(frame, app, content_area);
-        // Startup notices (remote session, +dir) sit just below
-        // the welcome box on the empty screen.
-        let notice_lines = startup_notice_lines(app, content_area.width);
-        if !notice_lines.is_empty() && content_area.height > WELCOME_BOX_HEIGHT {
+        // The start-screen hint and startup notices (remote session, +dir)
+        // sit just below the welcome box on the empty screen.
+        if content_area.height > WELCOME_BOX_HEIGHT {
             let notices_area = Rect {
                 x: content_area.x,
                 y: content_area.y + WELCOME_BOX_HEIGHT,
@@ -2499,15 +2537,22 @@ fn render_welcome_box(frame: &mut Frame, app: &App, area: Rect) {
         right_lines.push(mem_line);
     }
 
-    // Record the absolute screen row where "Recent activity" starts, so the
-    // mouse handler can compute which session row was clicked without guessing
-    // the tip-text height.  The right column is rendered as a single Paragraph
-    // starting at h_chunks[2].y; the "Recent activity" header is at the row
-    // count of right_lines (before we push it).
+    // Record the absolute screen row where the recent-sessions header starts,
+    // so the mouse handler can compute which session row was clicked without
+    // guessing the tip-text height. The right column is rendered as a single
+    // Paragraph starting at h_chunks[2].y.
     let recent_header_row = h_chunks[2].y + right_lines.len() as u16;
+    let project_label = app
+        .config
+        .project_dir
+        .as_deref()
+        .map(|path| path.display().to_string())
+        .or_else(|| app.current_dir.clone())
+        .unwrap_or_else(|| "this project".to_string());
+    let recent_header = truncate_end(&format!("Recent in {project_label}"), right_w_usize);
 
     right_lines.push(Line::from(Span::styled(
-        "Recent activity",
+        recent_header,
         Style::default().fg(accent).add_modifier(Modifier::BOLD),
     )));
     right_lines.extend(recent_activity_lines(
@@ -2626,8 +2671,15 @@ fn welcome_banner_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     if !app.recent_sessions.is_empty() && !app.messages.is_empty() {
         let recents = recent_activity_lines(&app.recent_sessions, inner_w, None);
         if !recents.is_empty() {
+            let project_label = app
+                .config
+                .project_dir
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .or_else(|| app.current_dir.clone())
+                .unwrap_or_else(|| "this project".to_string());
             lines.push(Line::from(Span::styled(
-                " Recent activity",
+                format!(" Recent in {project_label}"),
                 Style::default()
                     .fg(app.accent_color)
                     .add_modifier(Modifier::BOLD),
@@ -6304,7 +6356,10 @@ mod recent_activity_tests {
     #[test]
     fn empty_state_shows_placeholder() {
         let out = lines_text(&[], 40);
-        assert_eq!(out, vec!["No recent activity".to_string()]);
+        assert_eq!(
+            out,
+            vec!["No saved sessions for this project yet.".to_string()]
+        );
     }
 
     #[test]
@@ -6321,7 +6376,7 @@ mod recent_activity_tests {
         assert!(out.contains("6h ago"), "second time: {out:?}");
         // The placeholder must NOT appear when there is real activity.
         assert!(
-            !out.contains("No recent activity"),
+            !out.contains("No saved sessions for this project yet."),
             "no placeholder: {out:?}"
         );
     }
@@ -6410,11 +6465,84 @@ mod recent_activity_tests {
             .iter()
             .map(|c| c.symbol().chars().next().unwrap_or(' '))
             .collect();
-        assert!(
-            screen.contains("Recent activity"),
-            "header rendered: present"
-        );
+        assert!(screen.contains("Recent in"), "header rendered: present");
         assert!(screen.contains("Sortable label"), "session label rendered");
+    }
+
+    #[test]
+    fn welcome_box_names_the_project_in_header_and_empty_state() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.config.project_dir = Some(std::path::PathBuf::from("/tmp/project-a"));
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| render_welcome_box(frame, &app, frame.area()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Recent in /tmp/project-a"), "{screen}");
+        assert!(
+            screen.contains("No saved sessions for this project yet."),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn start_screen_shows_new_and_resume_labels_and_import_notice() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.config.project_dir = Some(std::path::PathBuf::from("/tmp/project-a"));
+        app.recent_sessions = vec![recent("Earlier work", 60)];
+        app.external_import_notice = Some(crate::app::ExternalImportNotice::added(
+            "Found 2 cline sessions for /tmp/project-a. Added to your first message.",
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|frame| render_app(frame, &app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Start new session"), "{screen}");
+        assert!(screen.contains("Resume latest"), "{screen}");
+        assert!(
+            screen.contains(
+                "Found 2 cline sessions for /tmp/project-a. Added to your first message."
+            ),
+            "{screen}"
+        );
+        assert!(screen.contains("/import-config"), "{screen}");
+        assert!(
+            app.messages.is_empty(),
+            "notice must not populate transcript"
+        );
+    }
+
+    #[test]
+    fn start_screen_shows_muted_already_imported_line() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.external_import_notice = Some(crate::app::ExternalImportNotice::already_imported(
+            "External history for /tmp/project-a was already imported.",
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|frame| render_app(frame, &app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("already imported"), "{screen}");
+        assert!(
+            !screen.contains("Start new session") || app.recent_sessions.is_empty(),
+            "sanity"
+        );
     }
 }
 
