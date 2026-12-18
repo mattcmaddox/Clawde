@@ -14,7 +14,8 @@ This plan follows the research review completed on 2026-08-19. It deliberately s
 - Phase 6 mock-provider harness: the deterministic local SSE mock (scripted pre-first-byte failures and mid-stream truncation) is implemented in `crates/api/tests/common/mock_provider.rs` and exercised by `crates/api/tests/free_recovery.rs`; learned routing and the remaining injection modes (latency / quota / tool side effects) remain follow-up work.
 - Phase 2 replay-safety hardening: every adapter now accumulates visible output and attaches it as `StreamError::partial_response` (via the shared `StreamEvent::committed_output_text` helper), so a mid-stream failure classifies as `VisibleStreamFailure` (replay-unsafe) for any caller, not just `RetryingFreeStream`'s first-byte watchdog. Covered: openai_compat, openai, azure, anthropic, minimax, google, cohere, copilot, codex, bedrock.
 - Phase 5 durable execution journal: implemented in `crates/core/src/session_storage.rs` (`run-event` / `run-checkpoint` metadata entries, reducer, streaming loader), `crates/core/src/session_store.rs` wrappers, `crates/query/src/run_journal.rs`, `crates/query/src/tool_exec.rs`, the query loop, and `/diagnostics` (`crates/commands/src/diagnostics.rs`).
-- Remaining work: Phase 4 tool contract and agent safety is not implemented in this pass; Phase 6 injection modes (latency / quota / tool side effects) and learned routing remain follow-up work.
+- Phase 4 tool contract and agent safety: implemented in `crates/tools/src/lib.rs` (`ToolContract` metadata and workspace-scope enforcement), `crates/query/src/runner/tools.rs` (dispatcher scope gate and retry-safe automatic retry), `crates/query/src/tool_output.rs` (untrusted output boundary, bounded structured results, artifact references), `crates/query/src/repo_map.rs` (bounded repository map injected into the request context), `crates/query/src/session_memory.rs` and `crates/core/src/memdir.rs` (memory provenance and revocation metadata), and the AutoDream prompt.
+- Remaining work: Phase 6 injection modes (latency / quota / tool side effects) and learned routing remain follow-up work.
 
 ## Design principles
 
@@ -152,6 +153,10 @@ Make recovery decisions safe around tools and untrusted external data.
 - Enforce workspace roots and network policy outside the model.
 - Add bounded structured tool-result output and artifact references for large results.
 - Add a compact repository map to reduce context pressure before introducing more planning agents.
+
+### Current implementation slice
+
+Implemented 2026-12-18. Every built-in tool has a `ToolContract` with mutation, idempotency, retry-safety, approval, and workspace-scope metadata (MCP wrappers override it conservatively). The dispatcher enforces workspace roots before execution for path-bearing workspace tools, fails closed on parsed patch targets outside the roots, and retries a timeout once only when the contract permits automatic retry (read-only, idempotent, retry-safe). Network isolation stays in the dispatcher before permission bypass. Model-facing tool results are wrapped in an `<untrusted_tool_output>` boundary and the system prompt instructs the model to treat tool and MCP output as untrusted data. Results above 12,000 characters are saved as private artifacts under the state directory and replaced with a bounded structured JSON envelope that carries the artifact reference. Persistent memory now records `provenance` and `revoked` metadata: AutoDream requires them in frontmatter, revoked memories are surfaced in a dedicated block and marked `REVOKED` in manifests, and session-memory extraction rejects empty provenance and writes provenance/revocation attributes on every entry. A deterministic repository map (max 160 entries and 4,000 characters) is appended to the system prompt as `<repository_map>`.
 
 ## Phase 5 — Durable execution journal
 

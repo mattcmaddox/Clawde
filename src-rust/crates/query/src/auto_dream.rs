@@ -460,8 +460,12 @@ adjudication — the target stays active), `asked` (per-pair conflict targets th
 user was consulted about and left unresolved, written `target:YYYY-MM-DD`;
 never ask again after this, see the re-flag rule above), and `resolved`
 (conflict targets the user already adjudicated; never re-flag a pair named
-here). Stamp `updated: {today}` on every file you modify, and set `created:`
-when you create a file.
+here), `provenance` (where the fact came from: session id or transcript date,
+plus a short quote/reference), and `revoked` (only when a fact is withdrawn:
+`revoked: <date> — <reason>`). Every memory file must carry `provenance:`;
+never write a persistent memory without it. A revoked memory stays on disk as
+auditable history but must not be used or re-asserted. Stamp `updated: {today}`
+on every file you modify, and set `created:` when you create a file.
 
 Then write the consolidation-window recap to `sessions/{today}.md` under the memory
 directory (create the `sessions/` dir if needed). This recap is injected into the
@@ -786,6 +790,11 @@ mod tests {
         assert!(prompt.contains("`resolved`"));
         assert!(prompt.contains("conflict targets the user already adjudicated"));
         assert!(prompt.contains("settled decision — never re-flag it"));
+        // Persistent memory requires provenance and revocation metadata.
+        assert!(prompt.contains("Every memory file must carry `provenance:`"));
+        assert!(prompt.contains("never write a persistent memory without it"));
+        assert!(prompt.contains("`revoked`"));
+        assert!(prompt.contains("must not be used or re-asserted"));
         // The dream proposes conflicts, never resolves user conflicts itself.
         assert!(prompt.contains("Never resolve a `user`/`feedback` conflict yourself"));
         // Re-flagging an asked pair requires new post-date evidence.

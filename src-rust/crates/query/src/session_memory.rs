@@ -302,11 +302,23 @@ impl SessionMemoryExtractor {
     }
 
     /// Persist extracted memories to `target_path` (creates directories and
-    /// the file if they don't exist).  Appends under `## Auto-extracted memories`.
-    pub async fn persist(memories: &[ExtractedMemory], target_path: &Path) -> anyhow::Result<()> {
+    /// the file if they don't exist). Appends under `## Auto-extracted memories`.
+    ///
+    /// `provenance` is required and is written on every entry together with
+    /// revocation metadata so a later session can audit or withdraw a fact.
+    pub async fn persist(
+        memories: &[ExtractedMemory],
+        target_path: &Path,
+        provenance: &str,
+    ) -> anyhow::Result<()> {
         if memories.is_empty() {
             return Ok(());
         }
+        let provenance = provenance.trim();
+        if provenance.is_empty() {
+            anyhow::bail!("memory provenance is required");
+        }
+        let provenance = sanitize_metadata_value(provenance);
 
         // Ensure parent directory exists
         if let Some(parent) = target_path.parent() {
@@ -323,12 +335,17 @@ impl SessionMemoryExtractor {
         // Build the new entries block
         let date_str = chrono::Local::now().format("%Y-%m-%d").to_string();
         let mut new_block = format!("\n### Session memories — {}\n\n", date_str);
+        new_block.push_str(
+            "Each entry records provenance and revocation metadata. To revoke an entry, \
+             set `revoked=\"true\"` (and optionally `reason`) in its metadata comment.\n\n",
+        );
         for memory in memories {
             new_block.push_str(&format!(
-                "- **[{}]** {} *(confidence: {:.0}%)*\n",
+                "- **[{}]** {} *(confidence: {:.0}%)* <!-- clawde-memory provenance=\"{}\" revoked=\"false\" -->\n",
                 memory.category.label(),
                 memory.content,
-                memory.confidence * 100.0
+                memory.confidence * 100.0,
+                provenance
             ));
         }
 
@@ -562,6 +579,23 @@ Only output MEMORY: lines — no other text.  If there are no useful memories, o
     )
 }
 
+/// Keep persisted metadata values from breaking the HTML-comment attribute.
+fn sanitize_metadata_value(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '"' | '\'' | '<' | '>' | '\n' | '\r' => ' ',
+            _ => ch,
+        })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "redacted".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 /// Parse the model's response into `ExtractedMemory` entries.
 /// Expected line format: `MEMORY: <category> | <confidence 0-10> | <fact>`
 fn parse_extraction_response(response: &str) -> Vec<ExtractedMemory> {
@@ -763,7 +797,7 @@ MEMORY: code_pattern | 7 | Uses builder pattern";
             confidence: 0.9,
         }];
 
-        SessionMemoryExtractor::persist(&memories, &target)
+        SessionMemoryExtractor::persist(&memories, &target, "session:test")
             .await
             .unwrap();
 
@@ -771,6 +805,8 @@ MEMORY: code_pattern | 7 | Uses builder pattern";
         assert!(content.contains("Auto-extracted memories"));
         assert!(content.contains("Uses async Rust"));
         assert!(content.contains("project-fact"));
+        assert!(content.contains("provenance=\"session:test\""));
+        assert!(content.contains("revoked=\"false\""));
     }
 
     #[tokio::test]
@@ -789,7 +825,7 @@ MEMORY: code_pattern | 7 | Uses builder pattern";
             confidence: 0.8,
         }];
 
-        SessionMemoryExtractor::persist(&memories, &target)
+        SessionMemoryExtractor::persist(&memories, &target, "session:test")
             .await
             .unwrap();
 
@@ -814,7 +850,7 @@ MEMORY: code_pattern | 7 | Uses builder pattern";
             confidence: 0.7,
         }];
 
-        SessionMemoryExtractor::persist(&memories, &target)
+        SessionMemoryExtractor::persist(&memories, &target, "session:test")
             .await
             .unwrap();
 
@@ -831,9 +867,28 @@ MEMORY: code_pattern | 7 | Uses builder pattern";
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("AGENTS.md");
 
-        SessionMemoryExtractor::persist(&[], &target).await.unwrap();
+        SessionMemoryExtractor::persist(&[], &target, "session:test")
+            .await
+            .unwrap();
 
         // File should NOT be created when there are no memories to persist
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn test_persist_requires_provenance_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("AGENTS.md");
+        let memories = vec![ExtractedMemory {
+            content: "Fact without source".to_string(),
+            category: MemoryCategory::ProjectFact,
+            confidence: 0.9,
+        }];
+
+        let error = SessionMemoryExtractor::persist(&memories, &target, "   ")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("provenance"), "{}", error);
         assert!(!target.exists());
     }
 

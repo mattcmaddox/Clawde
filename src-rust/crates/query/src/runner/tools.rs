@@ -198,6 +198,13 @@ pub(crate) async fn execute_tool_for_task(
                     ),
                 );
             }
+            if let Err(reason) = ctx.check_workspace_scope(tool, input) {
+                warn!(
+                    tool = tool.name(),
+                    "Tool blocked outside configured workspace roots"
+                );
+                return ToolResult::error_with_code(ToolErrorCode::PermissionDenied, reason);
+            }
             if let Some(blocked) = plan_gate_error(tool.name(), ctx, active_task_id) {
                 warn!(tool = tool.name(), "Tool blocked by plan-artifact gate");
                 return blocked;
@@ -241,7 +248,16 @@ pub(crate) async fn execute_tool_for_task(
                     );
                 }
             }
-            tool.execute(input.clone(), ctx).await
+            let contract = tool.contract();
+            let mut result = tool.execute(input.clone(), ctx).await;
+            if contract.permits_automatic_retry()
+                && result.error_code == Some(ToolErrorCode::Timeout)
+                && !ctx.cancel_token.is_cancelled()
+            {
+                debug!(tool = tool.name(), "Retrying retry-safe tool after timeout");
+                result = tool.execute(input.clone(), ctx).await;
+            }
+            result
         }
         None => {
             warn!(tool = requested_name, "Unknown or inactive tool requested");
@@ -1126,5 +1142,142 @@ mod tests {
         let result = execute_tool("write", &serde_json::json!({"path": "x"}), &tools, &ctx).await;
         assert!(!result.is_error);
         assert_eq!(seen_tool.lock().as_deref(), Some("Write"));
+    }
+
+    #[tokio::test]
+    async fn workspace_scope_blocks_outside_paths_before_tool_execution() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut ctx = test_context();
+        ctx.working_dir = workspace.path().to_path_buf();
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(NamedTool("Write", PermissionLevel::Write))];
+
+        let blocked = execute_tool(
+            "Write",
+            &serde_json::json!({"file_path": outside.path().join("escape.txt")}),
+            &tools,
+            &ctx,
+        )
+        .await;
+        assert!(blocked.is_error);
+        assert_eq!(blocked.error_code, Some(ToolErrorCode::PermissionDenied));
+        assert!(
+            blocked.content.contains("outside the workspace roots"),
+            "{}",
+            blocked.content
+        );
+
+        let inside = execute_tool(
+            "Write",
+            &serde_json::json!({"file_path": workspace.path().join("ok.txt")}),
+            &tools,
+            &ctx,
+        )
+        .await;
+        assert!(!inside.is_error, "{}", inside.content);
+
+        ctx.config
+            .additional_dirs
+            .push(outside.path().to_path_buf());
+        let allowed = execute_tool(
+            "Write",
+            &serde_json::json!({"file_path": outside.path().join("allowed.txt")}),
+            &tools,
+            &ctx,
+        )
+        .await;
+        assert!(!allowed.is_error, "{}", allowed.content);
+    }
+
+    struct TimeoutProbeTool {
+        name: &'static str,
+        level: PermissionLevel,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for TimeoutProbeTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "timeout probe"
+        }
+        fn permission_level(&self) -> PermissionLevel {
+            self.level
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, _input: Value, _ctx: &ToolContext) -> ToolResult {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolResult::error_with_code(ToolErrorCode::Timeout, "timed out")
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_retry_runs_only_for_retry_safe_tools() {
+        let read_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_tools: Vec<Box<dyn Tool>> = vec![Box::new(TimeoutProbeTool {
+            name: "Read",
+            level: PermissionLevel::ReadOnly,
+            calls: read_calls.clone(),
+        })];
+        let result =
+            execute_tool("Read", &serde_json::json!({}), &read_tools, &test_context()).await;
+        assert_eq!(result.error_code, Some(ToolErrorCode::Timeout));
+        assert_eq!(
+            read_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "retry-safe tool gets one automatic retry on timeout"
+        );
+
+        let write_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let write_tools: Vec<Box<dyn Tool>> = vec![Box::new(TimeoutProbeTool {
+            name: "Write",
+            level: PermissionLevel::Write,
+            calls: write_calls.clone(),
+        })];
+        let result = execute_tool(
+            "Write",
+            &serde_json::json!({}),
+            &write_tools,
+            &test_context(),
+        )
+        .await;
+        assert_eq!(result.error_code, Some(ToolErrorCode::Timeout));
+        assert_eq!(
+            write_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "mutating tool is never retried automatically"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_mode_blocks_active_network_tool_even_if_allowlisted() {
+        let mut ctx = test_context();
+        ctx.config.provider_configs.insert(
+            "ollama".to_string(),
+            clawde_core::config::ProviderConfig {
+                options: [("mode".to_string(), serde_json::json!("isolated"))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        ctx.config.allowed_tools.push("Bash".to_string());
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(clawde_tools::PtyBashTool)];
+        let result = execute_tool(
+            "Bash",
+            &serde_json::json!({"command": "echo hi"}),
+            &tools,
+            &ctx,
+        )
+        .await;
+        assert_eq!(
+            result.error_code,
+            Some(ToolErrorCode::NetworkIsolationBlocked)
+        );
+        assert!(result.content.contains("Ollama offline mode"));
     }
 }

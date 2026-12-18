@@ -364,6 +364,16 @@ pub(crate) async fn execute_tool_batch(
             }
             content.push_str(&format!("\n[SYSTEM NOTICE: {reminder}]"));
         }
+        // Bound oversized output, save it as an artifact, and mark every tool
+        // result as untrusted data before it reaches the model.
+        let content = crate::tool_output::render_tool_result_for_model(
+            &p.name,
+            &p.id,
+            &content,
+            result.is_error,
+            &ctx.tool_ctx.session_id,
+        )
+        .await;
         // A tool that captured or rendered an image (screenshot, chart, MCP
         // image result) returns it as image blocks next to the text. Every
         // provider's tool_result encoder already understands `Blocks`; sending
@@ -657,7 +667,9 @@ mod tests {
         };
         assert!(matches!(
             &inner[0],
-            ContentBlock::Text { text } if text == "captured"
+            ContentBlock::Text { text }
+                if text.contains("captured")
+                    && text.contains("<untrusted_tool_output tool=\"screenshot\">")
         ));
         assert!(matches!(
             &inner[1],
@@ -717,6 +729,56 @@ mod tests {
         assert_eq!(statuses.len(), 2);
         assert!(statuses[0].contains("Possible tool loop"));
         assert!(statuses[1].contains("Tool loop paused"));
+    }
+
+    #[tokio::test]
+    async fn large_tool_result_is_bounded_structured_and_artifact_backed() {
+        let _env = crate::tests::ENV_LOCK.lock().await;
+        let old_home = std::env::var_os("CLAWDE_HOME");
+        let scratch_home = tempfile::tempdir().unwrap();
+        std::env::set_var("CLAWDE_HOME", scratch_home.path());
+
+        let big = "z".repeat(20_000);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(FakeTool {
+            name: "Bash",
+            result: ToolResult::success(big),
+        })];
+        let mut tool_ctx = test_ctx();
+        tool_ctx.session_id = "tool-output-batch".to_string();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let exec_ctx = exec_ctx(&tools, &tool_ctx, &tx);
+        let mut state = TurnToolState::default();
+        let mut wrote_files = false;
+        let mut detector = RepeatCallDetector::new();
+
+        let (blocks, cancelled) = execute_tool_batch(
+            &exec_ctx,
+            &[prepared("big-1", "Bash", None)],
+            &mut state,
+            &mut wrote_files,
+            &mut detector,
+        )
+        .await;
+        assert!(!cancelled);
+        let ContentBlock::ToolResult { content, .. } = &blocks[0] else {
+            panic!("expected a ToolResult block");
+        };
+        let clawde_core::types::ToolResultContent::Text(text) = content else {
+            panic!("expected text result");
+        };
+        assert!(
+            text.chars().count() < crate::tool_output::MAX_INLINE_TOOL_RESULT_CHARS,
+            "model-facing result must stay bounded, got {} chars",
+            text.chars().count()
+        );
+        assert!(text.contains("<untrusted_tool_output tool=\"Bash\">"));
+        assert!(text.contains("\"truncated\": true"));
+        assert!(text.contains("\"artifact\""));
+
+        match old_home {
+            Some(value) => std::env::set_var("CLAWDE_HOME", value),
+            None => std::env::remove_var("CLAWDE_HOME"),
+        }
     }
 
     #[tokio::test]

@@ -325,6 +325,71 @@ impl ToolErrorCode {
     }
 }
 
+/// Whether a tool only reads state or can change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMutation {
+    ReadOnly,
+    Mutating,
+}
+
+/// Whether repeating the same call has the same effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolIdempotency {
+    Idempotent,
+    NonIdempotent,
+}
+
+/// Whether an orchestrator may automatically retry the tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRetrySafety {
+    RetrySafe,
+    NeverRetry,
+}
+
+/// Whether the tool requires explicit permission approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolApprovalRequirement {
+    Required,
+    NotRequired,
+}
+
+/// Where the tool is allowed to operate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolWorkspaceScope {
+    /// Paths must stay inside the session workspace or configured roots.
+    Workspace,
+    /// Session or coordination state only.
+    Session,
+    /// Host processes, devices, or other host-level operations.
+    Host,
+    /// External network or third-party integrations.
+    Network,
+}
+
+/// Declarative safety contract for a tool.
+///
+/// The default contract is deliberately conservative: mutating and stateful
+/// tools are never retry-safe, and tools keep their capability permission
+/// level. Tools override [`Tool::contract`] when they know more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolContract {
+    pub mutation: ToolMutation,
+    pub idempotency: ToolIdempotency,
+    pub retry_safety: ToolRetrySafety,
+    pub approval: ToolApprovalRequirement,
+    pub workspace_scope: ToolWorkspaceScope,
+}
+
+impl ToolContract {
+    /// Automatic retries are allowed only for read-only, idempotent,
+    /// retry-safe operations.
+    pub fn permits_automatic_retry(&self) -> bool {
+        self.mutation == ToolMutation::ReadOnly
+            && self.idempotency == ToolIdempotency::Idempotent
+            && self.retry_safety == ToolRetrySafety::RetrySafe
+    }
+}
+
 /// The result of executing a tool.
 #[derive(Debug, Clone)]
 pub struct ToolResult {
@@ -1003,16 +1068,48 @@ impl ToolContext {
     }
 
     pub fn path_is_within_workspace(&self, path: &std::path::Path) -> bool {
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut roots =
-            vec![std::fs::canonicalize(&self.working_dir)
-                .unwrap_or_else(|_| self.working_dir.clone())];
+        let resolved = canonicalize_for_containment(path);
+        let mut roots = vec![canonicalize_for_containment(&self.working_dir)];
         roots.extend(
             self.permission_allowed_roots()
                 .into_iter()
-                .map(|root| std::fs::canonicalize(&root).unwrap_or(root)),
+                .map(|root| canonicalize_for_containment(&root)),
         );
         roots.iter().any(|root| resolved.starts_with(root))
+    }
+
+    /// Enforce the tool's workspace scope outside the model.
+    ///
+    /// For `Workspace`-scoped tools, every path-like input value must resolve
+    /// inside the working directory or a configured workspace root. Non-file
+    /// tools have no path inputs and pass unchanged.
+    pub fn check_workspace_scope(&self, tool: &dyn Tool, input: &Value) -> Result<(), String> {
+        let contract = tool.contract();
+        if contract.workspace_scope != ToolWorkspaceScope::Workspace {
+            return Ok(());
+        }
+        let artifact_root = canonicalize_for_containment(
+            &clawde_core::config::Settings::state_dir().join("tool-results"),
+        );
+        let allow_artifact_read = contract.mutation == ToolMutation::ReadOnly;
+        let mut raw_paths = Vec::new();
+        collect_workspace_path_values(input, &mut raw_paths);
+        for raw in raw_paths {
+            let resolved = self.resolve_path(&raw);
+            let canonical = canonicalize_for_containment(&resolved);
+            if allow_artifact_read && canonical.starts_with(&artifact_root) {
+                continue;
+            }
+            if !self.path_is_within_workspace(&resolved) {
+                return Err(format!(
+                    "Tool '{}' was blocked: path '{}' is outside the workspace roots. \
+                     Use a path under the working directory or a configured allowed root.",
+                    tool.name(),
+                    raw
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn current_turn_index(&self) -> usize {
@@ -1035,6 +1132,89 @@ impl ToolContext {
         );
         // Blast-radius: every successful file write increments the counter.
         self.record_file_changed();
+    }
+}
+
+/// Resolve a path for containment checks, including paths that do not exist
+/// yet. The nearest existing ancestor is canonicalized (resolving symlinks),
+/// then missing components are applied lexically so `..` cannot escape the
+/// workspace.
+fn canonicalize_for_containment(path: &std::path::Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    for ancestor in absolute.ancestors() {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            if let Ok(rest) = absolute.strip_prefix(ancestor) {
+                let mut resolved = canonical;
+                for component in rest.components() {
+                    match component {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        std::path::Component::Normal(part) => resolved.push(part),
+                        std::path::Component::RootDir => resolved.push("/"),
+                        std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+                    }
+                }
+                return resolved;
+            }
+        }
+    }
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::Normal(part) => resolved.push(part),
+            std::path::Component::RootDir => resolved.push("/"),
+            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+        }
+    }
+    resolved
+}
+
+/// Extract path-like values from tool input for workspace enforcement.
+fn collect_workspace_path_values(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                match key.as_str() {
+                    "file_path" | "filePath" | "path" | "notebook_path" | "notebookPath" => {
+                        if let Some(path) = child.as_str() {
+                            if !path.trim().is_empty() {
+                                out.push(path.to_string());
+                            }
+                        }
+                    }
+                    "paths" | "files" => {
+                        if let Some(items) = child.as_array() {
+                            for item in items {
+                                if let Some(path) = item.as_str() {
+                                    if !path.trim().is_empty() {
+                                        out.push(path.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => collect_workspace_path_values(child, out),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_workspace_path_values(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1101,6 +1281,49 @@ pub trait Tool: Send + Sync {
         is_advanced_builtin_tool_name(self.name())
     }
 
+    /// Declarative safety contract for recovery, approval, and workspace
+    /// policy. Defaults are conservative and derived from the capability
+    /// metadata above.
+    fn contract(&self) -> ToolContract {
+        let permission_level = self.permission_level();
+        let read_only = permission_level.is_read_only() && !self.stateful();
+        let workspace_scope = if matches!(
+            permission_level,
+            PermissionLevel::Execute | PermissionLevel::Dangerous
+        ) {
+            ToolWorkspaceScope::Host
+        } else if self.network_capable() || self.name().starts_with("mcp__") {
+            ToolWorkspaceScope::Network
+        } else if self.stateful() {
+            ToolWorkspaceScope::Session
+        } else {
+            ToolWorkspaceScope::Workspace
+        };
+        ToolContract {
+            mutation: if read_only {
+                ToolMutation::ReadOnly
+            } else {
+                ToolMutation::Mutating
+            },
+            idempotency: if read_only {
+                ToolIdempotency::Idempotent
+            } else {
+                ToolIdempotency::NonIdempotent
+            },
+            retry_safety: if read_only {
+                ToolRetrySafety::RetrySafe
+            } else {
+                ToolRetrySafety::NeverRetry
+            },
+            approval: if permission_level.requires_approval() {
+                ToolApprovalRequirement::Required
+            } else {
+                ToolApprovalRequirement::NotRequired
+            },
+            workspace_scope,
+        }
+    }
+
     /// JSON Schema describing the tool's input parameters.
     fn input_schema(&self) -> Value;
 
@@ -1127,6 +1350,7 @@ pub struct ToolAuditEntry {
     pub available_in_ollama_isolated_mode: bool,
     pub self_gates: bool,
     pub stateful: bool,
+    pub contract: ToolContract,
     pub findings: Vec<String>,
 }
 
@@ -1186,6 +1410,25 @@ pub fn audit_builtin_tools() -> ToolAuditReport {
         let isolated = tool.available_in_ollama_isolated_mode();
         let self_gates = tool.self_gates();
         let stateful = tool.stateful();
+        let contract = tool.contract();
+        if contract.retry_safety == ToolRetrySafety::RetrySafe
+            && (contract.mutation != ToolMutation::ReadOnly
+                || contract.idempotency != ToolIdempotency::Idempotent)
+        {
+            let finding = format!(
+                "{} is marked retry-safe but is not read-only and idempotent",
+                name
+            );
+            findings.push(finding.clone());
+            warnings.push(finding);
+        }
+        if contract.approval == ToolApprovalRequirement::Required
+            && !permission_level.requires_approval()
+        {
+            let finding = format!("{} requires approval but uses {:?}", name, permission_level);
+            findings.push(finding.clone());
+            warnings.push(finding);
+        }
         if permission_level == PermissionLevel::Forbidden {
             findings.push("forbidden tool is registered".to_string());
             violations.push(format!("{} is registered with Forbidden permission", name));
@@ -1222,6 +1465,7 @@ pub fn audit_builtin_tools() -> ToolAuditReport {
             available_in_ollama_isolated_mode: isolated,
             self_gates,
             stateful,
+            contract,
             findings,
         });
     }
@@ -2031,6 +2275,145 @@ mod tests {
     #[test]
     fn test_file_write_permission_level() {
         assert_eq!(FileWriteTool.permission_level(), PermissionLevel::Write);
+    }
+
+    // ---- Tool contract tests ------------------------------------------------
+
+    #[test]
+    fn builtin_tool_contracts_expose_recovery_and_scope_metadata() {
+        let read = FileReadTool.contract();
+        assert_eq!(read.mutation, ToolMutation::ReadOnly);
+        assert_eq!(read.idempotency, ToolIdempotency::Idempotent);
+        assert_eq!(read.retry_safety, ToolRetrySafety::RetrySafe);
+        assert_eq!(read.approval, ToolApprovalRequirement::NotRequired);
+        assert_eq!(read.workspace_scope, ToolWorkspaceScope::Workspace);
+        assert!(read.permits_automatic_retry());
+
+        let write = FileWriteTool.contract();
+        assert_eq!(write.mutation, ToolMutation::Mutating);
+        assert_eq!(write.idempotency, ToolIdempotency::NonIdempotent);
+        assert_eq!(write.retry_safety, ToolRetrySafety::NeverRetry);
+        assert_eq!(write.approval, ToolApprovalRequirement::Required);
+        assert_eq!(write.workspace_scope, ToolWorkspaceScope::Workspace);
+        assert!(!write.permits_automatic_retry());
+
+        let bash = PtyBashTool.contract();
+        assert_eq!(bash.mutation, ToolMutation::Mutating);
+        assert_eq!(bash.retry_safety, ToolRetrySafety::NeverRetry);
+        assert_eq!(bash.approval, ToolApprovalRequirement::Required);
+        assert_eq!(bash.workspace_scope, ToolWorkspaceScope::Host);
+        assert!(!bash.permits_automatic_retry());
+
+        let fetch = WebFetchTool.contract();
+        assert_eq!(fetch.mutation, ToolMutation::ReadOnly);
+        assert_eq!(fetch.idempotency, ToolIdempotency::Idempotent);
+        assert_eq!(fetch.retry_safety, ToolRetrySafety::RetrySafe);
+        assert_eq!(fetch.workspace_scope, ToolWorkspaceScope::Network);
+        assert!(fetch.permits_automatic_retry());
+
+        let report = audit_builtin_tools();
+        assert!(report
+            .entries
+            .iter()
+            .any(|entry| entry.name == "Read" && entry.contract == read));
+    }
+
+    #[test]
+    fn contract_never_allows_retry_for_mutating_or_non_idempotent_tools() {
+        let mut contract = FileReadTool.contract();
+        assert!(contract.permits_automatic_retry());
+        contract.mutation = ToolMutation::Mutating;
+        assert!(!contract.permits_automatic_retry());
+        contract.mutation = ToolMutation::ReadOnly;
+        contract.idempotency = ToolIdempotency::NonIdempotent;
+        assert!(!contract.permits_automatic_retry());
+        contract.idempotency = ToolIdempotency::Idempotent;
+        contract.retry_safety = ToolRetrySafety::NeverRetry;
+        assert!(!contract.permits_automatic_retry());
+    }
+
+    #[test]
+    fn workspace_scope_check_blocks_outside_paths_and_allows_configured_roots() {
+        use clawde_core::permissions::AutoPermissionHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let handler = Arc::new(AutoPermissionHandler {
+            mode: clawde_core::config::PermissionMode::Default,
+        });
+        let mut ctx = test_tool_context(handler);
+        ctx.working_dir = dir.path().to_path_buf();
+
+        let inside = dir.path().join("new/nested/file.rs");
+        assert!(ctx.path_is_within_workspace(&inside));
+        assert!(ctx
+            .check_workspace_scope(
+                &FileWriteTool,
+                &serde_json::json!({"file_path": inside.to_string_lossy()})
+            )
+            .is_ok());
+
+        let outside_file = outside.path().join("escaped.rs");
+        let err = ctx
+            .check_workspace_scope(
+                &FileWriteTool,
+                &serde_json::json!({"file_path": outside_file.to_string_lossy()}),
+            )
+            .unwrap_err();
+        assert!(err.contains("outside the workspace roots"), "{}", err);
+
+        let err = ctx
+            .check_workspace_scope(
+                &FileWriteTool,
+                &serde_json::json!({"file_path": "../escaped.rs"}),
+            )
+            .unwrap_err();
+        assert!(err.contains("outside the workspace roots"), "{}", err);
+
+        let nested_input = serde_json::json!({
+            "edits": [{"file_path": outside_file.to_string_lossy()}]
+        });
+        assert!(ctx
+            .check_workspace_scope(&FileWriteTool, &nested_input)
+            .is_err());
+
+        ctx.config
+            .workspace_paths
+            .push(allowed.path().to_path_buf());
+        let allowed_file = allowed.path().join("ok.rs");
+        assert!(ctx
+            .check_workspace_scope(
+                &FileWriteTool,
+                &serde_json::json!({"file_path": allowed_file.to_string_lossy()})
+            )
+            .is_ok());
+
+        // Large tool-result artifacts are readable by read-only tools, but
+        // never writable through the workspace-scope path check.
+        let artifact_file = clawde_core::config::Settings::state_dir()
+            .join("tool-results")
+            .join("session")
+            .join("out.txt");
+        assert!(ctx
+            .check_workspace_scope(
+                &FileReadTool,
+                &serde_json::json!({"file_path": artifact_file.to_string_lossy()})
+            )
+            .is_ok());
+        assert!(ctx
+            .check_workspace_scope(
+                &FileWriteTool,
+                &serde_json::json!({"file_path": artifact_file.to_string_lossy()})
+            )
+            .is_err());
+
+        // Network/host tools are not evaluated by the filesystem-root check.
+        assert!(ctx
+            .check_workspace_scope(
+                &PtyBashTool,
+                &serde_json::json!({"path": outside_file.to_string_lossy()})
+            )
+            .is_ok());
     }
 
     // ---- Tool to_definition tests ------------------------------------------

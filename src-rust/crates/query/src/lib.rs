@@ -33,6 +33,7 @@ pub(crate) mod mode_reminder;
 pub mod plan_interview;
 pub mod relevant_context;
 pub(crate) mod repeat_guard;
+pub mod repo_map;
 pub(crate) mod run_journal;
 pub mod sanitize;
 pub mod session_memory;
@@ -45,6 +46,7 @@ pub mod task_state;
 pub(crate) mod thinking_failure;
 pub(crate) mod tool_discovery;
 pub(crate) mod tool_exec;
+pub(crate) mod tool_output;
 pub mod tool_use_tracker;
 pub mod verify;
 mod verify_container;
@@ -2958,6 +2960,10 @@ async fn run_query_loop_inner(
     // QueryConfig from the ToolContext) inherit the parent's override.
     loop_ctx.effort = config.effort_level;
     let tool_ctx = &loop_ctx;
+    let repository_map = crate::repo_map::build_repository_map(
+        &tool_ctx.working_dir,
+        crate::repo_map::DEFAULT_REPO_MAP_MAX_CHARS,
+    );
     // Capture the accepted implementation task from the transcript (latest
     // marker wins). Tool results are user messages too, so scanning only the
     // last user message would lose the marker after the first tool round or on
@@ -4500,6 +4506,14 @@ async fn run_query_loop_inner(
                 effective_output_style_for_turn(config, messages.as_slice());
             patched.output_style = turn_output_style;
             patched.output_style_prompt = turn_output_style_prompt;
+
+            if !repository_map.is_empty() {
+                let map_block = format!("<repository_map>\n{repository_map}\n</repository_map>");
+                patched.append_system_prompt = Some(match patched.append_system_prompt.take() {
+                    Some(existing) => format!("{}\n\n{}", existing, map_block),
+                    None => map_block,
+                });
+            }
 
             // Mode preset, persona decision knobs, and Plan Mode guidance are
             // delivered as one short system reminder inserted above when the
@@ -7005,6 +7019,7 @@ async fn run_query_loop_inner(
                                     crate::session_memory::SessionMemoryExtractor::persist(
                                         &extracted,
                                         &agents_path,
+                                        &tool_ctx.session_id,
                                     )
                                     .await
                                 {
@@ -7099,6 +7114,7 @@ async fn run_query_loop_inner(
                         if let Some((memory_provider, memory_model)) = lane {
                             let messages_clone = messages.clone();
                             let working_dir_clone = tool_ctx.working_dir.clone();
+                            let session_id_clone = tool_ctx.session_id.clone();
                             let event_tx_for_memory = event_tx.clone();
                             // The signal `decide_memory` budgets on: the turn's
                             // assembled context (free providers report
@@ -7128,7 +7144,9 @@ async fn run_query_loop_inner(
                                             working_dir_clone.join(".clawde").join("AGENTS.md");
                                         if let Err(e) =
                                             session_memory::SessionMemoryExtractor::persist(
-                                                &memories, &target,
+                                                &memories,
+                                                &target,
+                                                &session_id_clone,
                                             )
                                             .await
                                         {

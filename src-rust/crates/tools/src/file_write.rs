@@ -61,10 +61,25 @@ impl Tool for FileWriteTool {
         let path = ctx.resolve_path(&params.file_path);
         debug!(path = %path.display(), "Writing file");
 
+        if !ctx.path_is_within_workspace(&path) {
+            return ToolResult::error_with_code(
+                crate::ToolErrorCode::PermissionDenied,
+                format!(
+                    "Tool '{}' was blocked: path '{}' is outside the workspace roots. \
+                     Use a path under the working directory or a configured allowed root.",
+                    self.name(),
+                    params.file_path
+                ),
+            );
+        }
+
         // Permission check
-        if let Err(e) =
-            ctx.check_permission_for_tool(self, &format!("Write {}", path.display()), false)
-        {
+        if let Err(e) = ctx.check_permission_for_tool_path(
+            self,
+            &format!("Write {}", path.display()),
+            path.clone(),
+            false,
+        ) {
             return ToolResult::error(e.to_string());
         }
 

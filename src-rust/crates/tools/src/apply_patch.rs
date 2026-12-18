@@ -512,6 +512,38 @@ impl Tool for ApplyPatchTool {
             );
         }
 
+        // Workspace roots are enforced here because patch targets are parsed
+        // from the diff body, not top-level path arguments the dispatcher can
+        // inspect.
+        for fp in &file_patches {
+            let path = ctx.resolve_path(&fp.path);
+            if !ctx.path_is_within_workspace(&path) {
+                return ToolResult::error_with_code(
+                    crate::ToolErrorCode::PermissionDenied,
+                    format!(
+                        "Tool '{}' was blocked: path '{}' is outside the workspace roots. \
+                         Use a path under the working directory or a configured allowed root.",
+                        self.name(),
+                        fp.path
+                    ),
+                );
+            }
+            if let FilePatchKind::Move { to } = &fp.kind {
+                let destination = ctx.resolve_path(to);
+                if !ctx.path_is_within_workspace(&destination) {
+                    return ToolResult::error_with_code(
+                        crate::ToolErrorCode::PermissionDenied,
+                        format!(
+                            "Tool '{}' was blocked: path '{}' is outside the workspace roots. \
+                             Use a path under the working directory or a configured allowed root.",
+                            self.name(),
+                            to
+                        ),
+                    );
+                }
+            }
+        }
+
         // Permission check.
         if !params.dry_run {
             if let Err(e) = ctx.check_permission_for_tool(
@@ -983,5 +1015,28 @@ mod tests {
             .await;
         assert!(!res.is_error, "unified delete failed: {}", res.content);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_paths_outside_workspace_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("escape.txt");
+        let ctx = crate::test_support::allow_all_context(dir.path().to_path_buf());
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: {}\n+escaped\n*** End Patch\n",
+            target.display()
+        );
+        let res = ApplyPatchTool
+            .execute(json!({ "patch": patch }), &ctx)
+            .await;
+        assert!(res.is_error);
+        assert_eq!(res.error_code, Some(crate::ToolErrorCode::PermissionDenied));
+        assert!(
+            res.content.contains("outside the workspace roots"),
+            "{}",
+            res.content
+        );
+        assert!(!target.exists());
     }
 }

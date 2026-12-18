@@ -92,6 +92,11 @@ pub struct MemoryFileMeta {
     /// `resolved:` frontmatter field (opt-in) — conflict targets the user
     /// already adjudicated (claim dropped / both-true). Never re-flag these.
     pub resolved: Vec<String>,
+    /// `provenance:` frontmatter field — where this memory came from.
+    pub provenance: Option<String>,
+    /// `revoked:` frontmatter field — a non-empty value marks the memory as
+    /// withdrawn with the reason or date recorded.
+    pub revoked: Option<String>,
     /// File modification time in seconds since UNIX epoch.
     pub modified_secs: u64,
 }
@@ -201,6 +206,8 @@ fn collect_md_files(base: &Path, current_dir: &Path, out: &mut Vec<MemoryFileMet
                 conflicts: frontmatter.conflicts,
                 asked: frontmatter.asked,
                 resolved: frontmatter.resolved,
+                provenance: frontmatter.provenance,
+                revoked: frontmatter.revoked,
                 modified_secs,
             });
         }
@@ -237,6 +244,11 @@ pub struct MemoryFrontmatter {
     /// (dropped claim, both-true verdict, etc.). The dream must never
     /// re-flag a pair named here: the contradiction is a settled decision.
     pub resolved: Vec<String>,
+    /// `provenance:` field — source session/transcript/date for the memory.
+    pub provenance: Option<String>,
+    /// `revoked:` field — withdrawal marker and reason. Revoked memories stay
+    /// on disk for auditability but must not be used.
+    pub revoked: Option<String>,
 }
 
 /// Parse YAML frontmatter from the first `FRONTMATTER_MAX_LINES` lines without
@@ -276,6 +288,16 @@ pub fn parse_frontmatter_quick(content: &str) -> MemoryFrontmatter {
             fm.asked = parse_file_list(rest);
         } else if let Some(rest) = line.strip_prefix("resolved:") {
             fm.resolved = parse_file_list(rest);
+        } else if let Some(rest) = line.strip_prefix("provenance:") {
+            let value = unquote(rest);
+            if !value.is_empty() {
+                fm.provenance = Some(value);
+            }
+        } else if let Some(rest) = line.strip_prefix("revoked:") {
+            let value = unquote(rest);
+            if !value.is_empty() && !value.eq_ignore_ascii_case("false") && value != "no" {
+                fm.revoked = Some(value);
+            }
         }
     }
 
@@ -552,6 +574,9 @@ pub fn format_memory_manifest(memories: &[MemoryFileMeta]) -> String {
             }
             if let Some(claimants) = conflicted.get(&m.filename) {
                 line.push_str(&format!(" — under review by {}", claimants.join(", ")));
+            }
+            if let Some(reason) = &m.revoked {
+                line.push_str(&format!(" — REVOKED: {}", reason));
             }
             line
         })
@@ -975,7 +1000,44 @@ pub fn build_memory_prompt_content_with_budget(
         }
         joined.push_str(&superseded);
     }
+    let revoked = revoked_memories_block(memory_dir);
+    if !revoked.is_empty() {
+        if !joined.is_empty() {
+            joined.push_str("\n\n");
+        }
+        joined.push_str(&revoked);
+    }
     joined
+}
+
+/// Render the revoked-memories section for the `<memory>` injection.
+///
+/// A file with `revoked: <reason>` frontmatter stays on disk as auditable
+/// history but must not be used. Returns "" when no memories are revoked.
+pub fn revoked_memories_block(memory_dir: &Path) -> String {
+    let metas = scan_memory_dir(memory_dir);
+    let mut revoked: Vec<&MemoryFileMeta> = metas.iter().filter(|m| m.revoked.is_some()).collect();
+    if revoked.is_empty() {
+        return String::new();
+    }
+    revoked.sort_by(|a, b| a.filename.cmp(&b.filename));
+    let lines: Vec<String> = revoked
+        .into_iter()
+        .map(|meta| {
+            let describe = meta
+                .description
+                .as_deref()
+                .map(|description| format!("\"{}\"", description))
+                .unwrap_or_else(|| format!("`{}`", meta.filename));
+            let reason = meta.revoked.as_deref().unwrap_or("revoked");
+            format!("- {} ({}) — revoked: {}", describe, meta.filename, reason)
+        })
+        .collect();
+    format!(
+        "## Revoked Memories\n{}\n\nThese memories are revoked: do not use or \
+         re-assert their claims. Keep them on disk as auditable history.",
+        lines.join("\n")
+    )
 }
 
 /// Render the superseded-memories section for the `<memory>` injection.
@@ -2302,6 +2364,44 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_frontmatter_provenance_and_revocation() {
+        let content = "---\nname: Old fact\ntype: project\nprovenance: session:abc-123 (2026-12-18)\nrevoked: 2026-12-18 — contradicted by code\n---\n\nBody.";
+        let fm = parse_frontmatter_quick(content);
+        assert_eq!(
+            fm.provenance.as_deref(),
+            Some("session:abc-123 (2026-12-18)")
+        );
+        assert_eq!(
+            fm.revoked.as_deref(),
+            Some("2026-12-18 — contradicted by code")
+        );
+
+        let active = parse_frontmatter_quick("---\nprovenance: user\nrevoked: false\n---\n");
+        assert_eq!(active.provenance.as_deref(), Some("user"));
+        assert!(active.revoked.is_none());
+    }
+
+    #[test]
+    fn test_revoked_memories_are_annotated_and_surfaced_for_injection() {
+        let dir = make_temp_dir();
+        write_file(
+            dir.path(),
+            "old-fact.md",
+            "---\ndescription: Old fact\nprovenance: session:abc\nrevoked: 2026-12-18 — wrong\n---\n\nBody.",
+        );
+        let manifest = format_memory_manifest(&scan_memory_dir(dir.path()));
+        assert!(
+            manifest.contains("REVOKED: 2026-12-18 — wrong"),
+            "got: {}",
+            manifest
+        );
+        let content = build_memory_prompt_content(dir.path());
+        assert!(content.contains("## Revoked Memories"), "got: {}", content);
+        assert!(content.contains("old-fact.md"), "got: {}", content);
+        assert!(content.contains("do not use"), "got: {}", content);
+    }
+
+    #[test]
     fn test_parse_frontmatter_no_frontmatter() {
         let content = "Just plain text.";
         let fm = parse_frontmatter_quick(content);
@@ -2425,6 +2525,8 @@ mod tests {
             conflicts: vec!["prefs.md".to_string()],
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let map = conflicted_by(&[claim]);
@@ -2445,6 +2547,8 @@ mod tests {
             conflicts: Vec::new(),
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let orphan = MemoryFileMeta {
@@ -2459,6 +2563,8 @@ mod tests {
             conflicts: Vec::new(),
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let map = superseded_by(&[current, orphan]);
@@ -2639,6 +2745,8 @@ mod tests {
             conflicts: Vec::new(),
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let manifest = format_memory_manifest(&[meta]);
@@ -2661,6 +2769,8 @@ mod tests {
             conflicts: Vec::new(),
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let manifest = format_memory_manifest(&[meta]);
@@ -2683,6 +2793,8 @@ mod tests {
             conflicts: Vec::new(),
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let new = MemoryFileMeta {
@@ -2697,6 +2809,8 @@ mod tests {
             conflicts: Vec::new(),
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let manifest = format_memory_manifest(&[old, new]);
@@ -2727,6 +2841,8 @@ mod tests {
             conflicts: Vec::new(),
             asked: Vec::new(),
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let claim = MemoryFileMeta {
@@ -2741,6 +2857,8 @@ mod tests {
             conflicts: vec!["prefs.md".to_string()],
             asked: vec!["prefs.md".to_string()],
             resolved: Vec::new(),
+            provenance: None,
+            revoked: None,
             modified_secs: 0,
         };
         let manifest = format_memory_manifest(&[old, claim]);

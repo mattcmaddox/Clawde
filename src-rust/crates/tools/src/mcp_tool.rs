@@ -1,6 +1,9 @@
 //! MCP tool wrappers shared by the CLI and ACP runtimes.
 
-use crate::{PermissionLevel, Tool, ToolContext, ToolErrorCode, ToolResult};
+use crate::{
+    PermissionLevel, Tool, ToolApprovalRequirement, ToolContext, ToolContract, ToolErrorCode,
+    ToolIdempotency, ToolMutation, ToolResult, ToolRetrySafety, ToolWorkspaceScope,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -36,6 +39,18 @@ impl Tool for McpToolWrapper {
         // execute() performs the network boundary and permission check. Avoid
         // the shared dispatcher prompting once more before it runs.
         true
+    }
+
+    fn contract(&self) -> ToolContract {
+        // MCP servers are third-party integrations with unknown side effects.
+        // Never retry automatically and treat their output as external data.
+        ToolContract {
+            mutation: ToolMutation::Mutating,
+            idempotency: ToolIdempotency::NonIdempotent,
+            retry_safety: ToolRetrySafety::NeverRetry,
+            approval: ToolApprovalRequirement::Required,
+            workspace_scope: ToolWorkspaceScope::Network,
+        }
     }
 
     fn input_schema(&self) -> Value {
@@ -119,7 +134,10 @@ pub fn mcp_tool_wrappers(manager: Arc<clawde_mcp::McpManager>) -> Vec<Box<dyn To
 #[cfg(test)]
 mod tests {
     use super::{mcp_tool_wrappers, McpToolWrapper};
-    use crate::{Tool, ToolErrorCode};
+    use crate::{
+        Tool, ToolApprovalRequirement, ToolErrorCode, ToolIdempotency, ToolMutation,
+        ToolRetrySafety, ToolWorkspaceScope,
+    };
     use clawde_core::types::ToolDefinition;
     use std::sync::Arc;
 
@@ -158,6 +176,13 @@ mod tests {
             manager: Arc::new(clawde_mcp::McpManager::new()),
         };
         assert!(wrapper.self_gates());
+        let contract = wrapper.contract();
+        assert_eq!(contract.mutation, ToolMutation::Mutating);
+        assert_eq!(contract.idempotency, ToolIdempotency::NonIdempotent);
+        assert_eq!(contract.retry_safety, ToolRetrySafety::NeverRetry);
+        assert_eq!(contract.approval, ToolApprovalRequirement::Required);
+        assert_eq!(contract.workspace_scope, ToolWorkspaceScope::Network);
+        assert!(!contract.permits_automatic_retry());
     }
 
     /// Image content from an MCP server (a screenshot tool, a rendered chart)
