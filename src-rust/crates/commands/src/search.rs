@@ -113,35 +113,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_command_formats_title_and_content_matches() {
+    async fn search_command_sees_store_save_rename_and_delete() {
         let _home = crate::keys::tests::TestHome::new();
-        let db_path = clawde_core::config::Settings::config_dir().join("sessions.db");
-        let store = clawde_core::SqliteSessionStore::open(&db_path).expect("open sqlite store");
-        store
-            .save_session("session-123456789", Some("OAuth migration"), "model-x")
+        let project = tempfile::tempdir().expect("project");
+        let mut session = clawde_core::history::ConversationSession::new("model-x".to_string());
+        session.id = "session-123456789".to_string();
+        session.title = Some("OAuth migration".to_string());
+        session.working_dir = Some(project.path().display().to_string());
+        session.messages = vec![clawde_core::types::Message::assistant(
+            "The callback was updated",
+        )];
+        clawde_core::history::save_session(&session)
+            .await
             .expect("save session");
-        store
-            .save_message(
-                "session-123456789",
-                "message-1",
-                "assistant",
-                "The callback was updated",
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("save message");
 
         let mut ctx = test_context();
-        let result = SearchCommand.execute("callback", &mut ctx).await;
-        match result {
+        match SearchCommand.execute("callback", &mut ctx).await {
             CommandResult::Message(message) => {
                 assert!(message.contains("Search results for \"callback\": 1 session(s)"));
                 assert!(message.contains("[session-1234] OAuth migration — model-x (1 messages"));
                 assert!(message.contains("/resume <session-id>"));
             }
             other => panic!("expected search results, got {other:?}"),
+        }
+
+        clawde_core::history::rename_session(&session.id, "Billing refactor")
+            .await
+            .expect("rename session");
+        match SearchCommand.execute("Billing", &mut ctx).await {
+            CommandResult::Message(message) => {
+                assert!(message.contains("Billing refactor"), "{message}");
+                assert!(message.contains("1 session(s)"), "{message}");
+            }
+            other => panic!("expected renamed search result, got {other:?}"),
+        }
+        match SearchCommand.execute("OAuth", &mut ctx).await {
+            CommandResult::Message(message) => {
+                assert_eq!(message, "No sessions found matching \"OAuth\".");
+            }
+            other => panic!("expected old title to be gone, got {other:?}"),
+        }
+        match SearchCommand.execute("callback", &mut ctx).await {
+            CommandResult::Message(message) => {
+                assert!(message.contains("Billing refactor"), "{message}");
+            }
+            other => panic!("expected content match after rename, got {other:?}"),
+        }
+
+        clawde_core::history::delete_session(&session.id)
+            .await
+            .expect("delete session");
+        match SearchCommand.execute("Billing", &mut ctx).await {
+            CommandResult::Message(message) => {
+                assert_eq!(message, "No sessions found matching \"Billing\".");
+            }
+            other => panic!("expected deleted session to be gone, got {other:?}"),
         }
     }
 

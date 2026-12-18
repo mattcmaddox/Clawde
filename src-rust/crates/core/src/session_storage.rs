@@ -545,7 +545,7 @@ pub fn transcript_dir_in(config_dir: &Path, project_root: &Path) -> PathBuf {
 /// Idempotent and safe to run at every startup: after the first pass the
 /// subdirectory buckets no longer exist, so later runs are no-ops. Returns the
 /// number of files moved.
-pub fn migrate_cwd_transcript_buckets(config_dir: &Path) -> usize {
+pub(crate) fn migrate_cwd_transcript_buckets(config_dir: &Path) -> usize {
     let projects = config_dir.join("projects");
     let mut moved = 0usize;
 
@@ -647,7 +647,10 @@ pub fn transcript_path(project_root: &Path, session_id: &str) -> crate::Result<P
 ///   [`MAX_TRANSCRIPT_BYTES`] to avoid unbounded growth.
 /// * Uses `OpenOptions::append(true)` which results in an atomic positional
 ///   write on POSIX (O_APPEND) and a best-effort append on Windows.
-pub async fn write_transcript_entry(path: &Path, entry: &TranscriptEntry) -> crate::Result<()> {
+pub(crate) async fn write_transcript_entry(
+    path: &Path,
+    entry: &TranscriptEntry,
+) -> crate::Result<()> {
     // Guard: do not grow files beyond the cap.
     if let Ok(meta) = tokio::fs::metadata(path).await {
         if meta.len() >= MAX_TRANSCRIPT_BYTES {
@@ -839,7 +842,8 @@ pub async fn list_sessions_in(
 ///
 /// If the file exceeds [`MAX_TRANSCRIPT_BYTES`] the tombstone is not written
 /// (same guard as [`write_transcript_entry`]).
-pub async fn tombstone_entry(path: &Path, uuid: &str) -> crate::Result<()> {
+#[cfg(test)]
+pub(crate) async fn tombstone_entry(path: &Path, uuid: &str) -> crate::Result<()> {
     let entry = TranscriptEntry::Tombstone(TombstoneEntry {
         deleted_uuid: uuid.to_string(),
     });
@@ -851,7 +855,7 @@ pub async fn tombstone_entry(path: &Path, uuid: &str) -> crate::Result<()> {
 ///
 /// Used by `/revert` to discard assistant turns after a given message.
 /// Rewrites the file atomically (load → filter → overwrite).
-pub async fn truncate_after(path: &Path, from_uuid: &str) -> crate::Result<()> {
+pub(crate) async fn truncate_after(path: &Path, from_uuid: &str) -> crate::Result<()> {
     let entries = load_transcript(path).await?;
     let mut keep = Vec::new();
     let mut found = false;
@@ -889,7 +893,7 @@ pub async fn truncate_after(path: &Path, from_uuid: &str) -> crate::Result<()> {
 /// disk as a sibling branch. On the next load, [`active_branch_messages`]
 /// follows this pointer to reconstruct the active conversation. This is the
 /// storage primitive behind non-destructive revert/fork (#234).
-pub async fn set_leaf(path: &Path, leaf_uuid: Option<&str>) -> crate::Result<()> {
+pub(crate) async fn set_leaf(path: &Path, leaf_uuid: Option<&str>) -> crate::Result<()> {
     let entry = TranscriptEntry::Leaf(LeafEntry {
         leaf_uuid: leaf_uuid.map(|s| s.to_string()),
     });
@@ -901,7 +905,7 @@ pub async fn set_leaf(path: &Path, leaf_uuid: Option<&str>) -> crate::Result<()>
 /// Written at session exit so `list_sessions` can show a preview without
 /// loading the full transcript. Later writes supersede earlier ones (tail reads
 /// take the last occurrence).
-pub async fn write_last_prompt(
+pub(crate) async fn write_last_prompt(
     path: &Path,
     session_id: &str,
     last_prompt: &str,
@@ -918,7 +922,11 @@ pub async fn write_last_prompt(
 /// Written by the session-exit auto-titler. The title survives as a first-class
 /// transcript entry so it is visible to the recent-sessions UI, `/stats`, and
 /// any future consumers of the project transcript.
-pub async fn write_ai_title(path: &Path, session_id: &str, ai_title: &str) -> crate::Result<()> {
+pub(crate) async fn write_ai_title(
+    path: &Path,
+    session_id: &str,
+    ai_title: &str,
+) -> crate::Result<()> {
     let entry = TranscriptEntry::AiTitle(AiTitleEntry {
         session_id: session_id.to_string(),
         ai_title: ai_title.to_string(),
@@ -928,7 +936,7 @@ pub async fn write_ai_title(path: &Path, session_id: &str, ai_title: &str) -> cr
 
 /// Append a `custom-title` metadata entry set by the user (`/rename`, browser
 /// rename). The last `custom-title` in the file wins in tail reads.
-pub async fn write_custom_title(
+pub(crate) async fn write_custom_title(
     path: &Path,
     session_id: &str,
     custom_title: &str,
@@ -942,7 +950,7 @@ pub async fn write_custom_title(
 
 /// Append a `synopsis` metadata entry with the auto-generated session synopsis
 /// (about / left-off one-liners) written by the session-exit synopsizer.
-pub async fn write_synopsis(
+pub(crate) async fn write_synopsis(
     path: &Path,
     session_id: &str,
     about: &str,
@@ -972,7 +980,7 @@ pub async fn write_synopsis(
 /// `parentUuid` (an unchained/legacy transcript where a leaf walk cannot
 /// recover the retained prefix), this falls back to the destructive
 /// [`truncate_after`] so behavior is never worse than before.
-pub async fn branch_before(path: &Path, target_message_uuid: &str) -> crate::Result<bool> {
+pub(crate) async fn branch_before(path: &Path, target_message_uuid: &str) -> crate::Result<bool> {
     let entries = load_transcript(path).await?;
 
     let mut first_participant: Option<&str> = None;

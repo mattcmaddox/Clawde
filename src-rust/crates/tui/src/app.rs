@@ -5804,6 +5804,12 @@ impl App {
             return false;
         }
 
+        // `/search <query>` is the session search command; only bare `/search`
+        // (and the `/find` alias) opens the project file-search overlay.
+        if cmd == "search" && !args.trim().is_empty() {
+            return false;
+        }
+
         self.intercept_slash_command(cmd)
     }
 

@@ -763,6 +763,21 @@ mod tests {
     }
 
     #[test]
+    fn test_search_with_query_reaches_session_search_command() {
+        let mut app = make_app();
+        assert!(!app.intercept_slash_command_with_args("search", "refactor auth"));
+        assert!(
+            !app.global_search.visible,
+            "/search <query> must reach the session search command, not the file search overlay"
+        );
+        assert!(app.intercept_slash_command_with_args("search", ""));
+        assert!(app.global_search.visible);
+        app.global_search.close();
+        assert!(app.intercept_slash_command_with_args("find", "anything"));
+        assert!(app.global_search.visible);
+    }
+
+    #[test]
     fn test_compare_nested_routes_open_shared_dialog() {
         let mut app = make_app();
 

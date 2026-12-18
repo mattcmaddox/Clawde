@@ -1550,7 +1550,7 @@ async fn main() -> anyhow::Result<()> {
     // first run). Runs before any transcript writes so new sessions land in
     // the canonical bucket from the start.
     let config_dir = clawde_core::config::Settings::config_dir();
-    let migrated = clawde_core::session_storage::migrate_cwd_transcript_buckets(&config_dir);
+    let migrated = clawde_core::session_store::migrate_cwd_transcript_buckets(&config_dir);
     if migrated > 0 {
         debug!("Migrated {migrated} transcript(s) from cwd-keyed buckets to git-root buckets");
     }
@@ -9001,11 +9001,12 @@ async fn run_interactive(
         // from the cut count, not the pre-rewind length (which would strand
         // every new message unmirrored until exit).
         if let Some(cut) = app.pending_state_cut.take() {
-            let root = clawde_core::git_utils::project_root(&tool_ctx.working_dir);
-            if let Ok(path) = clawde_core::session_storage::transcript_path(&root, &session.id) {
-                let entry = clawde_core::session_storage::make_state_cut_entry(cut);
-                let _ = clawde_core::session_storage::write_transcript_entry(&path, &entry).await;
-            }
+            let _ = clawde_core::session_store::append_state_cut(
+                &tool_ctx.working_dir,
+                &session.id,
+                cut,
+            )
+            .await;
         }
 
         // Periodic auto-save every 30 seconds (protects against crashes)
@@ -9063,8 +9064,8 @@ async fn run_interactive(
                 .map(|m| m.get_all_text())
                 .filter(|t| !t.trim().is_empty())
             {
-                let _ = clawde_core::session_storage::write_last_prompt(
-                    &path,
+                let _ = clawde_core::session_store::record_last_prompt(
+                    &tool_ctx.working_dir,
                     &session.id,
                     last_prompt.trim(),
                 )
@@ -9149,7 +9150,7 @@ async fn run_interactive(
             if session.messages.len() >= 2 {
                 let messages = session.messages.clone();
                 let session_id = session.id.clone();
-                let path = path.clone();
+                let working_dir = tool_ctx.working_dir.clone();
                 if let Some(provider) = exit_summary_provider {
                     let model = fast_free_model_for_config();
                     clawde_core::pending_writes::spawn(async move {
@@ -9174,8 +9175,8 @@ async fn run_interactive(
                                 }
                             }
                         };
-                        let _ = clawde_core::session_storage::write_synopsis(
-                            &path,
+                        let _ = clawde_core::session_store::record_synopsis(
+                            &working_dir,
                             &session_id,
                             &about,
                             left_off.as_deref().unwrap_or(""),

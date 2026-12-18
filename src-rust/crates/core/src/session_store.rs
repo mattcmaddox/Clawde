@@ -32,7 +32,7 @@ use crate::types::{Message, MessageContent, Role};
 // ---------------------------------------------------------------------------
 
 /// Reject session IDs that could be used for path traversal or are empty.
-pub fn validate_id(id: &str) -> crate::Result<()> {
+fn validate_id(id: &str) -> crate::Result<()> {
     if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
         return Err(crate::ClaudeError::Other(
             "session_id contains illegal characters".into(),
@@ -42,12 +42,12 @@ pub fn validate_id(id: &str) -> crate::Result<()> {
 }
 
 /// Directory for metadata-only session records: `~/.clawde/sessions/`.
-pub fn sessions_dir() -> PathBuf {
+fn sessions_dir() -> PathBuf {
     Settings::config_dir().join("sessions")
 }
 
 /// Full path to a session's metadata record.
-pub fn record_path(id: &str) -> crate::Result<PathBuf> {
+fn record_path(id: &str) -> crate::Result<PathBuf> {
     validate_id(id)?;
     Ok(sessions_dir().join(format!("{id}.json")))
 }
@@ -66,16 +66,15 @@ fn project_root_for_working_dir(working_dir: &str) -> Option<PathBuf> {
     Some(crate::git_utils::project_root(Path::new(trimmed)))
 }
 
-/// Full path to a session's transcript for a given working directory.
-pub fn transcript_path_for(working_dir: &str, id: &str) -> crate::Result<PathBuf> {
+/// Resolve a session transcript by working directory.
+fn transcript_path_in_working_dir(working_dir: &Path, id: &str) -> crate::Result<PathBuf> {
     validate_id(id)?;
-    let root = project_root_for_working_dir(working_dir)
-        .ok_or_else(|| crate::ClaudeError::Other("session has no working directory".into()))?;
+    let root = crate::git_utils::project_root(working_dir);
     session_storage::transcript_path(&root, id)
 }
 
 /// Scan every project bucket for `<id>.jsonl`.
-pub async fn find_transcript_path(id: &str) -> crate::Result<Option<PathBuf>> {
+async fn find_transcript_path(id: &str) -> crate::Result<Option<PathBuf>> {
     validate_id(id)?;
     let projects = session_storage::projects_dir();
     let mut entries = match tokio::fs::read_dir(&projects).await {
@@ -376,6 +375,80 @@ pub async fn ensure_search_index() {
     for session in sessions {
         update_search_index(&session, session.title.as_deref()).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Transcript metadata and state-event writes
+// ---------------------------------------------------------------------------
+
+/// Append a state-cut marker (rewind/clear boundary) to the live project
+/// transcript.
+pub async fn append_state_cut(
+    working_dir: &Path,
+    session_id: &str,
+    active_message_count: u32,
+) -> crate::Result<()> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    let entry = session_storage::make_state_cut_entry(active_message_count);
+    session_storage::write_transcript_entry(&path, &entry).await
+}
+
+/// Append a persisted task-state event to the live project transcript.
+pub async fn append_state_event(
+    working_dir: &Path,
+    session_id: &str,
+    event: session_storage::StateEvent,
+    msg_index: Option<u32>,
+) -> crate::Result<()> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    let entry = session_storage::make_state_event_entry_at(session_id, event, msg_index);
+    session_storage::write_transcript_entry(&path, &entry).await
+}
+
+/// Append a persisted task-state snapshot to the live project transcript.
+pub async fn append_state_snapshot(
+    working_dir: &Path,
+    session_id: &str,
+    snapshot: session_storage::StateSnapshot,
+) -> crate::Result<()> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    let entry = session_storage::make_state_snapshot_entry(session_id, snapshot);
+    session_storage::write_transcript_entry(&path, &entry).await
+}
+
+/// Record the latest user prompt for tail-read previews.
+pub async fn record_last_prompt(
+    working_dir: &Path,
+    session_id: &str,
+    last_prompt: &str,
+) -> crate::Result<()> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    session_storage::write_last_prompt(&path, session_id, last_prompt).await
+}
+
+/// Append the generated synopsis metadata entry.
+pub async fn record_synopsis(
+    working_dir: &Path,
+    session_id: &str,
+    about: &str,
+    left_off: &str,
+) -> crate::Result<()> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    session_storage::write_synopsis(&path, session_id, about, left_off).await
+}
+
+/// Point the active branch before `target_message_uuid`. Returns `Ok(false)`
+/// when the transcript is missing or the target is not found.
+pub async fn branch_before(
+    working_dir: &Path,
+    session_id: &str,
+    target_message_uuid: &str,
+) -> crate::Result<bool> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        return Ok(false);
+    }
+    session_storage::branch_before(&path, target_message_uuid).await
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +897,12 @@ pub async fn update_session_model(id: &str, model: &str) -> anyhow::Result<bool>
     let saved = save_record_only(&record, false).await?;
     update_search_metadata(id, saved.title.as_deref(), &saved.model).await;
     Ok(true)
+}
+
+/// Move cwd-keyed transcript buckets from older layouts into the git-root
+/// bucket. Kept as the single public entry for the startup layout migration.
+pub fn migrate_cwd_transcript_buckets(config_dir: &Path) -> usize {
+    session_storage::migrate_cwd_transcript_buckets(config_dir)
 }
 
 /// One-time migration: move legacy record-only messages into their project
@@ -1306,6 +1385,94 @@ mod tests {
                 .expect("search");
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].title.as_deref(), Some("Rebuild me"));
+        });
+    }
+
+    #[test]
+    fn search_index_tracks_store_save_rename_delete() {
+        run_with_home(|| async {
+            let project = tempdir().expect("project");
+            let mut session = make_session(project.path(), "test-model");
+            session.title = Some("OAuth migration".to_string());
+            session.messages = vec![Message::assistant("The callback was updated")];
+            save_session(&session).await.expect("save session");
+            let db_path = search_db_path();
+            let store = SqliteSessionStore::open(&db_path).expect("open search index");
+            assert_eq!(
+                store
+                    .search_sessions("callback")
+                    .expect("search content")
+                    .len(),
+                1,
+                "saved message is searchable"
+            );
+            assert_eq!(
+                store.search_sessions("OAuth").expect("search title").len(),
+                1,
+                "saved title is searchable"
+            );
+
+            rename_session(&session.id, "Billing refactor")
+                .await
+                .expect("rename session");
+            let store = SqliteSessionStore::open(&db_path).expect("open search index");
+            let renamed = store.search_sessions("Billing").expect("search new title");
+            assert_eq!(renamed.len(), 1);
+            assert_eq!(renamed[0].title.as_deref(), Some("Billing refactor"));
+            assert!(
+                store
+                    .search_sessions("OAuth")
+                    .expect("search old title")
+                    .is_empty(),
+                "rename replaces the old title in the search index"
+            );
+            let by_content = store
+                .search_sessions("callback")
+                .expect("search content after rename");
+            assert_eq!(by_content.len(), 1);
+            assert_eq!(by_content[0].title.as_deref(), Some("Billing refactor"));
+
+            delete_session(&session.id).await.expect("delete session");
+            let store = SqliteSessionStore::open(&db_path).expect("open search index");
+            assert!(store
+                .search_sessions("Billing")
+                .expect("search deleted title")
+                .is_empty());
+            assert!(store
+                .search_sessions("callback")
+                .expect("search deleted content")
+                .is_empty());
+        });
+    }
+
+    #[test]
+    fn lists_and_resume_ignore_sqlite_only_sessions() {
+        run_with_home(|| async {
+            let project = tempdir().expect("project");
+            let root = crate::git_utils::project_root(project.path());
+            let db_path = search_db_path();
+            let store = SqliteSessionStore::open(&db_path).expect("open search index");
+            store
+                .save_session("sqlite-only", Some("Only in SQLite"), "model-x")
+                .expect("insert sqlite-only row");
+
+            assert!(
+                list_all_sessions()
+                    .await
+                    .iter()
+                    .all(|session| session.id != "sqlite-only"),
+                "global list reads the canonical stores, never SQLite"
+            );
+            assert!(list_project_sessions(&root)
+                .await
+                .expect("project list")
+                .is_empty());
+            assert!(list_sessions_in_scope(&root, true).await.is_empty());
+            assert!(latest_session_in_scope(&root, true).await.is_none());
+            assert!(
+                load_session("sqlite-only").await.is_err(),
+                "resume must not load a SQLite-only row"
+            );
         });
     }
 

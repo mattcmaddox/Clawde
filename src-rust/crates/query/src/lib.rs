@@ -13432,9 +13432,8 @@ mod tests {
             "loop-test",
             "/workspace",
         );
-        clawde_core::session_storage::write_transcript_entry(&path, &entry)
-            .await
-            .expect("write transcript entry");
+        let line = serde_json::to_string(&entry).expect("serialize transcript entry");
+        std::fs::write(&path, format!("{line}\n")).expect("write transcript entry");
         let loaded = clawde_core::session_storage::load_transcript(&path)
             .await
             .expect("load transcript");

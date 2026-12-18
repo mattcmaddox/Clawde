@@ -1,6 +1,15 @@
 # Sessions & History — UX and Store Plan (2026-12-17)
 
-Status: **Phases 1–3 complete (2026-12-18); Phase 4 pending.**
+Status: **Phases 1–4 complete (2026-12-18).**
+
+Phase 4 record (2026-12-18): direct store writers are private or `pub(crate)`;
+CLI, query state emission, and `/undo`/`/revert` route through `session_store`;
+`/search` follows store save, rename, and delete; list/resume ignore
+SQLite-only rows. Workspace checks, focused tests, and manual tmux checks
+passed. `/search <query>` now reaches the session search command in the TUI;
+bare `/search` and `/find` still open the project file-search overlay.
+
+Open items: none.
 
 ## Goal
 

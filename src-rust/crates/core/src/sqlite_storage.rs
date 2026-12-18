@@ -74,7 +74,7 @@ impl SqliteSessionStore {
 
     /// Insert or replace a session record.  `created_at` is preserved on
     /// UPDATE so only `updated_at` changes.
-    pub fn save_session(
+    pub(crate) fn save_session(
         &self,
         session_id: &str,
         title: Option<&str>,
@@ -100,7 +100,7 @@ impl SqliteSessionStore {
     /// turn-observability fields populated from the assistant message's
     /// `MessageCost` / `TurnMeta` by the session save path.
     #[allow(clippy::too_many_arguments)]
-    pub fn save_message(
+    pub(crate) fn save_message(
         &self,
         session_id: &str,
         msg_id: &str,
@@ -196,7 +196,7 @@ impl SqliteSessionStore {
     }
 
     /// Delete a session and all of its messages.
-    pub fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+    pub(crate) fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         self.conn.execute(
             "DELETE FROM messages WHERE session_id = ?1",
             rusqlite::params![session_id],

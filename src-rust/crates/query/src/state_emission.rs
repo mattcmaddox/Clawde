@@ -15,8 +15,7 @@
 
 use crate::task_state::truncate;
 use clawde_core::session_storage::{
-    make_state_event_entry_at, make_state_snapshot_entry, write_transcript_entry, StateEvent,
-    StateSnapshot, StateSnapshotBody, StateSnapshotDecision, StateSnapshotEvidence,
+    StateEvent, StateSnapshot, StateSnapshotBody, StateSnapshotDecision, StateSnapshotEvidence,
     StateSnapshotFailure, StateValidationVerdict,
 };
 use clawde_core::types::{ContentBlock, ToolResultContent};
@@ -32,9 +31,9 @@ pub(crate) const STATE_SNAPSHOT_INTERVAL: u64 = 64;
 
 /// Loop-local emitter created once per query loop.
 pub(crate) struct StateEventEmitter {
-    /// Transcript path resolved at construction; `None` disables writing
-    /// (dedup tracking still runs, keeping the type simple).
-    path: Option<PathBuf>,
+    /// Working directory used to resolve the project transcript when writes are
+    /// enabled; `None` disables writing (dedup tracking still runs).
+    working_dir: Option<PathBuf>,
     session_id: String,
     last_plan_step: Option<String>,
     last_snapshot_files: Option<Vec<String>>,
@@ -61,9 +60,8 @@ impl StateEventEmitter {
         session_id: &str,
         initial_event_count: u64,
     ) -> Self {
-        let project_root = clawde_core::git_utils::project_root(working_dir);
         Self {
-            path: clawde_core::session_storage::transcript_path(&project_root, session_id).ok(),
+            working_dir: Some(working_dir.to_path_buf()),
             session_id: session_id.to_string(),
             last_plan_step: None,
             last_snapshot_files: None,
@@ -77,7 +75,7 @@ impl StateEventEmitter {
     /// still runs so the type behaves identically everywhere.
     pub(crate) fn disabled() -> Self {
         Self {
-            path: None,
+            working_dir: None,
             session_id: String::new(),
             last_plan_step: None,
             last_snapshot_files: None,
@@ -106,10 +104,15 @@ impl StateEventEmitter {
     /// file, which the snapshot loader's watermark check then detects and
     /// falls back from (safe, cache-only degradation).
     async fn write(&mut self, event: StateEvent) {
-        if let Some(path) = &self.path {
+        if let Some(working_dir) = &self.working_dir {
             self.total_events += 1;
-            let entry = make_state_event_entry_at(&self.session_id, event, self.current_msg_index);
-            let _ = write_transcript_entry(path, &entry).await;
+            let _ = clawde_core::session_store::append_state_event(
+                working_dir,
+                &self.session_id,
+                event,
+                self.current_msg_index,
+            )
+            .await;
         }
     }
 
@@ -118,9 +121,13 @@ impl StateEventEmitter {
     /// write; the loader validates the watermark against the file before
     /// trusting it.
     pub(crate) async fn record_state_snapshot(&self, snapshot: StateSnapshot) {
-        if let Some(path) = &self.path {
-            let entry = make_state_snapshot_entry(&self.session_id, snapshot);
-            let _ = write_transcript_entry(path, &entry).await;
+        if let Some(working_dir) = &self.working_dir {
+            let _ = clawde_core::session_store::append_state_snapshot(
+                working_dir,
+                &self.session_id,
+                snapshot,
+            )
+            .await;
         }
     }
 
@@ -453,15 +460,9 @@ mod tests {
             load_state_snapshot, StateSnapshot, STATE_SNAPSHOT_SCHEMA_VERSION,
         };
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        let mut emitter = StateEventEmitter {
-            path: Some(path.clone()),
-            session_id: "sess".to_string(),
-            last_plan_step: None,
-            last_snapshot_files: None,
-            total_events: 0,
-            current_msg_index: None,
-        };
+        let root = clawde_core::git_utils::project_root(dir.path());
+        let path = clawde_core::session_storage::transcript_path(&root, "sess").unwrap();
+        let mut emitter = StateEventEmitter::new(dir.path(), "sess", 0);
         emitter
             .record_validation(StateValidationVerdict::Passed, "ok".to_string())
             .await;
@@ -496,15 +497,9 @@ mod tests {
     async fn emitter_stamps_message_index_onto_written_events() {
         use clawde_core::session_storage::load_state_events_from_file;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        let mut emitter = StateEventEmitter {
-            path: Some(path.clone()),
-            session_id: "sess".to_string(),
-            last_plan_step: None,
-            last_snapshot_files: None,
-            total_events: 0,
-            current_msg_index: None,
-        };
+        let root = clawde_core::git_utils::project_root(dir.path());
+        let path = clawde_core::session_storage::transcript_path(&root, "sess").unwrap();
+        let mut emitter = StateEventEmitter::new(dir.path(), "sess", 0);
         // Pre-turn emission: no anchor yet.
         emitter
             .record_validation(StateValidationVerdict::Passed, "early".to_string())
@@ -528,7 +523,7 @@ mod tests {
     #[test]
     fn plan_step_events_deduplicate_until_changed() {
         let mut emitter = StateEventEmitter {
-            path: None,
+            working_dir: None,
             session_id: "s".to_string(),
             last_plan_step: None,
             last_snapshot_files: None,
@@ -551,7 +546,7 @@ mod tests {
     #[test]
     fn snapshot_events_deduplicate_by_set_and_skip_empty() {
         let mut emitter = StateEventEmitter {
-            path: None,
+            working_dir: None,
             session_id: "s".to_string(),
             last_plan_step: None,
             last_snapshot_files: None,

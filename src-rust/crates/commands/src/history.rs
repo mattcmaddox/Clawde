@@ -162,33 +162,29 @@ impl SlashCommand for UndoCommand {
             .collect();
         snap.revert(&patches).await;
 
-        let project_root = clawde_core::git_utils::project_root(&ctx.working_dir);
-        let path =
-            match clawde_core::session_storage::transcript_path(&project_root, &ctx.session_id) {
-                Ok(p) => p,
-                Err(e) => return CommandResult::Error(format!("Invalid session ID: {e}")),
-            };
         let mut note = String::new();
-        if path.exists() {
-            // Branch before the FIRST assistant turn after the prompt so the
-            // prompt (and everything before it) stays on the active leaf.
-            let first_uuid = ctx.messages[group.prompt_index + 1..]
-                .iter()
-                .find(|m| m.role == clawde_core::types::Role::Assistant)
-                .and_then(|m| m.uuid.clone());
-            if let Some(first_uuid) = first_uuid {
-                if let Err(e) =
-                    clawde_core::session_storage::branch_before(&path, &first_uuid).await
-                {
-                    return CommandResult::Error(format!(
-                        "Reverted files but could not update transcript: {e}"
-                    ));
-                }
-            } else {
-                note = "\nNote: the transcript has no message id at the undo boundary, so it was \
-                        not branched — files were still restored."
-                    .to_string();
+        // Branch before the FIRST assistant turn after the prompt so the
+        // prompt (and everything before it) stays on the active leaf.
+        let first_uuid = ctx.messages[group.prompt_index + 1..]
+            .iter()
+            .find(|m| m.role == clawde_core::types::Role::Assistant)
+            .and_then(|m| m.uuid.clone());
+        if let Some(first_uuid) = first_uuid {
+            if let Err(e) = clawde_core::session_store::branch_before(
+                &ctx.working_dir,
+                &ctx.session_id,
+                &first_uuid,
+            )
+            .await
+            {
+                return CommandResult::Error(format!(
+                    "Reverted files but could not update transcript: {e}"
+                ));
             }
+        } else {
+            note = "\nNote: the transcript has no message id at the undo boundary, so it was \
+                    not branched — files were still restored."
+                .to_string();
         }
 
         let prompt_word = if n == 1 { "your prompt" } else { "that prompt" };
@@ -300,18 +296,16 @@ impl SlashCommand for RevertCommand {
         // target so the reverted turn (and everything after it) is retained on a
         // sibling branch that can be returned to. `branch_before` only falls
         // back to a destructive truncate for legacy/unchained transcripts.
-        let project_root = clawde_core::git_utils::project_root(&ctx.working_dir);
-        let path =
-            match clawde_core::session_storage::transcript_path(&project_root, &ctx.session_id) {
-                Ok(p) => p,
-                Err(e) => return CommandResult::Error(format!("Invalid session ID: {e}")),
-            };
-        if path.exists() {
-            if let Err(e) = clawde_core::session_storage::branch_before(&path, &target_uuid).await {
-                return CommandResult::Error(format!(
-                    "Reverted files but could not update transcript: {e}"
-                ));
-            }
+        if let Err(e) = clawde_core::session_store::branch_before(
+            &ctx.working_dir,
+            &ctx.session_id,
+            &target_uuid,
+        )
+        .await
+        {
+            return CommandResult::Error(format!(
+                "Reverted files but could not update transcript: {e}"
+            ));
         }
 
         let file_count: usize = patches.iter().map(|p| p.files.len()).sum();
