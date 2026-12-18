@@ -11,11 +11,11 @@ This plan follows the research review completed on 2026-08-19. It deliberately s
 - Phase 1 typed recovery kernel: implemented in `crates/api/src/provider_error.rs` and consumed by Free Mode.
 - Phase 2 attempt boundary: initial protection implemented; transport metadata no longer commits a stream before generated output is emitted.
 - Phase 3 capacity routing: upstream-level observation, reset/retry timing, native Anthropic/Gemini response capture, exact rotating-key attribution, local estimates, and compact command/TUI status exposure are implemented; richer dedicated visualization remains follow-up work.
-- Phase 6 mock-provider harness: the deterministic local SSE mock (scripted pre-first-byte failures and mid-stream truncation) is implemented in `crates/api/tests/common/mock_provider.rs` and exercised by `crates/api/tests/free_recovery.rs`; learned routing and the remaining injection modes (latency / quota / tool side effects) remain follow-up work.
+- Phase 6 mock-provider harness: the deterministic local mock (scripted pre-first-byte failures, mid-stream truncation, quota rejections, configurable latency, and scripted tool-call streams) is implemented in `crates/api/tests/common/mock_provider.rs` and exercised by `crates/api/tests/free_recovery.rs`; evaluation and learned routing remain follow-up work.
 - Phase 2 replay-safety hardening: every adapter now accumulates visible output and attaches it as `StreamError::partial_response` (via the shared `StreamEvent::committed_output_text` helper), so a mid-stream failure classifies as `VisibleStreamFailure` (replay-unsafe) for any caller, not just `RetryingFreeStream`'s first-byte watchdog. Covered: openai_compat, openai, azure, anthropic, minimax, google, cohere, copilot, codex, bedrock.
 - Phase 5 durable execution journal: implemented in `crates/core/src/session_storage.rs` (`run-event` / `run-checkpoint` metadata entries, reducer, streaming loader), `crates/core/src/session_store.rs` wrappers, `crates/query/src/run_journal.rs`, `crates/query/src/tool_exec.rs`, the query loop, and `/diagnostics` (`crates/commands/src/diagnostics.rs`).
 - Phase 4 tool contract and agent safety: implemented in `crates/tools/src/lib.rs` (`ToolContract` metadata and workspace-scope enforcement), `crates/query/src/runner/tools.rs` (dispatcher scope gate and retry-safe automatic retry), `crates/query/src/tool_output.rs` (untrusted output boundary, bounded structured results, artifact references), `crates/query/src/repo_map.rs` (bounded repository map injected into the request context), `crates/query/src/session_memory.rs` and `crates/core/src/memdir.rs` (memory provenance and revocation metadata), and the AutoDream prompt.
-- Remaining work: Phase 6 injection modes (latency / quota / tool side effects) and learned routing remain follow-up work.
+- Remaining work: Phase 6 evaluation and learned routing remain follow-up work.
 
 ## Design principles
 
@@ -184,7 +184,7 @@ Only introduce learned routing after Clawde has local evidence.
 
 ### Work
 
-- Build a deterministic local mock-provider harness with configurable latency, quota, failures, stream interruptions, and tool side effects. (Done for failures + stream interruption — `crates/api/tests/common/mock_provider.rs`; latency / quota / tool side-effect injection remain.)
+- Build a deterministic local mock-provider harness with configurable latency, quota, failures, stream interruptions, and tool side effects. (Done — `crates/api/tests/common/mock_provider.rs` and `crates/api/tests/free_recovery.rs` cover failures, stream interruptions, quota rejections, latency, and scripted tool-call streams.)
 - Measure pass@1 and repeated-run pass^k reliability.
 - Compare every adaptive policy against the best fixed-provider baseline.
 - Add minimum-sample gates, time decay, confidence thresholds, and a safe fallback when router confidence is low.
