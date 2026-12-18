@@ -27,6 +27,7 @@ use clawde_core::effort::EffortLevel;
 use clawde_core::types::{ContentBlock, Message, MessageContent, Role};
 use rand::seq::SliceRandom;
 
+use super::continuity::{self, ContinuityTurn};
 use super::*;
 
 /// Upper bound for honoring a server `Retry-After` hint on a same-upstream
@@ -283,14 +284,33 @@ struct RetryNotice {
 }
 
 impl FreeProvider {
-    /// Minimum dispatch count before an upstream's success rate is trusted
-    /// for Auto-ordering. One or two samples are noise — a single failure
-    /// must not relegate a strong upstream to the tail, nor a single win
-    /// promote a flaky one ahead of a proven provider.
+    /// Minimum effective dispatch count before a success-rate observation is
+    /// used at all. One or two samples are noise — a single failure must not
+    /// relegate a strong upstream to the tail, nor a single win promote a
+    /// flaky one ahead of a proven provider.
     ///
     /// Public so the routing dialog's perf view applies the exact same
     /// threshold when it ranks upstreams for the selected task.
     pub const MIN_SUCCESS_RATE_SAMPLES: u32 = 3;
+
+    /// Confidence threshold (0.0–1.0) for success-rate ordering. Confidence
+    /// is `n / (n + MIN_SUCCESS_RATE_SAMPLES)` where `n` is the time-decayed
+    /// effective dispatch count: 3 samples give 0.50, 5 give 0.625, 9 give
+    /// 0.75. Below the threshold the router treats the rate as low-confidence
+    /// and falls back to the deterministic latency + task-preference order.
+    pub const ROUTING_CONFIDENCE_THRESHOLD: f64 = 0.6;
+
+    /// Smoothed confidence (0.0–1.0) in a success-rate observation backed by
+    /// `dispatches` effective (time-decayed) dispatches.
+    pub fn routing_confidence(dispatches: u32) -> f64 {
+        let n = f64::from(dispatches);
+        n / (n + f64::from(Self::MIN_SUCCESS_RATE_SAMPLES))
+    }
+
+    /// Whether `dispatches` clears [`Self::ROUTING_CONFIDENCE_THRESHOLD`].
+    pub fn is_confident_routing_history(dispatches: u32) -> bool {
+        Self::routing_confidence(dispatches) >= Self::ROUTING_CONFIDENCE_THRESHOLD
+    }
 
     /// Resolve the effective default model for the entry at `idx`.
     /// Uses the auto-detected override when available, otherwise falls
@@ -1172,13 +1192,16 @@ impl FreeProvider {
     }
 
     /// Ordering key for the task-preferred group (spec §8.4 criterion 2 +
-    /// success-rate refinement, see [`Self::MIN_SUCCESS_RATE_SAMPLES`]).
+    /// confidence-gated success-rate refinement).
     ///
-    /// - Rank 0: enough dispatch history — sort by success rate descending
+    /// - Rank 0: evidence is confident ([`Self::is_confident_routing_history`],
+    ///   at least 5 effective dispatches) — sort by success rate descending
     ///   (negated so ascending sort puts higher rates first), then latency
-    ///   ascending.
-    /// - Rank 1: a couple of samples — rates not yet trustworthy, sort by
-    ///   latency alone.
+    ///   ascending, then TTFT.
+    /// - Rank 1: some history, but below the confidence threshold — the rate
+    ///   is low-confidence, so the router ignores it and falls back to the
+    ///   safe deterministic order: latency, TTFT, then the stable task
+    ///   preference order.
     /// - Rank 2: no history — group tail, keeping preference order.
     fn preferred_order_key(lat: &LatencyState, idx: usize, task: TaskType) -> (u8, f64, f64, f64) {
         let task_dispatches = lat.task_dispatches(idx, task);
@@ -1196,7 +1219,11 @@ impl FreeProvider {
         // producing faster. Falls back to total avg when no TTFT data.
         let ttft = lat.avg_ttft(idx);
         match (dispatches, success_rate) {
-            (n, Some(rate)) if n >= Self::MIN_SUCCESS_RATE_SAMPLES => (0, -rate, avg, ttft),
+            (n, Some(rate))
+                if n >= Self::MIN_SUCCESS_RATE_SAMPLES && Self::is_confident_routing_history(n) =>
+            {
+                (0, -rate, avg, ttft)
+            }
             (n, _) if n > 0 => (1, 0.0, avg, ttft),
             _ => (2, 0.0, avg, ttft),
         }
@@ -2477,6 +2504,18 @@ struct RetryingFreeStream {
     /// never fall back to another upstream, so whole-chain rate-limit recovery
     /// is disabled; same-upstream retries of the pinned model stay.
     strict_route: bool,
+    /// Cumulative Phase 2 continuity accounting for this logical turn.
+    attempts_made: u32,
+    turn_started: Instant,
+    prior_overhead_ms: u64,
+    visible_interrupted: bool,
+    duplicate_visible: bool,
+    duplicate_tool_call: bool,
+    duplicate_check_prefix: Option<String>,
+    post_continuation_text: String,
+    prior_tool_names: Vec<String>,
+    attempt_tool_names: Vec<String>,
+    turn_recorded: bool,
 }
 
 impl RetryingFreeStream {
@@ -2522,6 +2561,7 @@ impl RetryingFreeStream {
         let initial_waiting_refusal =
             FreeProvider::request_has_tools(&request) && !remaining_plan.is_empty();
         let walk_deadline = routing.turn_walk_budget();
+        let attempts_made = u32::from(current.is_some());
         Self {
             chain,
             cooldown,
@@ -2577,6 +2617,17 @@ impl RetryingFreeStream {
             retry_notice: None,
             walk_deadline,
             tool_dialect,
+            attempts_made,
+            turn_started: Instant::now(),
+            prior_overhead_ms: 0,
+            visible_interrupted: false,
+            duplicate_visible: false,
+            duplicate_tool_call: false,
+            duplicate_check_prefix: None,
+            post_continuation_text: String::new(),
+            prior_tool_names: Vec::new(),
+            attempt_tool_names: Vec::new(),
+            turn_recorded: false,
         }
     }
 
@@ -2646,6 +2697,7 @@ impl RetryingFreeStream {
         if !hedge_config.enabled || self.hedge_state.hedge_in_flight {
             return;
         }
+        self.attempts_made = self.attempts_made.saturating_add(1);
 
         let provider = self.chain[hedge_idx].provider.clone();
         let mut req = self.request.clone();
@@ -2714,6 +2766,77 @@ impl RetryingFreeStream {
         } else {
             false
         }
+    }
+
+    /// Seed the continuity counters with attempts already made before this
+    /// stream was constructed (pre-stream failovers) and the wall time those
+    /// attempts spent.
+    fn with_dispatch_history(mut self, attempts_made: u32, overhead_ms: u64) -> Self {
+        self.attempts_made = attempts_made.max(self.attempts_made);
+        self.prior_overhead_ms = overhead_ms;
+        self
+    }
+
+    /// Detect a later attempt replaying the prefix that was already visible
+    /// before a continuation. Checked once the post-continuation text reaches
+    /// the committed prefix length.
+    fn observe_continuation_text(&mut self, text: &str) {
+        let Some(prefix_len) = self.duplicate_check_prefix.as_ref().map(String::len) else {
+            return;
+        };
+        self.post_continuation_text.push_str(text);
+        if self.post_continuation_text.len() >= prefix_len {
+            let duplicate = self
+                .duplicate_check_prefix
+                .take()
+                .is_some_and(|prefix| self.post_continuation_text.starts_with(&prefix));
+            if duplicate {
+                self.duplicate_visible = true;
+            }
+        }
+    }
+
+    /// Track tool calls that actually left the stream so a later attempt
+    /// re-issuing the same tool name counts as a duplicate tool call.
+    fn observe_emitted_event(&mut self, evt: &StreamEvent) {
+        if let StreamEvent::ContentBlockStart {
+            content_block: ContentBlock::ToolUse { name, .. },
+            ..
+        } = evt
+        {
+            if self.prior_tool_names.iter().any(|prior| prior == name) {
+                self.duplicate_tool_call = true;
+            }
+            self.attempt_tool_names.push(name.clone());
+        }
+    }
+
+    /// Record this logical turn's continuity outcome exactly once.
+    fn finish_turn(&mut self, success: bool) {
+        if self.turn_recorded {
+            return;
+        }
+        self.turn_recorded = true;
+        let overhead_ms = if success && self.attempts_made > 1 {
+            let total = u64::try_from(self.turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let last = self
+                .attempt_start
+                .map(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            total
+                .saturating_sub(last)
+                .saturating_add(self.prior_overhead_ms)
+        } else {
+            0
+        };
+        continuity::record_turn(ContinuityTurn {
+            attempts: self.attempts_made,
+            success,
+            visible_interruption: self.visible_interrupted,
+            duplicate_visible: self.duplicate_visible,
+            duplicate_tool_call: self.duplicate_tool_call,
+            overhead_ms,
+        });
     }
 
     /// Poll for hedge response.
@@ -2861,6 +2984,10 @@ impl RetryingFreeStream {
     /// continuation carries through the rest of the walk.
     fn apply_continuation(&mut self) {
         let partial = self.continuation_prefix.trim_end().to_string();
+        if !partial.is_empty() {
+            self.duplicate_check_prefix = Some(partial.clone());
+            self.post_continuation_text.clear();
+        }
         self.request.messages.push(Message::assistant(partial));
         self.request
             .messages
@@ -3055,6 +3182,7 @@ impl RetryingFreeStream {
         self.reset_attempt();
         // Cancel any in-flight hedge — the retry is a new primary attempt.
         self.cancel_hedge();
+        self.attempts_made = self.attempts_made.saturating_add(1);
 
         let handle = tokio::spawn(async move {
             match tokio::time::timeout(timeout, provider.create_message_stream(req)).await {
@@ -3190,6 +3318,7 @@ impl RetryingFreeStream {
     }
 
     fn reset_attempt(&mut self) {
+        self.prior_tool_names.append(&mut self.attempt_tool_names);
         self.attempt_text.clear();
         self.attempt_thinking.clear();
         self.attempt_tool_count = 0;
@@ -3302,6 +3431,7 @@ impl RetryingFreeStream {
         if let Some(elapsed) = self.attempt_start.map(|s| s.elapsed()) {
             self.record_success(self.current_idx, elapsed);
         }
+        self.finish_turn(true);
     }
 
     /// Kick off the next plan entry's `create_message_stream`. Returns
@@ -3363,6 +3493,7 @@ impl RetryingFreeStream {
                     }),
                 }
             });
+            self.attempts_made = self.attempts_made.saturating_add(1);
             self.starting = Some(handle);
             return true;
         }
@@ -3414,6 +3545,7 @@ impl Stream for RetryingFreeStream {
                         if event_commits_output(&evt) {
                             self.mark_output_emitted();
                         }
+                        self.observe_emitted_event(&evt);
                         return Poll::Ready(Some(Ok(evt)));
                     }
                 }
@@ -3421,6 +3553,7 @@ impl Stream for RetryingFreeStream {
                     if event_commits_output(&evt) {
                         self.mark_output_emitted();
                     }
+                    self.observe_emitted_event(&evt);
                     return Poll::Ready(Some(Ok(evt)));
                 }
             }
@@ -3539,10 +3672,12 @@ impl Stream for RetryingFreeStream {
                             }
                             self.upstream_errors.push(reason);
                             if !self.start_next_plan_entry() {
+                                self.finish_turn(false);
                                 return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                             }
                             continue;
                         }
+                        self.finish_turn(false);
                         return Poll::Ready(Some(Err(err)));
                     }
                     Poll::Ready(Err(_)) => {
@@ -3570,6 +3705,7 @@ impl Stream for RetryingFreeStream {
                         }
                         self.upstream_errors.push(reason);
                         if !self.start_next_plan_entry() {
+                            self.finish_turn(false);
                             return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                         }
                         continue;
@@ -3635,6 +3771,7 @@ impl Stream for RetryingFreeStream {
                                 }
                             });
                             self.parallel_starting = Some(handle);
+                            self.attempts_made = self.attempts_made.saturating_add(1);
                             break;
                         }
                     }
@@ -3703,6 +3840,7 @@ impl Stream for RetryingFreeStream {
 
             // Poll the active stream.
             let Some(ref mut current) = self.current else {
+                self.finish_turn(false);
                 return Poll::Ready(None);
             };
 
@@ -3746,6 +3884,7 @@ impl Stream for RetryingFreeStream {
                             if !self.tool_seen {
                                 self.continuation_prefix.push_str(text);
                             }
+                            self.observe_continuation_text(text);
                         }
                         StreamEvent::ThinkingDelta { thinking, .. } => {
                             self.attempt_thinking.push_str(thinking);
@@ -3844,6 +3983,7 @@ impl Stream for RetryingFreeStream {
                                 "free-mode upstreams exhausted on empty completions: {}",
                                 join_capped_upstream_errors(&self.upstream_errors)
                             );
+                            self.finish_turn(false);
                             return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                         }
                         // Tool-decline refusal: the attempt completed with text
@@ -3978,6 +4118,7 @@ impl Stream for RetryingFreeStream {
                         self.deferred_deltas.push_back(evt);
                         continue;
                     }
+                    self.observe_emitted_event(&evt);
                     return Poll::Ready(Some(Ok(evt)));
                 }
                 Poll::Ready(Some(Err(err))) => {
@@ -3990,7 +4131,9 @@ impl Stream for RetryingFreeStream {
                     // instead; otherwise the interruption cannot be recovered
                     // and the caller sees the error.
                     if self.first_byte_received {
+                        self.visible_interrupted = true;
                         if !self.can_continue_after_interrupt() {
+                            self.finish_turn(false);
                             return Poll::Ready(Some(Err(err)));
                         }
                         self.apply_continuation();
@@ -4021,6 +4164,7 @@ impl Stream for RetryingFreeStream {
                     }
                     self.upstream_errors.push(reason);
                     if !self.start_next_plan_entry() {
+                        self.finish_turn(false);
                         return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                     }
                     continue;
@@ -4055,6 +4199,7 @@ impl Stream for RetryingFreeStream {
                             "free-mode upstreams exhausted on empty completions: {}",
                             join_capped_upstream_errors(&self.upstream_errors)
                         );
+                        self.finish_turn(false);
                         return Poll::Ready(Some(Err(self.exhaustion_error(""))));
                     }
 
@@ -4098,14 +4243,17 @@ impl Stream for RetryingFreeStream {
                         if event_commits_output(&evt) {
                             self.mark_output_emitted();
                         }
+                        self.observe_emitted_event(&evt);
                         return Poll::Ready(Some(Ok(evt)));
                     }
                     if let Some(evt) = self.deferred_head.take() {
                         if event_commits_output(&evt) {
                             self.mark_output_emitted();
                         }
+                        self.observe_emitted_event(&evt);
                         return Poll::Ready(Some(Ok(evt)));
                     }
+                    self.finish_turn(true);
                     return Poll::Ready(None);
                 }
                 Poll::Pending => {
@@ -4221,6 +4369,8 @@ impl LlmProvider for FreeProvider {
         let route = self.resolve_request_route(&request);
         let strict = matches!(route, Route::Strict { .. });
         let plan = self.attempt_plan(&route, Some(&request));
+        let turn_started = Instant::now();
+        let mut attempts_made = 0u32;
         // Every failed upstream is recorded with its upstream id so the
         // exhaustion error surfaces the ORIGINAL failures (e.g. a groq rate
         // limit) rather than only the last upstream's raw error — matching
@@ -4262,6 +4412,7 @@ impl LlmProvider for FreeProvider {
             self.clamp_max_tokens(&mut req, idx);
             shape_thinking_for_upstream(&mut req, entry);
 
+            attempts_made = attempts_made.saturating_add(1);
             let start = Instant::now();
             let timeout = self.adaptive_timeout(idx);
             let result = tokio::time::timeout(timeout, entry.provider.create_message(req)).await;
@@ -4299,6 +4450,22 @@ impl LlmProvider for FreeProvider {
                         model: upstream_model,
                         usage: resp.usage.clone(),
                         stop_reason: Some(format!("{:?}", resp.stop_reason)),
+                    });
+                    let overhead_ms = if attempts_made > 1 {
+                        let total =
+                            u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let last = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        total.saturating_sub(last)
+                    } else {
+                        0
+                    };
+                    continuity::record_turn(ContinuityTurn {
+                        attempts: attempts_made,
+                        success: true,
+                        visible_interruption: false,
+                        duplicate_visible: false,
+                        duplicate_tool_call: false,
+                        overhead_ms,
                     });
                     return Ok(resp);
                 }
@@ -4396,6 +4563,14 @@ impl LlmProvider for FreeProvider {
                 }
                 Ok(Err(err)) => {
                     self.record_failure(idx, task);
+                    continuity::record_turn(ContinuityTurn {
+                        attempts: attempts_made,
+                        success: false,
+                        visible_interruption: false,
+                        duplicate_visible: false,
+                        duplicate_tool_call: false,
+                        overhead_ms: 0,
+                    });
                     return Err(err);
                 }
                 Err(_elapsed) => {
@@ -4440,6 +4615,14 @@ impl LlmProvider for FreeProvider {
             }
         }
 
+        continuity::record_turn(ContinuityTurn {
+            attempts: attempts_made,
+            success: false,
+            visible_interruption: false,
+            duplicate_visible: false,
+            duplicate_tool_call: false,
+            overhead_ms: 0,
+        });
         let allowed_indices = self.privacy_allowed_indices(Some(&request));
         let fallback = if let Some(reason) = self.privacy_block_reason(&request) {
             format!("free-mode upstreams exhausted: {}", reason)
@@ -4478,6 +4661,8 @@ impl LlmProvider for FreeProvider {
         let route = self.resolve_request_route(&request);
         let strict = matches!(route, Route::Strict { .. });
         let plan_vec = self.attempt_plan(&route, Some(&request));
+        let dispatch_started = Instant::now();
+        let mut attempts_made = 0u32;
         // Every failed upstream is recorded with its upstream id so the
         // exhaustion error surfaces the ORIGINAL failures (e.g. a groq rate
         // limit) rather than only the last upstream's raw error — matching
@@ -4527,7 +4712,8 @@ impl LlmProvider for FreeProvider {
                 1,
                 input_tokens,
             );
-            let _start = Instant::now();
+            attempts_made = attempts_made.saturating_add(1);
+            let attempt_started = Instant::now();
             let timeout = self.adaptive_timeout(idx);
             let result =
                 tokio::time::timeout(timeout, entry.provider.create_message_stream(req)).await;
@@ -4543,25 +4729,33 @@ impl LlmProvider for FreeProvider {
                         .skip(pos + 1)
                         .collect();
                     let is_auto = matches!(route, Route::Auto);
-                    return Ok(Box::pin(RetryingFreeStream::new(
-                        self.chain.clone(),
-                        self.cooldown.clone(),
-                        self.latencies.clone(),
-                        self.capacity.clone(),
-                        self.tool_dialect.clone(),
-                        self.routing.clone(),
-                        self.profiles.clone(),
-                        request,
-                        Some(stream),
-                        idx,
-                        upstream_model,
-                        remaining,
-                        is_auto,
-                        strict,
-                        upstream_errors,
-                        exhaustion,
-                        self.session_affinity.clone(),
-                    )));
+                    let prior_ms = attempt_started
+                        .checked_duration_since(dispatch_started)
+                        .map_or(0, |elapsed| {
+                            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+                        });
+                    return Ok(Box::pin(
+                        RetryingFreeStream::new(
+                            self.chain.clone(),
+                            self.cooldown.clone(),
+                            self.latencies.clone(),
+                            self.capacity.clone(),
+                            self.tool_dialect.clone(),
+                            self.routing.clone(),
+                            self.profiles.clone(),
+                            request,
+                            Some(stream),
+                            idx,
+                            upstream_model,
+                            remaining,
+                            is_auto,
+                            strict,
+                            upstream_errors,
+                            exhaustion,
+                            self.session_affinity.clone(),
+                        )
+                        .with_dispatch_history(attempts_made, prior_ms),
+                    ));
                 }
                 Ok(Err(err)) if Self::should_fallback(&err) => {
                     let rate_limited = matches!(err, ProviderError::RateLimited { .. });
@@ -4639,25 +4833,30 @@ impl LlmProvider for FreeProvider {
                             .skip(pos + 1)
                             .collect();
                         let is_auto = matches!(route, Route::Auto);
-                        return Ok(Box::pin(RetryingFreeStream::new_retry_pending(
-                            self.chain.clone(),
-                            self.cooldown.clone(),
-                            self.latencies.clone(),
-                            self.capacity.clone(),
-                            self.tool_dialect.clone(),
-                            self.routing.clone(),
-                            self.profiles.clone(),
-                            request,
-                            retry_idx,
-                            retry_model,
-                            remaining,
-                            is_auto,
-                            strict,
-                            upstream_errors,
-                            exhaustion,
-                            delay,
-                            self.session_affinity.clone(),
-                        )));
+                        let prior_ms = u64::try_from(dispatch_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        return Ok(Box::pin(
+                            RetryingFreeStream::new_retry_pending(
+                                self.chain.clone(),
+                                self.cooldown.clone(),
+                                self.latencies.clone(),
+                                self.capacity.clone(),
+                                self.tool_dialect.clone(),
+                                self.routing.clone(),
+                                self.profiles.clone(),
+                                request,
+                                retry_idx,
+                                retry_model,
+                                remaining,
+                                is_auto,
+                                strict,
+                                upstream_errors,
+                                exhaustion,
+                                delay,
+                                self.session_affinity.clone(),
+                            )
+                            .with_dispatch_history(attempts_made, prior_ms),
+                        ));
                     }
                     tracing::warn!(
                         "FreeProvider: {} stream failed ({}s): {} — trying next upstream",
@@ -4674,6 +4873,14 @@ impl LlmProvider for FreeProvider {
                 }
                 Ok(Err(err)) => {
                     self.record_failure(idx, task);
+                    continuity::record_turn(ContinuityTurn {
+                        attempts: attempts_made,
+                        success: false,
+                        visible_interruption: false,
+                        duplicate_visible: false,
+                        duplicate_tool_call: false,
+                        overhead_ms: 0,
+                    });
                     return Err(err);
                 }
                 Err(_elapsed) => {
@@ -4700,25 +4907,30 @@ impl LlmProvider for FreeProvider {
                             .skip(pos + 1)
                             .collect();
                         let is_auto = matches!(route, Route::Auto);
-                        return Ok(Box::pin(RetryingFreeStream::new_retry_pending(
-                            self.chain.clone(),
-                            self.cooldown.clone(),
-                            self.latencies.clone(),
-                            self.capacity.clone(),
-                            self.tool_dialect.clone(),
-                            self.routing.clone(),
-                            self.profiles.clone(),
-                            request,
-                            idx,
-                            upstream_model,
-                            remaining,
-                            is_auto,
-                            strict,
-                            upstream_errors,
-                            exhaustion,
-                            SameRetryDelay::Transient,
-                            self.session_affinity.clone(),
-                        )));
+                        let prior_ms = u64::try_from(dispatch_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        return Ok(Box::pin(
+                            RetryingFreeStream::new_retry_pending(
+                                self.chain.clone(),
+                                self.cooldown.clone(),
+                                self.latencies.clone(),
+                                self.capacity.clone(),
+                                self.tool_dialect.clone(),
+                                self.routing.clone(),
+                                self.profiles.clone(),
+                                request,
+                                idx,
+                                upstream_model,
+                                remaining,
+                                is_auto,
+                                strict,
+                                upstream_errors,
+                                exhaustion,
+                                SameRetryDelay::Transient,
+                                self.session_affinity.clone(),
+                            )
+                            .with_dispatch_history(attempts_made, prior_ms),
+                        ));
                     }
                     tracing::warn!(
                         "FreeProvider: upstream {} stream timed out after {}s — trying next upstream",
@@ -4738,6 +4950,14 @@ impl LlmProvider for FreeProvider {
             }
         }
 
+        continuity::record_turn(ContinuityTurn {
+            attempts: attempts_made,
+            success: false,
+            visible_interruption: false,
+            duplicate_visible: false,
+            duplicate_tool_call: false,
+            overhead_ms: 0,
+        });
         let allowed_indices = self.privacy_allowed_indices(Some(&request));
         let fallback = if let Some(reason) = self.privacy_block_reason(&request) {
             format!("free-mode upstreams exhausted: {}", reason)
@@ -7580,6 +7800,58 @@ mod tests {
     }
 
     #[test]
+    fn routing_confidence_requires_five_effective_dispatches() {
+        assert!(!FreeProvider::is_confident_routing_history(
+            FreeProvider::MIN_SUCCESS_RATE_SAMPLES
+        ));
+        assert!(!FreeProvider::is_confident_routing_history(4));
+        assert!(FreeProvider::is_confident_routing_history(5));
+        assert!(FreeProvider::routing_confidence(5) >= FreeProvider::ROUTING_CONFIDENCE_THRESHOLD);
+    }
+
+    #[test]
+    fn attempt_plan_auto_low_confidence_falls_back_to_task_preference() {
+        // CodeGeneration preferences name poolside before groq. At 3
+        // dispatches each the opposite rates are low-confidence, so the
+        // router keeps the deterministic task preference order instead of
+        // letting noise reorder the group.
+        let provider = FreeProvider::with_routing(
+            vec![entry("groq", true), entry("poolside", true)],
+            RoutingConfig::default(),
+            false,
+        );
+        {
+            let mut lat = provider.latencies.lock().unwrap();
+            for _ in 0..3 {
+                lat.record_success(0);
+                lat.record_failure(1);
+            }
+        }
+        let low = provider.attempt_plan(&Route::Auto, Some(&dummy_request("free/auto")));
+        assert_eq!(
+            low[0].0, 1,
+            "low-confidence rates must not override task preference order"
+        );
+        assert_eq!(low[1].0, 0);
+
+        // Two more dispatches per upstream clear the confidence threshold, and
+        // the reliable upstream now leads.
+        {
+            let mut lat = provider.latencies.lock().unwrap();
+            for _ in 0..2 {
+                lat.record_success(0);
+                lat.record_failure(1);
+            }
+        }
+        let confident = provider.attempt_plan(&Route::Auto, Some(&dummy_request("free/auto")));
+        assert_eq!(
+            confident[0].0, 0,
+            "confident success rate must reorder the preferred group"
+        );
+        assert_eq!(confident[1].0, 1);
+    }
+
+    #[test]
     fn attempt_plan_auto_breaks_success_rate_ties_by_latency() {
         // Both upstreams 100% at 3+ dispatches — the faster one leads.
         let provider = FreeProvider::with_routing(
@@ -7589,7 +7861,7 @@ mod tests {
         );
         {
             let mut lat = provider.latencies.lock().unwrap();
-            for _ in 0..3 {
+            for _ in 0..5 {
                 lat.record_success(0);
                 lat.record(0, 9.0, 10);
                 lat.record_success(1);
@@ -10176,7 +10448,9 @@ mod tests {
         let mut lat = LatencyState::new(2);
         // Both upstreams have identical aggregate history, but opposite
         // outcomes for code editing. The task-specific history must win.
-        for _ in 0..3 {
+        // 5 effective dispatches each clears the confidence threshold so the
+        // task-specific rate is trusted.
+        for _ in 0..5 {
             lat.record_success(0);
             lat.record_failure(1);
             lat.record_task_failure(0, TaskType::CodeEdit);

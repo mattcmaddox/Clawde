@@ -48,6 +48,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_eval import run_headless, seed_home  # noqa: E402
+from derive_catalog_facts import CATALOG_RS, parse_catalog  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BINARY = REPO_ROOT / "src-rust" / "target" / "debug" / "clawde"
@@ -192,11 +193,9 @@ def dump_task_state(binary: Path, home: Path, cwd: Path, session_id: str) -> dic
 # upstream in the chain (build_free_provider skips every other entry even
 # when it has keys), so the pinned run is SERVED-OR-DEAD — no silent
 # fallthrough to a different upstream/model, and the staggered first-byte
-# watchdog has no second plan entry to probe either.
-CATALOG_IDS = [
-    "github-copilot", "poolside", "nvidia", "cerebras", "google", "cloudflare",
-    "groq", "cline", "opencode-zen", "zai", "openrouter",
-]
+# watchdog has no second plan entry to probe either. Parsed from FREE_CATALOG
+# so retired upstreams drop out and new ones are disabled automatically.
+CATALOG_IDS = [entry["id"] for entry in parse_catalog(CATALOG_RS)]
 
 
 def write_pin_settings(home: Path, pin_upstream: str) -> None:

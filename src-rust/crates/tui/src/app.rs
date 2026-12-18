@@ -19127,11 +19127,19 @@ mod tests {
         );
         assert_eq!(app.config.model.as_deref(), Some("free/auto"));
 
-        // Same for a model-family row: move down one row and confirm.
+        // Same for a model-family row: select the family entry by id (the
+        // picker now lists routing presets between `free/auto` and the
+        // families) and confirm.
         app.config.provider = Some("ollama".to_string());
         app.config.model = None;
         open_free_picker(&mut app);
-        app.handle_key_event(press_key(KeyCode::Down, KeyModifiers::NONE));
+        let family_idx = app
+            .model_picker
+            .models
+            .iter()
+            .position(|m| m.id.starts_with("free/family/"))
+            .expect("free picker must list a model-family row");
+        app.model_picker.selected_idx = family_idx;
         app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
             app.config.provider.as_deref(),

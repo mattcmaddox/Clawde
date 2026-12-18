@@ -25,7 +25,8 @@ problem (incus missing/damaged, every attempt unevaluable).
 
 Usage:
   python3 scripts/eval/best_of_n.py                          # best-of-N, 3 keyed upstreams
-  python3 scripts/eval/best_of_n.py --upstream groq --upstream cerebras --task formatter-uppercase
+  python3 scripts/eval/best_of_n.py --upstream groq --upstream nvidia --task formatter-uppercase
+  python3 scripts/eval/best_of_n.py --policy free/auto --repeats 3  # adaptive-policy comparison
   python3 scripts/eval/best_of_n.py --roundtrip-only --keep  # Phase 1 probe, keep container
 """
 
@@ -479,22 +480,25 @@ FIXTURES: dict[str, dict] = {
     },
 }
 
-# Catalog order (priority). Upstreams without keys are skipped silently — the
+# Catalog order (priority), parsed from the FREE_CATALOG source so retired
+# upstreams drop out and newly added upstreams are disabled on a pinned run
+# without editing this list. Upstreams without keys are skipped silently — the
 # free chain's own convention.
-CATALOG_IDS = [
-    "github-copilot", "poolside", "nvidia", "cerebras", "google", "cloudflare",
-    "groq", "cline", "opencode-zen", "zai", "openrouter",
-]
+CATALOG_IDS = [entry["id"] for entry in parse_catalog(CATALOG_RS)]
 
 DEFAULT_VERIFY_TIMEOUT_SECS = 120
 
 
-def write_pin_settings(home: Path, pin_upstream: str) -> None:
-    """Disable every other free-catalog upstream in the seeded settings.
+def write_pin_settings(home: Path, pin_upstream: str | None) -> None:
+    """Configure the seeded settings for a pinned or adaptive run.
 
-    Same hardening as drift_ab's pinned runs: the chain holds exactly one
-    entry, so a failed dispatch fails the attempt instead of silently falling
-    through to another model (which would corrupt the per-upstream comparison).
+    A pinned run (`pin_upstream` set) disables every other free-catalog
+    upstream: the chain holds exactly one entry, so a failed dispatch fails
+    the attempt instead of silently falling through to another model (which
+    would corrupt the per-upstream comparison). An adaptive run
+    (`pin_upstream=None`) keeps every upstream enabled so the route can pick
+    among them.
+
     fallback_retries: RoutingConfig defaults it to 0 — dead code on a normal
     chain, but fatal on a pin (one burst 429 would kill the attempt). A
     nonzero budget lets a transient rate limit be waited out.
@@ -502,7 +506,7 @@ def write_pin_settings(home: Path, pin_upstream: str) -> None:
     settings_path = home / "settings.json"
     settings = json.loads(settings_path.read_text())
     settings.setdefault("providers", {}).setdefault("free", {}).setdefault("options", {})["routing"] = {
-        "disabled_upstreams": [uid for uid in CATALOG_IDS if uid != pin_upstream],
+        "disabled_upstreams": [uid for uid in CATALOG_IDS if uid != pin_upstream] if pin_upstream else [],
         "fallback_retries": 3,
         # Full-run lesson: the 30s default upstream timeout killed pinned
         # google attempts (gemini first byte >30s on agentic prompts) — on a
@@ -605,6 +609,7 @@ def run_attempt(
     keep: bool,
     retry: bool = False,
     attempt_index: int = 0,
+    policy: str | None = None,
 ) -> dict:
     """One (task, upstream, repeat) attempt: container + agent + verify +
     manifest + artifacts. All-or-nothing teardown: the container is stopped
@@ -612,25 +617,33 @@ def run_attempt(
 
     `retry=True` marks the single rate-limit retry pass (a retried attempt
     overwrites the failed one in the schedule and carries rate_limited_once
-    in its record); `record["attempt_index"]` preserves the original slot."""
-    run_id = f"bon-{task['name']}-{upstream['id']}-{repeat}-{uuid.uuid4().hex[:6]}"
+    in its record); `record["attempt_index"]` preserves the original slot.
+
+    When `policy` is set (an adaptive route such as `free/auto`), the attempt
+    keeps every upstream enabled, sends the policy as the model, records
+    `policy`, and skips the per-upstream pin filter — the adaptive policy is
+    allowed to be served by any upstream."""
+    target = policy or upstream["id"]
+    run_id = f"bon-{task['name']}-{target.replace('/', '-')}-{repeat}-{uuid.uuid4().hex[:6]}"
     name = container_name(run_id)
     home = Path(tempfile.mkdtemp(prefix=f"clawde-home-{run_id}-"))
     attempt_dir = artifacts_dir / run_id
     record: dict = {
         "run_id": run_id,
         "task": task["name"],
-        "upstream": upstream["id"],
-        "model": model_override or f"free/{upstream['id']}/{upstream['default_model']}",
+        "upstream": target,
+        "model": model_override or (policy or f"free/{upstream['id']}/{upstream['default_model']}"),
         "repeat": repeat,
         "attempt_index": attempt_index,
         "rate_limited_once": False,
         "ts": utcnow(),
     }
+    if policy:
+        record["policy"] = policy
     try:
         launch(image, run_id, keep=keep)
         seed_home(home, auth_file, sabotage=[])
-        write_pin_settings(home, upstream["id"])
+        write_pin_settings(home, None if policy else upstream["id"])
         push_home(home, name)
         push_binary(binary, name)
         deps = ensure_binary_deps(name)
@@ -678,13 +691,19 @@ def run_attempt(
         # attempt served by a different upstream would corrupt the per-
         # upstream pass rates (drift_ab's pin_excluded mechanism, per-turn
         # because multi-turn attribution would lie about which model worked).
+        # An adaptive run intentionally has no pin, so it records which
+        # upstream actually served it and never marks the attempt excluded.
         served = record["upstream_ids"][0]
-        pin_held = served == upstream["id"]
-        if not pin_held and record["run_error"] is None:
-            record["pin_excluded"] = True
-            record["run_error"] = f"pin fell through: served by '{served}' not '{upstream['id']}'"
+        if policy:
+            record["served_upstream"] = served
+            record["pin_excluded"] = False
         else:
-            record["pin_excluded"] = not pin_held
+            pin_held = served == upstream["id"]
+            if not pin_held and record["run_error"] is None:
+                record["pin_excluded"] = True
+                record["run_error"] = f"pin fell through: served by '{served}' not '{upstream['id']}'"
+            else:
+                record["pin_excluded"] = not pin_held
 
         # Rate-limit retry: the full runs showed pinned attempts dying to
         # transient 429s ("rate_limited", "retry after Ns"). One honest
@@ -707,6 +726,7 @@ def run_attempt(
                 max_turns=max_turns, timeout=timeout,
                 artifacts_dir=artifacts_dir, model_override=model_override,
                 keep=keep, retry=True, attempt_index=attempt_index,
+                policy=policy,
             )
             # The flag must ride the SURVIVING record (the retry's), not the
             # discarded first attempt.
@@ -913,20 +933,24 @@ def pass_at_1(records: list[dict], policy: str | None = None) -> float | None:
 
 
 def pass_power_k(records: list[dict], k: int, policy: str | None = None) -> float | None:
-    """Repeated-run reliability: fraction of tasks whose first `k` attempts pass.
+    """Repeated-run reliability: fraction of (policy, task) groups whose first
+    `k` attempts pass.
 
     This is the reliability reading — *all* k runs succeed — not the code-gen
-    `pass@k` (at least one of k succeeds). A task with fewer than `k` evaluable
-    attempts is excluded from the denominator, never scored as a failure.
+    `pass@k` (at least one of k succeeds). Attempts are grouped by policy AND
+    task so different upstreams/policies on the same task are never mixed into
+    one group: a fixed upstream and an adaptive policy each get their own
+    `pass^k`. A group with fewer than `k` evaluable attempts is excluded from
+    the denominator, never scored as a failure.
     """
     if k < 1:
         raise ValueError("k must be >= 1")
-    per_task: dict[str, list[dict]] = {}
+    per_group: dict[tuple[str, str], list[dict]] = {}
     for record in _evaluable(records, policy):
-        per_task.setdefault(record["task"], []).append(record)
+        per_group.setdefault((_policy_of(record), record["task"]), []).append(record)
     scores: list[int] = []
-    for task_records in per_task.values():
-        chosen = sorted(task_records, key=lambda r: r.get("repeat", 0))[:k]
+    for (_, _task), group_records in per_group.items():
+        chosen = sorted(group_records, key=lambda r: r.get("repeat", 0))[:k]
         if len(chosen) < k:
             continue
         scores.append(1 if all(_attempt_passed(r) for r in chosen) else 0)
@@ -946,10 +970,11 @@ def compare_policies(
 
     `adaptive` names the routing-candidate policies; every other policy is a
     fixed-provider baseline candidate. The baseline is the fixed policy with the
-    highest pass^k (ties broken by pass@1, then sample count). An adaptive
-    policy with fewer than `min_samples` evaluable attempts is reported with
-    `sufficient_data: False` and `beats_baseline: None`, so an under-powered
-    policy can never be accepted on noise.
+    highest pass^k (ties broken by pass@1, then sample count). Fixed policies
+    stay eligible as the baseline at any sample count; the minimum-sample gate
+    applies to accepting an adaptive policy: one with fewer than `min_samples`
+    evaluable attempts is reported with `sufficient_data: False` and
+    `beats_baseline: None`, so an under-powered policy can never win on noise.
     """
     adaptive = adaptive if adaptive is not None else {ADAPTIVE_POLICY}
     metrics: dict[str, dict] = {}
@@ -966,7 +991,7 @@ def compare_policies(
     fixed = {
         p: m
         for p, m in metrics.items()
-        if not m["adaptive"] and m["sufficient_data"] and m["pass^k"] is not None
+        if not m["adaptive"] and m["pass^k"] is not None
     }
     baseline_policy = None
     if fixed:
@@ -1134,17 +1159,28 @@ def bestofn_mode(args: argparse.Namespace) -> int:
     incus_ok()
     build_binary_if_needed(args.binary)
 
-    auth = json.loads(args.auth_file.read_text()) if args.auth_file.exists() else {}
-    auth_keys = auth.get("keys") if isinstance(auth.get("keys"), dict) else {}
-    upstreams = select_upstreams(args.upstream, auth_keys or {})
-    if not upstreams:
-        print("error: no upstreams selected (no keys in the auth store for catalog entries; use --upstream)", file=sys.stderr)
+    if args.policy and args.upstream:
+        print("error: --policy runs one adaptive route and cannot be combined with --upstream", file=sys.stderr)
         return 2
-    if not args.upstream:
-        # The cap bounds only AUTO-selection; an explicit --upstream list is
-        # honored in full (the v2 run silently lost its 4th upstream to this
-        # cap before the bug was caught at attempt 1/27).
-        upstreams = upstreams[: max(1, args.max_upstreams)]
+    if args.policy:
+        if args.policy != ADAPTIVE_POLICY:
+            print(f"error: unsupported --policy {args.policy!r}; supported: {ADAPTIVE_POLICY}", file=sys.stderr)
+            return 2
+        # The adaptive policy is the target itself: run every attempt through
+        # the assembled free chain and label the record with the policy.
+        upstreams = [{"id": args.policy, "default_model": "auto"}]
+    else:
+        auth = json.loads(args.auth_file.read_text()) if args.auth_file.exists() else {}
+        auth_keys = auth.get("keys") if isinstance(auth.get("keys"), dict) else {}
+        upstreams = select_upstreams(args.upstream, auth_keys or {})
+        if not upstreams:
+            print("error: no upstreams selected (no keys in the auth store for catalog entries; use --upstream)", file=sys.stderr)
+            return 2
+        if not args.upstream:
+            # The cap bounds only AUTO-selection; an explicit --upstream list is
+            # honored in full (the v2 run silently lost its 4th upstream to this
+            # cap before the bug was caught at attempt 1/27).
+            upstreams = upstreams[: max(1, args.max_upstreams)]
     unknown_tasks = [t for t in args.task if t not in FIXTURES]
     if unknown_tasks:
         print(f"error: unknown task(s) {unknown_tasks}; fixtures: {sorted(FIXTURES)}", file=sys.stderr)
@@ -1162,7 +1198,7 @@ def bestofn_mode(args: argparse.Namespace) -> int:
     total = len(tasks) * len(upstreams) * args.repeats
     task_by_name = {t["name"]: t for t in tasks}
     up_by_id = {u["id"]: u for u in upstreams}
-    schedule = build_schedule([u["id"] for u in upstreams], sorted(FIXTURES), args.repeats)
+    schedule = build_schedule([u["id"] for u in upstreams], [t["name"] for t in tasks], args.repeats)
     print(f"best-of-N: {len(tasks)} task(s) x {len(upstreams)} upstream(s) "
           f"({', '.join(u['id'] for u in upstreams)}) x {args.repeats} repeat(s) = {total} attempt(s) "
           f"(interleaved schedule, rate-limit retry on)")
@@ -1200,6 +1236,7 @@ def bestofn_mode(args: argparse.Namespace) -> int:
             model_override=args.model,
             keep=args.keep,
             attempt_index=attempt_index,
+            policy=args.policy,
         )
         records.append(record)
         if record.get("run_error"):
@@ -1237,6 +1274,9 @@ def bestofn_mode(args: argparse.Namespace) -> int:
                 "cost_usd": (r.get("attribution") or {}).get("cost_usd"),
                 "run_error": r.get("run_error"),
             }
+            if r.get("policy"):
+                row["policy"] = r["policy"]
+                row["served_upstream"] = r.get("served_upstream")
             append_result(Path(args.results), row)
 
     print_report_summary(report)
@@ -1271,6 +1311,7 @@ def main() -> int:
     bo.add_argument("--attempt-timeout", type=float, default=600.0, help="Hard timeout per attempt, seconds (default 600)")
     bo.add_argument("--model", default=None, help="Override the per-upstream pinned model on every attempt")
     bo.add_argument("--stagger-seconds", type=float, default=0.0, help="Sleep between attempts so rate limits recover")
+    bo.add_argument("--policy", default=None, help="Run every attempt under one adaptive routing policy instead of pinning upstreams (supported: free/auto)")
     bo.add_argument("--tag", default="", help="Free-form tag recorded in the report")
     bo.add_argument("--output", type=Path, default=None, help="Report path (default scripts/eval/results/best-of-n-<ts>.json)")
     bo.add_argument("--results", default=None, help="Also append per-attempt rows to this JSONL (summarize.py-compatible)")

@@ -933,10 +933,18 @@ mod tests {
             .map(|c| c.symbol().chars().next().unwrap_or(' '))
             .collect();
         // The fallback note appears on nvidia's detail line exactly once
-        // (flat buffer — no newlines between rows).
+        // (flat buffer — no newlines between rows). Read the current catalog
+        // fallback so a catalog model swap cannot stale this test.
+        let fallback = clawde_api::FREE_CATALOG
+            .iter()
+            .find(|u| u.id == "nvidia")
+            .and_then(|u| u.fallback_models.first())
+            .copied()
+            .expect("nvidia has a catalog fallback");
+        let visible_prefix: String = fallback.chars().take(15).collect();
         assert!(
-            content.contains("fb: openai/gpt-oss-20b"),
-            "expected fallback note, got: {:?}",
+            content.contains(&format!("fb: {visible_prefix}")),
+            "expected fallback note {visible_prefix:?}, got: {:?}",
             &content[content.find("Free").unwrap_or(0)..]
         );
         // groq has no fallbacks — its detail line must not carry a fb note.

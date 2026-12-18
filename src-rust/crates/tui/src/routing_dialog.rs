@@ -141,9 +141,10 @@ pub struct RoutingDialogState {
 pub struct PerfRow {
     pub upstream_id: String,
     pub title: &'static str,
-    /// 0 = reliable (≥ `MIN_SUCCESS_RATE_SAMPLES` dispatches), ordered by
-    /// success rate then latency; 1 = learning (1–2 dispatches), ordered by
-    /// latency; 2 = no history, trailing in catalog order.
+    /// 0 = confident (`is_confident_routing_history`, at least 5 effective
+    /// dispatches), ordered by success rate then latency; 1 = learning (some
+    /// history below the confidence threshold), ordered by latency; 2 = no
+    /// history, trailing in catalog order.
     pub tier: u8,
     /// Task-aware success rate (0.0–1.0), falling back to the aggregate when
     /// the selected task has no recorded dispatch on this upstream.
@@ -385,7 +386,7 @@ impl RoutingDialogState {
                     .task_success_rate_for(u.id, task_key)
                     .or_else(|| self.success_rate_for(u.id));
                 let tier = match (dispatches, rate) {
-                    (n, Some(_)) if n >= FreeProvider::MIN_SUCCESS_RATE_SAMPLES => 0,
+                    (n, Some(_)) if FreeProvider::is_confident_routing_history(n) => 0,
                     (n, _) if n > 0 => 1,
                     _ => 2,
                 };
@@ -413,7 +414,7 @@ impl RoutingDialogState {
     fn perf_order_key(row: &PerfRow) -> (u8, f64, f64) {
         let avg = row.avg_latency.unwrap_or(f64::MAX);
         match (row.dispatches, row.success_rate) {
-            (n, Some(rate)) if n >= FreeProvider::MIN_SUCCESS_RATE_SAMPLES => (0, -rate, avg),
+            (n, Some(rate)) if FreeProvider::is_confident_routing_history(n) => (0, -rate, avg),
             (n, _) if n > 0 => (1, 0.0, avg),
             _ => (2, 0.0, avg),
         }

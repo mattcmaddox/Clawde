@@ -13,6 +13,7 @@ use std::sync::Arc;
 use clawde_api::provider::LlmProvider;
 use clawde_api::provider_error::ProviderError;
 use clawde_api::provider_types::{ProviderRequest, StreamEvent};
+use clawde_api::providers::free::continuity_snapshot;
 use clawde_api::providers::{
     catalog_entry, FreeEntry, FreeProvider, OpenAiCompatProvider, RoutingConfig, RoutingStrategy,
 };
@@ -341,6 +342,7 @@ async fn malformed_request_falls_through_to_the_next_upstream() {
 #[tokio::test]
 async fn mid_stream_truncation_continues_without_replaying() {
     let _dispatch = dispatch_guard().await;
+    let before = continuity_snapshot();
     // The first upstream emits partial visible text, then the connection dies
     // before the declared Content-Length is satisfied. Replaying the request on
     // the second upstream would duplicate visible output, so instead the partial
@@ -408,6 +410,76 @@ async fn mid_stream_truncation_continues_without_replaying() {
         }),
         "the request ends with a user continuation instruction: {messages:?}"
     );
+
+    let after = continuity_snapshot();
+    assert_eq!(
+        after.counters.fallback_turns,
+        before.counters.fallback_turns + 1,
+        "a continued turn counts as a successful fallback turn"
+    );
+    assert_eq!(
+        after.counters.fallback_successes,
+        before.counters.fallback_successes + 1
+    );
+    assert_eq!(
+        after.counters.visible_interruptions,
+        before.counters.visible_interruptions + 1
+    );
+    assert_eq!(
+        after.counters.continuity_preserved,
+        before.counters.continuity_preserved + 1,
+        "continuing preserves continuity"
+    );
+    assert_eq!(
+        after.counters.duplicate_visible_turns, before.counters.duplicate_visible_turns,
+        "a clean continuation is not a duplicate"
+    );
+    assert_eq!(
+        after.counters.duplicate_tool_call_turns,
+        before.counters.duplicate_tool_call_turns
+    );
+}
+
+#[tokio::test]
+async fn mid_stream_continuation_replaying_prefix_counts_as_duplicate_visible() {
+    let _dispatch = dispatch_guard().await;
+    let before = continuity_snapshot();
+    let chain = Chain::new(
+        vec![ScriptedResponse::SseTruncated {
+            frames: vec![
+                common::mock_provider::sse_first_delta("groq/mock-model", "partial "),
+                common::mock_provider::sse_text_delta("visible output"),
+            ],
+        }],
+        vec![ScriptedResponse::SseStream {
+            // A model that ignores the continuation instruction and repeats the
+            // already-visible prefix must be counted, even though the prefix
+            // itself is filtered out of the event stream.
+            frames: text_stream(
+                "poolside/mock-model",
+                "partial visible output continues here.",
+            ),
+        }],
+    );
+
+    let stream = chain
+        .provider
+        .create_message_stream(request())
+        .await
+        .expect("stream opens against the first upstream");
+    let (_events, error) = collect(stream).await;
+    assert!(error.is_none(), "turn still completes: {error:?}");
+
+    let after = continuity_snapshot();
+    assert_eq!(
+        after.counters.duplicate_visible_turns,
+        before.counters.duplicate_visible_turns + 1,
+        "replayed prefix must be counted as duplicate visible output"
+    );
+    assert_eq!(
+        after.counters.continuity_preserved,
+        before.counters.continuity_preserved + 1
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -430,11 +502,22 @@ async fn non_streaming_server_error_falls_through() {
         )],
     );
 
+    let before = continuity_snapshot();
     let response = chain
         .provider
         .create_message(request())
         .await
         .expect("chain succeeds");
+    let after = continuity_snapshot();
+    assert_eq!(
+        after.counters.fallback_turns,
+        before.counters.fallback_turns + 1,
+        "pre-stream fallthrough counts as a fallback turn"
+    );
+    assert_eq!(
+        after.counters.fallback_successes,
+        before.counters.fallback_successes + 1
+    );
 
     assert_eq!(
         response

@@ -34,17 +34,22 @@ class EvalHarnessTests(unittest.TestCase):
     def test_catalog_parser_resolves_string_constants(self):
         entries = parse_catalog(CATALOG_RS)
         cloudflare = next(entry for entry in entries if entry["id"] == "cloudflare")
-        self.assertEqual(cloudflare["default_model"], "@cf/qwen/qwen3-30b-a3b-fp8")
+        facts = load_catalog_facts()
+        snapshot_cloudflare = next(e for e in facts["upstreams"] if e["id"] == "cloudflare")
+        # Cloudflare's default_model is a Rust const; the parser must resolve
+        # it to the same id the checked-in facts snapshot carries.
+        self.assertEqual(cloudflare["default_model"], snapshot_cloudflare["default_model"])
+        self.assertTrue(cloudflare["default_model"].startswith("@cf/"))
         # Count is asserted against the facts snapshot, not a literal: the
         # catalog changes (additions/retirements) must not require test edits.
-        self.assertEqual(len(entries), len(load_catalog_facts()["ids"]))
+        self.assertEqual(len(entries), len(facts["ids"]))
 
     def test_runtime_catalog_facts_match_checked_in_snapshot(self):
         facts = load_catalog_facts()
         parsed = parse_catalog(CATALOG_RS)
-        self.assertEqual(len(facts["ids"]), len(parsed))
+        self.assertEqual(facts["ids"], [entry["id"] for entry in parsed])
+        self.assertEqual(facts["upstreams"], parsed)
         self.assertEqual(facts["ids"][0], "github-copilot")
-        self.assertEqual(facts["upstreams"][5]["default_model"], "@cf/qwen/qwen3-30b-a3b-fp8")
 
     def test_fixture_schema_validation(self):
         fixture_root = Path(__file__).resolve().parent / "fixtures"

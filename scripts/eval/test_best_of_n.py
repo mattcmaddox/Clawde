@@ -10,9 +10,11 @@ without Incus (spec §11).
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
@@ -492,6 +494,127 @@ class PassPowerKTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             best_of_n.pass_power_k([], 0)
 
+    def test_policies_are_scored_separately_on_the_same_task(self) -> None:
+        # Two policies on the same task must never share a pass^k group.
+        records = [
+            _record("t1", "groq", repeat=0, policy="groq"),
+            _record("t1", "groq", repeat=1, policy="groq"),
+            _record("t1", "routed", repeat=0, policy="free/auto", verify_pass=False),
+            _record("t1", "routed", repeat=1, policy="free/auto"),
+        ]
+        self.assertEqual(best_of_n.pass_power_k(records, 2, policy="groq"), 1.0)
+        self.assertEqual(best_of_n.pass_power_k(records, 2, policy="free/auto"), 0.0)
+
+    def test_policy_filter_does_not_cross_tasks(self) -> None:
+        records = [
+            _record("t1", "groq", repeat=0, policy="free/auto"),
+            _record("t2", "groq", repeat=0, policy="free/auto"),
+        ]
+        # k=2: each task has only one attempt, so both are excluded rather
+        # than combining the two tasks into one k=2 group.
+        self.assertIsNone(best_of_n.pass_power_k(records, 2, policy="free/auto"))
+
+
+class CatalogPinTests(unittest.TestCase):
+    def test_catalog_ids_are_derived_and_current(self) -> None:
+        self.assertIn("groq", best_of_n.CATALOG_IDS)
+        self.assertNotIn("cerebras", best_of_n.CATALOG_IDS)
+        self.assertEqual(
+            best_of_n.CATALOG_IDS,
+            [entry["id"] for entry in best_of_n.parse_catalog(best_of_n.CATALOG_RS)],
+        )
+
+    def test_write_pin_settings_pinned_disables_every_other_upstream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "settings.json").write_text("{}")
+            best_of_n.write_pin_settings(home, "groq")
+            routing = json.loads((home / "settings.json").read_text())["providers"]["free"]["options"]["routing"]
+            self.assertEqual(
+                routing["disabled_upstreams"],
+                [uid for uid in best_of_n.CATALOG_IDS if uid != "groq"],
+            )
+            self.assertNotIn("cerebras", routing["disabled_upstreams"])
+
+    def test_write_pin_settings_adaptive_keeps_every_upstream_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "settings.json").write_text("{}")
+            best_of_n.write_pin_settings(home, None)
+            routing = json.loads((home / "settings.json").read_text())["providers"]["free"]["options"]["routing"]
+            self.assertEqual(routing["disabled_upstreams"], [])
+
+    def test_adaptive_run_attempt_labels_policy_and_skips_pin_filter(self) -> None:
+        pins = []
+
+        class FakeTask(dict):
+            pass
+
+        upstream = {"id": "free/auto", "default_model": "auto"}
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = (
+                best_of_n.launch, best_of_n.seed_home, best_of_n.write_pin_settings,
+                best_of_n.push_home, best_of_n.push_binary, best_of_n.ensure_binary_deps,
+                best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines,
+                best_of_n.run_incus, best_of_n.pull_task_tar,
+            )
+
+            def fake_pin(home, up):
+                pins.append(up)
+
+            def fake_stream(name, argv, *, timeout):
+                return [
+                    (0.1, '{"type":"text_delta","text":"done"}'),
+                    (0.2, '{"type":"provider_attribution","provider_id":"free",'
+                          '"upstream_id":"groq","model":"m","retries":0}'),
+                    (0.3, '{"type":"result","usage":{"input_tokens":10,'
+                          '"output_tokens":5},"cost_usd":0.01,"provider":"free",'
+                          '"upstream":"groq","model":"m"}'),
+                ], "", 0, False, 0.0
+
+            def fake_exec(name, argv, *, timeout=15, check=False):
+                class P:
+                    stdout = "__VERIFY_RC=0\n"
+                    stderr = ""
+                    returncode = 0
+                return P()
+
+            def fake_pull(*_args, **_kwargs):
+                return subprocess.CompletedProcess(["incus", "exec"], 0, b"", b"")
+
+            (best_of_n.launch, best_of_n.seed_home, best_of_n.write_pin_settings,
+             best_of_n.push_home, best_of_n.push_binary, best_of_n.ensure_binary_deps,
+             best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines,
+             best_of_n.run_incus, best_of_n.pull_task_tar) = (
+                lambda *a, **k: None, lambda *a, **k: None, fake_pin,
+                lambda *a, **k: None, lambda *a, **k: None,
+                lambda *a, **k: {"verdict": "pass"},
+                lambda *a, **k: None, fake_exec, fake_stream,
+                lambda *a, **k: None, fake_pull,
+            )
+            try:
+                rec = best_of_n.run_attempt(
+                    FakeTask({"name": "t", "prompt": "p", "files": {}, "verify_cmd": "true",
+                              "verify_timeout_secs": 5, "allowed_paths": []}),
+                    upstream, 0,
+                    image="img", binary=Path("/bin/true"), auth_file=Path("/dev/null"),
+                    max_turns=2, timeout=10, artifacts_dir=Path(tmp),
+                    model_override=None, keep=False, policy="free/auto",
+                )
+            finally:
+                (best_of_n.launch, best_of_n.seed_home, best_of_n.write_pin_settings,
+                 best_of_n.push_home, best_of_n.push_binary, best_of_n.ensure_binary_deps,
+                 best_of_n.push_task_files, best_of_n.exec_capture, best_of_n.exec_stream_lines,
+                 best_of_n.run_incus, best_of_n.pull_task_tar) = orig
+
+        self.assertEqual(pins, [None])
+        self.assertEqual(rec["policy"], "free/auto")
+        self.assertEqual(rec["model"], "free/auto")
+        self.assertEqual(rec["served_upstream"], "groq")
+        self.assertFalse(rec["pin_excluded"])
+        self.assertIsNone(rec["run_error"])
+        self.assertTrue(rec["verify_pass"])
+
 
 class ComparePoliciesTests(unittest.TestCase):
     def test_baseline_is_the_best_fixed_policy(self) -> None:
@@ -510,6 +633,18 @@ class ComparePoliciesTests(unittest.TestCase):
         comparison = best_of_n.compare_policies(records, 2, adaptive=set(), min_samples=4)
         self.assertEqual(comparison["baseline"]["policy"], "groq")
         self.assertEqual(comparison["baseline"]["pass^k"], 1.0)
+
+    def test_fixed_baseline_ignores_adaptive_min_samples_gate(self) -> None:
+        # Fixed baselines are ranked even with fewer samples than the gate;
+        # the minimum-sample gate applies only to adaptive policies.
+        records = [
+            _record("t1", "groq", repeat=0),
+            _record("t1", "groq", repeat=1),
+        ]
+        comparison = best_of_n.compare_policies(records, 2, adaptive=set(), min_samples=10)
+        self.assertEqual(comparison["baseline"]["policy"], "groq")
+        self.assertEqual(comparison["baseline"]["pass^k"], 1.0)
+        self.assertTrue(comparison["baseline"].get("sufficient_data", True))
 
     def test_adaptive_beats_baseline_when_reliability_is_higher(self) -> None:
         records = [

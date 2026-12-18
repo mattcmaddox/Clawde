@@ -389,6 +389,133 @@ impl GatewayMetrics {
             }
         }
 
+        let continuity = clawde_api::providers::free::continuity_snapshot();
+        push_metric_header(
+            &mut out,
+            "clawde_free_continuity_turns_total",
+            "Logical free-mode turns recorded for continuity metrics.",
+            "counter",
+        );
+        push_line(
+            &mut out,
+            format!(
+                "clawde_free_continuity_turns_total {}",
+                continuity.counters.turns
+            ),
+        );
+        push_metric_header(
+            &mut out,
+            "clawde_free_continuity_fallback_turns_total",
+            "Free-mode turns that needed more than one provider attempt.",
+            "counter",
+        );
+        push_line(
+            &mut out,
+            format!(
+                "clawde_free_continuity_fallback_turns_total {}",
+                continuity.counters.fallback_turns
+            ),
+        );
+        push_metric_header(
+            &mut out,
+            "clawde_free_continuity_visible_interruptions_total",
+            "Free-mode turns interrupted after visible output.",
+            "counter",
+        );
+        push_line(
+            &mut out,
+            format!(
+                "clawde_free_continuity_visible_interruptions_total {}",
+                continuity.counters.visible_interruptions
+            ),
+        );
+        push_metric_header(
+            &mut out,
+            "clawde_free_continuity_duplicate_visible_turns_total",
+            "Free-mode turns where a later attempt replayed visible text.",
+            "counter",
+        );
+        push_line(
+            &mut out,
+            format!(
+                "clawde_free_continuity_duplicate_visible_turns_total {}",
+                continuity.counters.duplicate_visible_turns
+            ),
+        );
+        push_metric_header(
+            &mut out,
+            "clawde_free_continuity_duplicate_tool_call_turns_total",
+            "Free-mode turns where a later attempt re-issued an emitted tool call.",
+            "counter",
+        );
+        push_line(
+            &mut out,
+            format!(
+                "clawde_free_continuity_duplicate_tool_call_turns_total {}",
+                continuity.counters.duplicate_tool_call_turns
+            ),
+        );
+        if let Some(rate) = continuity.fallback_success_rate {
+            push_metric_header(
+                &mut out,
+                "clawde_free_continuity_fallback_success_rate",
+                "Fraction of multi-attempt free-mode turns that completed (0 to 1).",
+                "gauge",
+            );
+            push_line(
+                &mut out,
+                format!("clawde_free_continuity_fallback_success_rate {rate:.4}"),
+            );
+        }
+        if let Some(rate) = continuity.continuity_preservation_rate {
+            push_metric_header(
+                &mut out,
+                "clawde_free_continuity_preservation_rate",
+                "Fraction of visible-output interruptions that completed (0 to 1).",
+                "gauge",
+            );
+            push_line(
+                &mut out,
+                format!("clawde_free_continuity_preservation_rate {rate:.4}"),
+            );
+        }
+        if let Some(overhead) = continuity.continuity_latency_overhead_ms {
+            push_metric_header(
+                &mut out,
+                "clawde_free_continuity_latency_overhead_ms",
+                "Average extra wall time in milliseconds for successful multi-attempt turns.",
+                "gauge",
+            );
+            push_line(
+                &mut out,
+                format!("clawde_free_continuity_latency_overhead_ms {overhead:.3}"),
+            );
+        }
+        if let Some(rate) = continuity.duplicate_visible_output_rate {
+            push_metric_header(
+                &mut out,
+                "clawde_free_continuity_duplicate_visible_output_rate",
+                "Fraction of free-mode turns with duplicate visible output (0 to 1).",
+                "gauge",
+            );
+            push_line(
+                &mut out,
+                format!("clawde_free_continuity_duplicate_visible_output_rate {rate:.4}"),
+            );
+        }
+        if let Some(rate) = continuity.duplicate_tool_call_rate {
+            push_metric_header(
+                &mut out,
+                "clawde_free_continuity_duplicate_tool_call_rate",
+                "Fraction of free-mode turns with a duplicate tool call (0 to 1).",
+                "gauge",
+            );
+            push_line(
+                &mut out,
+                format!("clawde_free_continuity_duplicate_tool_call_rate {rate:.4}"),
+            );
+        }
+
         out
     }
 }
@@ -455,6 +582,9 @@ mod tests {
         assert!(body.contains("clawde_gateway_active_streams 2"));
         assert!(body.contains("clawde_gateway_routing_events_total 1"));
         assert!(body.contains("# TYPE clawde_free_usage_requests_total counter"));
+        assert!(body.contains("# TYPE clawde_free_continuity_turns_total counter"));
+        assert!(body.contains("clawde_free_continuity_turns_total "));
+        assert!(body.contains("# TYPE clawde_free_continuity_fallback_turns_total counter"));
     }
 
     #[test]

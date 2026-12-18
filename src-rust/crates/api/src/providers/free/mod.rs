@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize}; // Sub-modules split out of this file to ke
 mod capacity;
 mod catalog;
 mod conformance;
+mod continuity;
 mod discovery;
 mod tool_gate;
 mod usage;
@@ -69,6 +70,7 @@ pub use conformance::{
     canary_request, verdict_for_error, CapabilityConformance, ConformanceAudit,
     ConformanceCapability, ConformanceTarget, ConformanceVerdict, CONFORMANCE_TOOL_NAME,
 };
+pub use continuity::{continuity_snapshot, ContinuityCounters, ContinuitySnapshot};
 pub use discovery::{
     discovery_for, fetch_cline_free_model, fetch_cline_free_models,
     fetch_cloudflare_available_free_models, fetch_gemini_free_models, fetch_gemini_models,

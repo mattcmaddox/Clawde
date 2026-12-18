@@ -10,12 +10,13 @@ This plan follows the research review completed on 2026-08-19. It deliberately s
 
 - Phase 1 typed recovery kernel: implemented in `crates/api/src/provider_error.rs` and consumed by Free Mode.
 - Phase 2 attempt boundary: initial protection implemented; transport metadata no longer commits a stream before generated output is emitted.
+- Phase 2 continuity metrics: implemented in `crates/api/src/providers/free/continuity.rs` (fallback success rate, continuity preservation rate, continuity latency overhead, duplicate visible-output rate, duplicate tool-call rate), exposed through `/metrics` and `/status`.
 - Phase 3 capacity routing: upstream-level observation, reset/retry timing, native Anthropic/Gemini response capture, exact rotating-key attribution, local estimates, and compact command/TUI status exposure are implemented; richer dedicated visualization remains follow-up work.
-- Phase 6 mock-provider harness and reliability evaluation: the deterministic local mock (scripted pre-first-byte failures, mid-stream truncation, quota rejections, configurable latency, and scripted tool-call streams) is implemented in `crates/api/tests/common/mock_provider.rs` and exercised by `crates/api/tests/free_recovery.rs`. Repeated-run evaluation (`pass@1`, `pass^k`, and adaptive-policy comparison against the best fixed baseline with a minimum-sample gate) is implemented in `scripts/eval/best_of_n.py` (`pass_at_1`, `pass_power_k`, `compare_policies`); learned routing remains follow-up work.
+- Phase 6 mock-provider harness and reliability evaluation: the deterministic local mock (scripted pre-first-byte failures, mid-stream truncation, quota rejections, configurable latency, and scripted tool-call streams) is implemented in `crates/api/tests/common/mock_provider.rs` and exercised by `crates/api/tests/free_recovery.rs`. Repeated-run evaluation (`pass@1`, policy-scoped `pass^k`, and adaptive-policy comparison against the best fixed baseline; the minimum-sample gate applies only to adaptive policies) is implemented in `scripts/eval/best_of_n.py` (`pass_at_1`, `pass_power_k`, `compare_policies`, and the `--policy free/auto` producer); learned routing remains follow-up work.
 - Phase 2 replay-safety hardening: every adapter now accumulates visible output and attaches it as `StreamError::partial_response` (via the shared `StreamEvent::committed_output_text` helper), so a mid-stream failure classifies as `VisibleStreamFailure` (replay-unsafe) for any caller, not just `RetryingFreeStream`'s first-byte watchdog. Covered: openai_compat, openai, azure, anthropic, minimax, google, cohere, copilot, codex, bedrock.
 - Phase 5 durable execution journal: implemented in `crates/core/src/session_storage.rs` (`run-event` / `run-checkpoint` metadata entries, reducer, streaming loader), `crates/core/src/session_store.rs` wrappers, `crates/query/src/run_journal.rs`, `crates/query/src/tool_exec.rs`, the query loop, and `/diagnostics` (`crates/commands/src/diagnostics.rs`).
 - Phase 4 tool contract and agent safety: implemented in `crates/tools/src/lib.rs` (`ToolContract` metadata and workspace-scope enforcement), `crates/query/src/runner/tools.rs` (dispatcher scope gate and retry-safe automatic retry), `crates/query/src/tool_output.rs` (untrusted output boundary, bounded structured results, artifact references), `crates/query/src/repo_map.rs` (bounded repository map injected into the request context), `crates/query/src/session_memory.rs` and `crates/core/src/memdir.rs` (memory provenance and revocation metadata), and the AutoDream prompt.
-- Remaining work: Phase 6 confidence-gated adaptive routing and learned routing remain follow-up work.
+- Remaining work: Phase 6 learned routing (constrained contextual-bandit experiments) remains follow-up work.
 
 ## Design principles
 
@@ -99,6 +100,8 @@ Make provider attempts explicit and prove that fallback cannot duplicate committ
 - Duplicate tool-call rate.
 - Fallback success rate.
 
+Implemented 2026-12-18 in `crates/api/src/providers/free/continuity.rs`: process-lifetime counters recorded once per logical turn (`create_message` or `create_message_stream`), with derived rates and average overhead. The rates read as `None` when there is no data. Prometheus exposes them on `/metrics` as `clawde_free_continuity_*`, and `/status` carries `free_continuity`.
+
 ## Phase 3 — Conservative quota-aware routing
 
 ### Goal
@@ -126,7 +129,7 @@ Use known capacity information before dispatch without misclassifying stale or m
 - Fresh observations softly demote utilization tiers at 60%, 80%, and 95%; stable ordering preserves the existing route order within a tier.
 - `Retry-After` and provider reset headers are normalized to delta/Unix timing metadata; a known reset expires the observation before the general TTL.
 - Observations persist privately under `capacity-state/free.json` when Free Mode persistence is enabled and expire after 15 minutes.
-- Explicit catalog limits enable a conservative local sliding-window estimate for providers without usable headers. Current declarations are limited to Groq (1K requests/day), Cerebras (5 RPM/30K TPM), and Poolside (200 requests/hour); ambiguous or provider-specific units remain neutral.
+- Explicit catalog limits enable a conservative local sliding-window estimate for providers without usable headers. Current declarations are limited to Groq (1K requests/day) and Poolside (200 requests/hour); Cerebras left the catalog on 2026-12-15 and its stale declaration was removed. Ambiguous or provider-specific units remain neutral.
 - Local request accounting happens at dispatch, adds known output usage at completion, resets at each declared window, and never overrides a fresh server-derived observation.
 - Explicit pinned routes are preserved; capacity ordering applies to automatic and family routes.
 - `/keys health`, `/routing`, and the `/stats` live key-health view show fresh capacity signals only when available, with `headers` versus `local` provenance and known reset timing; missing or expired state stays quiet.
@@ -187,7 +190,7 @@ Only introduce learned routing after Clawde has local evidence.
 - Build a deterministic local mock-provider harness with configurable latency, quota, failures, stream interruptions, and tool side effects. (Done — `crates/api/tests/common/mock_provider.rs` and `crates/api/tests/free_recovery.rs` cover failures, stream interruptions, quota rejections, latency, and scripted tool-call streams.)
 - Measure pass@1 and repeated-run pass^k reliability. (Done — `pass_at_1` and `pass_power_k` in `scripts/eval/best_of_n.py`.)
 - Compare every adaptive policy against the best fixed-provider baseline. (Done — `compare_policies` in `scripts/eval/best_of_n.py` ranks each adaptive policy's pass^k against the best fixed baseline.)
-- Add minimum-sample gates, time decay, confidence thresholds, and a safe fallback when router confidence is low. (Minimum-sample gate done in `compare_policies` (`MIN_POLICY_SAMPLES`); reliability counters decay with the telemetry half-life in `LatencyState`. Confidence thresholds and a low-confidence router fallback remain.)
+- Add minimum-sample gates, time decay, confidence thresholds, and a safe fallback when router confidence is low. (Done: adaptive policies pass the `MIN_POLICY_SAMPLES` gate in `compare_policies`; reliability counters decay with the telemetry half-life in `LatencyState`; `FreeProvider::routing_confidence` gates success-rate ordering behind `ROUTING_CONFIDENCE_THRESHOLD = 0.6` (5 effective dispatches), with rejection below the threshold falling back to latency, TTFT, and stable task preference order. The routing dialog mirrors the same gate.)
 - Consider constrained contextual-bandit routing only after held-out evaluation data exists.
 - Keep exploration disabled by default and cap exploration budget explicitly.
 

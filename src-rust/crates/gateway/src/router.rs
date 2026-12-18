@@ -1502,6 +1502,7 @@ fn status_payload(registry: &ProviderRegistry, active_streams: usize) -> Value {
         "success_rates": registry.upstream_success_rate_summaries(),
         "last_failures": registry.upstream_last_failure_summaries(),
         "free_usage": clawde_api::providers::free::free_usage_snapshot(),
+        "free_continuity": clawde_api::providers::free::continuity_snapshot(),
         "active_streams": active_streams,
     })
 }
@@ -1596,6 +1597,10 @@ mod status_tests {
         );
         assert!(payload["free_usage"]["totals"]["requests"].is_u64());
         assert!(payload["free_usage"]["upstreams"].is_object());
+        assert!(payload["free_continuity"]["counters"]["turns"].is_u64());
+        assert!(payload["free_continuity"]
+            .get("fallback_success_rate")
+            .is_some());
         assert!(payload["privacy_filters"].is_array());
         let upstreams = payload["free_upstreams"]
             .as_array()

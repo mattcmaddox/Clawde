@@ -48,17 +48,6 @@ pub(crate) fn local_quota_for(id: &str) -> Option<LocalQuota> {
     match id {
         // Catalog usage hint: 1K requests/day.
         "groq" => Some(LocalQuota::requests(1_000, 24 * 60 * 60)),
-        // Profile metadata: 5 RPM and 30K TPM.
-        "cerebras" => Some(LocalQuota::windows(
-            Some(LocalQuotaWindow {
-                limit: 5,
-                window_secs: 60,
-            }),
-            Some(LocalQuotaWindow {
-                limit: 30_000,
-                window_secs: 60,
-            }),
-        )),
         // Poolside free tier: 200 requests/hour.
         "poolside" => Some(LocalQuota::requests(200, 60 * 60)),
         _ => None,

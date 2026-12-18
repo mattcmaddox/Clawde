@@ -4339,6 +4339,9 @@ pub mod config {
         /// locations from drifting.
         pub fn set_ollama_mode(&mut self, mode: OllamaMode) {
             self.config.set_ollama_mode(mode);
+            if let Some(provider) = self.providers.get_mut("ollama") {
+                provider.options.remove("mode");
+            }
         }
 
         /// Load settings from all config levels and merge them.
@@ -10725,7 +10728,7 @@ mod tests {
             cost::ModelPricing::FREE
         );
         assert_eq!(
-            cost::ModelPricing::for_model("cerebras/qwen-3-235b-a22b-instruct-2507"),
+            cost::ModelPricing::for_model("zai/glm-4.7-flash"),
             cost::ModelPricing::FREE
         );
         assert_eq!(

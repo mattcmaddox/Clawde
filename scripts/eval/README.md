@@ -269,15 +269,24 @@ already collects (`--repeats N` gives each task N attempts per upstream):
   (`run_error`) are excluded, never scored as failures; an empty set is `None`,
   not `0.0`.
 - `pass^k` (`pass_power_k`): fraction of tasks whose first `k` attempts all
-  pass — repeated-run reliability, not "at least one of k succeeds". A task
-  with fewer than `k` evaluable attempts is excluded from the denominator.
+  pass — repeated-run reliability, not "at least one of k succeeds". Attempts
+  are grouped by policy (the `policy` field when present, else upstream id)
+  and task, so policies never mix, and a task with fewer than `k` evaluable
+  attempts is excluded from the denominator.
 - Policy comparison (`compare_policies`): each record is labelled by its
   `policy` field when present (e.g. `free/auto` for an adaptive run), else by
   its upstream id (a fixed-baseline candidate). The best fixed baseline is the
   fixed policy with the highest `pass^k` (ties broken by `pass@1`, then sample
-  count). Adaptive policies are ranked against it; an adaptive policy with
-  fewer than `MIN_POLICY_SAMPLES` (6) evaluable attempts is reported as
+  count); fixed baselines are ranked regardless of sample count. Adaptive
+  policies are ranked against it; an adaptive policy with fewer than
+  `MIN_POLICY_SAMPLES` (6) evaluable attempts is reported as
   `sufficient_data: false` with no verdict, so under-powered noise cannot win.
+
+Adaptive evaluation runs with `--policy free/auto` (mutually exclusive with
+`--upstream`): every catalog upstream stays enabled, each attempt sends
+`free/auto`, and the record stores `policy` plus `served_upstream`. Use it with
+`--task ... --repeats N` to produce the adaptive-policy records the comparison
+ranks.
 
 The report's `aggregate` carries `pass_at_1`, `reliability_k`, `pass_power_k`,
 and `policies`, and `print_reliability_summary` prints the baseline and each

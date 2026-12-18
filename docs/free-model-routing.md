@@ -11,7 +11,7 @@ the header/quota plumbing that feeds both.
 ## 1. Executive summary
 
 `free/auto` routes each request through an ordered chain of free-tier
-upstreams (12 in `FREE_CATALOG`). The chain is **error-driven and reactive**:
+upstreams (9 in `FREE_CATALOG`). The chain is **error-driven and reactive**:
 on every fallbackable error (429 quota/rate, 401/403 auth, 5xx, timeout, empty
 completion, concurrency) the *same request is re-dispatched verbatim* to the
 next plan row (`crates/api/src/providers/free/impls.rs:1034-1076`). Within an
@@ -70,8 +70,12 @@ upstreams lead (`attempt_plan_task`, `impls.rs:322-416`), then the rest of the
 catalog in order. Each entry contributes its effective primary model then its
 per-upstream `fallback_models` (`plan_rows_for_entry`, `impls.rs:450-457`).
 Within the preferred group, ordering is by dispatch success rate then latency
-(`preferred_order_key`, `impls.rs:427-443`); a success rate is trusted after
-`MIN_SUCCESS_RATE_SAMPLES = 3` dispatches (`impls.rs:34-36`).
+(`preferred_order_key`, `impls.rs`). A success rate is only used once
+`is_confident_routing_history` clears `ROUTING_CONFIDENCE_THRESHOLD = 0.6`,
+where confidence is `n / (n + MIN_SUCCESS_RATE_SAMPLES)` over time-decayed
+effective dispatches (`MIN_SUCCESS_RATE_SAMPLES = 3`, so 5 dispatches clear
+the gate and 3-4 do not). Below that threshold the group falls back to
+latency, TTFT, and stable task preference order.
 
 ### 2.2 Fallback triggers
 
@@ -221,7 +225,9 @@ explicitly punt on it.
 ### F1. Dispatch-time quota awareness is intentionally bounded (RESOLVED)
 The chain now consults fresh server observations before dispatch and keeps
 local sliding-window estimates for the small set of explicit catalog limits:
-Groq 1K requests/day, Cerebras 5 RPM/30K TPM, and Poolside 200 requests/hour.
+Groq 1K requests/day and Poolside 200 requests/hour. Cerebras left the
+catalog on 2026-12-15, and its stale local quota declaration was removed on
+2026-12-18.
 Providers with ranges, model-specific limits, or non-token units such as
 Cloudflare neurons/day remain neutral until authoritative response metadata is
 available. The estimate is a soft ordering signal, not a hard eligibility gate,
@@ -233,13 +239,13 @@ first token re-dispatches the full request, so the user sees partial text
 then the same answer again. This is the streaming-failover hard case the
 entire industry calls unsolved (`section 3.2`).
 
-### F3. Success-rate ordering self-reinforces and outranks quality (MEDIUM)
-`MIN_SUCCESS_RATE_SAMPLES = 3` (`impls.rs:34-36`) is low, the rate is not
-time-decayed, and ordering applies across all preferred upstreams
-(`impls.rs:404-443`) regardless of quality tier. A flaky-but-best upstream
-(the "crown jewel" gpt-4o tier, `catalog.rs:66`) is demoted after one bad
-day and rarely probed enough to recover; the demotion is sticky because
-cooled/failed upstreams dispatch less.
+### F3. Success-rate ordering self-reinforces and outranks quality (RESOLVED 2026-12-18)
+`MIN_SUCCESS_RATE_SAMPLES = 3` (`impls.rs`) was low, the rate was not
+time-decayed, and ordering applied across all preferred upstreams regardless
+of quality tier. Reliability counters now decay with the telemetry half-life,
+and success-rate ordering is gated by `ROUTING_CONFIDENCE_THRESHOLD` (5
+effective dispatches); below the gate the deterministic latency/TTFT/task
+preference order applies. The routing dialog uses the same gate.
 
 ### F4. §6.5 parallel probe double-spends quota (MEDIUM)
 Fires on every slow auto-route first byte (`impls.rs:1164-1256`), launching a
@@ -342,13 +348,14 @@ failure can never duplicate visible output.
 
 ### Tier 2 — cheaper, high-value fixes
 
-#### P3. Decay and tier-aware success-rate ordering
-Replace the persistent 3-sample rate with a time-decayed EWMA and only reorder
-*within* a quality tier (tier order stays catalog-authoritative at
-`catalog.rs:63-286`). Raise `MIN_SUCCESS_RATE_SAMPLES` or gate reordering on
-recent-dispatch confidence. **Files:** `LatencyState` (defined in
-`free/mod.rs`), `preferred_order_key` (`impls.rs:427-443`). **Effort:**
-medium. **Risk:** low-medium (telemetry-format change; keep a migration).
+#### P3. Decay and confidence-gated success-rate ordering (implemented 2026-12-18)
+Reliability telemetry decays with the telemetry half-life, and success-rate
+ordering is gated behind `ROUTING_CONFIDENCE_THRESHOLD = 0.6` (confidence
+`n / (n + 3)`; 5 effective dispatches clear it, 3-4 do not). Below the
+gate, ordering falls back to latency, TTFT, and stable task preference order,
+and the routing dialog mirrors the gate. **Files:** `LatencyState` (`free/mod.rs`),
+`preferred_order_key` and `FreeProvider::routing_confidence` (`impls.rs`),
+`routing_dialog.rs`.
 
 #### P4. Restrain the §6.5 parallel probe
 Two parts: (a) make it opt-in (default off) or require a configurable
@@ -656,6 +663,9 @@ upstream using the real key, base url and headers, and reports the status. A
 **9/11 healthy.** Both catalog fixes made earlier are confirmed end to end.
 
 ### Cerebras is not a free tier
+
+Historical note: Cerebras left `FREE_CATALOG` on 2026-12-15. The audit below
+is kept for history.
 
 ```
 HTTP 402 {"message":"Payment required to access this resource. Visit your

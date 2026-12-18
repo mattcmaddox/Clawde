@@ -1,6 +1,6 @@
 {
   "source": "src-rust/crates/api/src/providers/free/catalog.rs",
-  "source_sha256": "e3780b97fc2319b929410a8af3de02f19ce7aa406696c91ceed13f8507e0f3b6",
+  "source_sha256": "65f3dd4c2967dcf0fad03aa465bf88651709dfb4194a06aa1064436f3fbeff50",
   "upstreams": [
     {
       "id": "github-copilot",
