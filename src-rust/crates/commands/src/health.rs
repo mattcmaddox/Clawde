@@ -134,6 +134,14 @@ fn format_conformance_audit(audit: &clawde_api::providers::free::ConformanceAudi
         unsupported,
         inconclusive
     )];
+    let failed_models = audit.failed_models();
+    if !failed_models.is_empty() {
+        let names: Vec<String> = failed_models
+            .iter()
+            .map(|(upstream_id, model)| format!("{upstream_id}/{model}"))
+            .collect();
+        lines.push(format!("  failed models: {}", names.join(", ")));
+    }
     for result in &audit.results {
         let mark = if result.verdict.is_pass() {
             "\u{2713}"
@@ -342,6 +350,10 @@ mod tests {
         assert!(text.contains("! zai"), "{text}");
         assert!(text.contains("~ nvidia"), "{text}");
         assert!(text.contains("HTTP 400"), "{text}");
+        assert!(
+            text.contains("failed models: groq/openai/gpt-oss-120b"),
+            "{text}"
+        );
     }
 
     #[test]

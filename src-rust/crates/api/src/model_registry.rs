@@ -2829,6 +2829,46 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // best_vision_model_for_provider
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn best_vision_model_for_provider_returns_a_vision_model() {
+        let reg = ModelRegistry::new();
+        let result = reg.best_vision_model_for_provider("anthropic");
+        assert!(
+            result.is_some(),
+            "anthropic must have vision-capable models"
+        );
+        let model_id = result.expect("vision model");
+        let entry = reg
+            .get("anthropic", &model_id)
+            .expect("returned model must exist in registry");
+        assert!(
+            entry.vision(),
+            "returned model '{}' must accept image input",
+            model_id
+        );
+        assert_eq!(
+            Some(model_id),
+            reg.vision_models_for_provider("anthropic")
+                .into_iter()
+                .next(),
+            "best vision model must lead the ordered vision list"
+        );
+    }
+
+    #[test]
+    fn best_vision_model_for_provider_unknown_returns_none() {
+        let reg = ModelRegistry::new();
+        assert_eq!(
+            reg.best_vision_model_for_provider("nonexistent-provider-xyz"),
+            None,
+            "unknown provider must return None"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // ModelCapability helpers
     // -----------------------------------------------------------------------
 

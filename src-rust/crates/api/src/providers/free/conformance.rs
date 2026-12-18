@@ -99,7 +99,7 @@ pub struct ConformanceAudit {
 
 impl ConformanceAudit {
     /// Distinct `(upstream_id, model)` pairs that produced a model-level
-    /// capability failure (and were therefore quarantined by the audit).
+    /// capability failure.
     pub fn failed_models(&self) -> Vec<(String, String)> {
         let mut models: Vec<(String, String)> = Vec::new();
         for result in &self.results {
@@ -339,6 +339,42 @@ mod tests {
             message: "bad key".into(),
         };
         assert!(verdict_for_error(&auth).is_inconclusive());
+    }
+
+    #[test]
+    fn failed_models_lists_distinct_models_once() {
+        let audit = ConformanceAudit {
+            results: vec![
+                CapabilityConformance {
+                    upstream_id: "groq".into(),
+                    model: "openai/gpt-oss-120b".into(),
+                    capability: ConformanceCapability::Chat,
+                    verdict: ConformanceVerdict::Fail("HTTP 400".into()),
+                },
+                CapabilityConformance {
+                    upstream_id: "groq".into(),
+                    model: "openai/gpt-oss-120b".into(),
+                    capability: ConformanceCapability::Tools,
+                    verdict: ConformanceVerdict::Fail("HTTP 400".into()),
+                },
+                CapabilityConformance {
+                    upstream_id: "zai".into(),
+                    model: "glm-4.7-flash".into(),
+                    capability: ConformanceCapability::Chat,
+                    verdict: ConformanceVerdict::Pass,
+                },
+                CapabilityConformance {
+                    upstream_id: "zai".into(),
+                    model: "glm-4.7-flash".into(),
+                    capability: ConformanceCapability::Vision,
+                    verdict: ConformanceVerdict::Unsupported("text only".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            audit.failed_models(),
+            vec![("groq".to_string(), "openai/gpt-oss-120b".to_string())]
+        );
     }
 
     #[test]

@@ -805,7 +805,8 @@ agent — the popup path only knows build/plan/explore.
 **Where the vision model comes from**, most explicit first: a
 `modelOverrides` entry with `"vision": true` (via
 `apply_overrides_to_entries`, which materialises it into the registry), the
-models.dev registry (`best_vision_model_for_provider`), live-discovered models
+models.dev registry (`vision_models_for_provider`, flagship-first;
+`best_vision_model_for_provider` returns the top entry), live-discovered models
 (`App::discovered_models`, filled by the `/model` picker's fetch — Ollama
 reports `capabilities: ["vision"]` per tag, parsed by
 `OpenAiCompatProvider::ollama_reports_vision`), and finally the provider's own

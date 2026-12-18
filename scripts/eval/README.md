@@ -259,6 +259,31 @@ tier. Rust-side observability added alongside this harness:
   interpreter on PATH, so a test that starts depending on a dev-machine binary
   fails locally rather than on a bare runner.
 
+## Reliability metrics (Phase 6)
+
+`best_of_n.py` computes repeated-run reliability from the attempt records it
+already collects (`--repeats N` gives each task N attempts per upstream):
+
+- `pass@1` (`pass_at_1`): fraction of evaluable attempts that pass cleanly —
+  verify green and no out-of-scope file edits. Unevaluable attempts
+  (`run_error`) are excluded, never scored as failures; an empty set is `None`,
+  not `0.0`.
+- `pass^k` (`pass_power_k`): fraction of tasks whose first `k` attempts all
+  pass — repeated-run reliability, not "at least one of k succeeds". A task
+  with fewer than `k` evaluable attempts is excluded from the denominator.
+- Policy comparison (`compare_policies`): each record is labelled by its
+  `policy` field when present (e.g. `free/auto` for an adaptive run), else by
+  its upstream id (a fixed-baseline candidate). The best fixed baseline is the
+  fixed policy with the highest `pass^k` (ties broken by `pass@1`, then sample
+  count). Adaptive policies are ranked against it; an adaptive policy with
+  fewer than `MIN_POLICY_SAMPLES` (6) evaluable attempts is reported as
+  `sufficient_data: false` with no verdict, so under-powered noise cannot win.
+
+The report's `aggregate` carries `pass_at_1`, `reliability_k`, `pass_power_k`,
+and `policies`, and `print_reliability_summary` prints the baseline and each
+adaptive policy verdict. The pure helpers are covered offline by
+`test_best_of_n.py`.
+
 ## Reliability notes
 
 The content runner drains stdout and stderr concurrently, enforces the timeout
