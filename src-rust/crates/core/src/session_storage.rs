@@ -93,6 +93,14 @@ pub enum TranscriptEntry {
     /// written before this variant existed contain none.
     #[serde(rename = "state-cut")]
     StateCut(StateCutEntry),
+    /// Durable run-lifecycle or provider-attempt event. Metadata only:
+    /// never part of the conversation messages sent to a provider.
+    #[serde(rename = "run-event")]
+    RunEvent(RunEventEntry),
+    /// Durable checkpoint around a mutating tool call. Metadata only:
+    /// never part of the conversation messages sent to a provider.
+    #[serde(rename = "run-checkpoint")]
+    RunCheckpoint(RunCheckpointEntry),
     /// Any other entry type we do not need to inspect — round-tripped verbatim.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -502,6 +510,361 @@ pub struct SessionSummary {
     pub synopsis_left_off: Option<String>,
     /// Approximate message count (user + assistant entries in the tail).
     pub message_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Durable execution journal — run lifecycle, provider attempts, tool checkpoints.
+//
+// Stored as append-only transcript metadata (never as User/Assistant entries),
+// so provider fallback attempts and checkpoints stay separate from committed
+// conversation history. Branch membership uses the same positional `msg_index`
+// + `state-cut` rule as state events.
+// ---------------------------------------------------------------------------
+
+/// Run-lifecycle or provider-attempt event. Tagged with `snake_case` kinds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunEvent {
+    RunStarted,
+    RunCompleted {
+        outcome: String,
+    },
+    RunInterrupted {
+        reason: String,
+    },
+    RunFailed {
+        recovery: String,
+        message: String,
+    },
+    RecoveryBlocked {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+    },
+    AttemptStarted {
+        attempt: u32,
+        provider: String,
+        model: String,
+    },
+    AttemptFailed {
+        attempt: u32,
+        provider: String,
+        model: String,
+        recovery: String,
+        retryable: bool,
+        visible_output: bool,
+    },
+    AttemptSucceeded {
+        attempt: u32,
+        provider: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream: Option<String>,
+    },
+}
+
+/// Lifecycle state of a mutating-tool checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunCheckpointStatus {
+    Started,
+    Completed,
+    Failed,
+    Interrupted,
+    Abandoned,
+}
+
+impl RunCheckpointStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    /// A checkpoint left in one of these states means the mutating call did
+    /// not reach a known terminal outcome; resume must fail closed until it is
+    /// explicitly abandoned.
+    pub const fn is_incomplete(self) -> bool {
+        matches!(self, Self::Started | Self::Interrupted)
+    }
+}
+
+/// A run-lifecycle or provider-attempt transcript entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEventEntry {
+    pub session_id: String,
+    pub timestamp: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_index: Option<u32>,
+    pub event: RunEvent,
+}
+
+/// A checkpoint entry around one mutating tool call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCheckpointEntry {
+    pub session_id: String,
+    pub timestamp: String,
+    pub run_id: String,
+    pub tool_use_id: String,
+    pub tool_name: String,
+    pub status: RunCheckpointStatus,
+    #[serde(default)]
+    pub file_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_index: Option<u32>,
+}
+
+/// Latest-run summary shown by `/diagnostics` and used by the resume guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunJournalStatus {
+    #[default]
+    Unknown,
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+    Blocked,
+}
+
+impl RunJournalStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// Folded view of the durable journal on the active branch.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunJournalState {
+    pub run_id: Option<String>,
+    pub status: RunJournalStatus,
+    /// Recovery class or explicit reason from the latest failure/fallback.
+    pub recovery_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub attempts: u32,
+    pub failed_attempts: u32,
+    pub checkpointed_tools: usize,
+    /// Latest mutating checkpoint still in `started` or `interrupted`.
+    pub incomplete_tool: Option<RunCheckpointEntry>,
+    pub latest_checkpoint: Option<RunCheckpointEntry>,
+    /// Tool named by the most recent `recovery_blocked` event.
+    pub blocked_tool: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl RunJournalState {
+    pub fn has_incomplete_tool(&self) -> bool {
+        self.incomplete_tool.is_some()
+    }
+}
+
+/// Fold run events and checkpoints from transcript entries on the active branch.
+///
+/// Uses the same positional branch rule as [`state_events_from_transcript`]:
+/// rewind cuts drop journal entries at or beyond the retained message count,
+/// and a reset leaf yields an empty journal.
+///
+pub fn run_journal_state_from_entries(entries: &[TranscriptEntry]) -> RunJournalState {
+    // Reset leaf → the active branch is empty, so no journal either.
+    if let Some(l) = last_leaf(entries) {
+        if l.leaf_uuid.is_none() {
+            return RunJournalState::default();
+        }
+    }
+
+    let mut finalized: Vec<&TranscriptEntry> = Vec::new();
+    let mut pending: Vec<(Option<u32>, &TranscriptEntry)> = Vec::new();
+    for entry in entries {
+        match entry {
+            TranscriptEntry::StateCut(cut) => {
+                for (idx, item) in pending.drain(..) {
+                    if idx.is_none_or(|i| i < cut.active_message_count) {
+                        finalized.push(item);
+                    }
+                }
+            }
+            TranscriptEntry::RunEvent(e) => pending.push((e.msg_index, entry)),
+            TranscriptEntry::RunCheckpoint(c) => pending.push((c.msg_index, entry)),
+            _ => {}
+        }
+    }
+    finalized.extend(pending.into_iter().map(|(_, item)| item));
+
+    let mut state = RunJournalState::default();
+    let mut checkpoints: Vec<RunCheckpointEntry> = Vec::new();
+    for entry in finalized {
+        match entry {
+            TranscriptEntry::RunEvent(e) => {
+                state.updated_at = Some(e.timestamp.clone());
+                match &e.event {
+                    RunEvent::RunStarted => {
+                        state.run_id = Some(e.run_id.clone());
+                        state.status = RunJournalStatus::Running;
+                        state.recovery_reason = None;
+                        state.last_error = None;
+                        state.attempts = 0;
+                        state.failed_attempts = 0;
+                        state.blocked_tool = None;
+                    }
+                    RunEvent::RunCompleted { .. } => {
+                        state.run_id = Some(e.run_id.clone());
+                        state.status = RunJournalStatus::Completed;
+                    }
+                    RunEvent::RunInterrupted { reason } => {
+                        state.run_id = Some(e.run_id.clone());
+                        state.status = RunJournalStatus::Interrupted;
+                        state.recovery_reason = (!reason.is_empty()).then(|| reason.clone());
+                    }
+                    RunEvent::RunFailed { recovery, message } => {
+                        state.run_id = Some(e.run_id.clone());
+                        state.status = RunJournalStatus::Failed;
+                        state.recovery_reason = Some(recovery.clone());
+                        state.last_error = Some(message.clone());
+                        state.blocked_tool = None;
+                    }
+                    RunEvent::RecoveryBlocked {
+                        reason,
+                        tool_use_id,
+                        tool_name,
+                    } => {
+                        state.run_id = Some(e.run_id.clone());
+                        state.status = RunJournalStatus::Blocked;
+                        state.recovery_reason = Some(reason.clone());
+                        state.last_error = Some(reason.clone());
+                        state.blocked_tool = tool_name.clone().or_else(|| tool_use_id.clone());
+                    }
+                    RunEvent::AttemptStarted { .. } => {
+                        state.run_id = Some(e.run_id.clone());
+                        if state.status == RunJournalStatus::Unknown {
+                            state.status = RunJournalStatus::Running;
+                        }
+                        state.attempts += 1;
+                    }
+                    RunEvent::AttemptFailed { recovery, .. } => {
+                        state.run_id = Some(e.run_id.clone());
+                        state.failed_attempts += 1;
+                        state.recovery_reason = Some(recovery.clone());
+                    }
+                    RunEvent::AttemptSucceeded { .. } => {
+                        state.run_id = Some(e.run_id.clone());
+                    }
+                }
+            }
+            TranscriptEntry::RunCheckpoint(c) => {
+                state.updated_at = Some(c.timestamp.clone());
+                state.latest_checkpoint = Some(c.clone());
+                if let Some(existing) = checkpoints
+                    .iter_mut()
+                    .find(|item| item.tool_use_id == c.tool_use_id)
+                {
+                    *existing = c.clone();
+                } else {
+                    checkpoints.push(c.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    state.checkpointed_tools = checkpoints.len();
+    state.incomplete_tool = checkpoints
+        .into_iter()
+        .rev()
+        .find(|c| c.status.is_incomplete());
+    state
+}
+
+/// Streaming loader for the durable run journal.
+///
+/// Only `run-event`, `run-checkpoint`, `state-cut`, and `leaf` lines are
+/// deserialized. Returns an empty state when the file is absent.
+///
+pub async fn load_run_journal_from_file(path: &Path) -> crate::Result<RunJournalState> {
+    use tokio::io::AsyncBufReadExt;
+
+    let file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RunJournalState::default());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut reader = tokio::io::BufReader::new(file);
+    let mut finalized: Vec<TranscriptEntry> = Vec::new();
+    let mut pending: Vec<(Option<u32>, TranscriptEntry)> = Vec::new();
+    let mut reset_leaf = false;
+    let mut bytes_read: u64 = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        if bytes_read > MAX_TRANSCRIPT_BYTES {
+            return Err(crate::ClaudeError::Other(
+                "Transcript file too large to load run journal (over 50MB cap)".into(),
+            ));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("\"type\":\"leaf\"") || trimmed.contains("\"type\": \"leaf\"") {
+            if let Ok(TranscriptEntry::Leaf(leaf)) =
+                serde_json::from_str::<TranscriptEntry>(trimmed)
+            {
+                reset_leaf = leaf.leaf_uuid.is_none();
+            }
+            continue;
+        }
+        if trimmed.contains("state-cut") {
+            if let Ok(TranscriptEntry::StateCut(cut)) =
+                serde_json::from_str::<TranscriptEntry>(trimmed)
+            {
+                for (idx, entry) in pending.drain(..) {
+                    if idx.is_none_or(|i| i < cut.active_message_count) {
+                        finalized.push(entry);
+                    }
+                }
+            }
+            continue;
+        }
+        if !trimmed.contains("run-event") && !trimmed.contains("run-checkpoint") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<TranscriptEntry>(trimmed) else {
+            continue;
+        };
+        match &entry {
+            TranscriptEntry::RunEvent(e) => pending.push((e.msg_index, entry)),
+            TranscriptEntry::RunCheckpoint(c) => pending.push((c.msg_index, entry)),
+            _ => {}
+        }
+    }
+    if reset_leaf {
+        return Ok(RunJournalState::default());
+    }
+    finalized.extend(pending.into_iter().map(|(_, entry)| entry));
+    Ok(run_journal_state_from_entries(&finalized))
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,6 +1641,46 @@ pub fn make_state_snapshot_entry(session_id: &str, snapshot: StateSnapshot) -> T
 pub fn make_state_cut_entry(active_message_count: u32) -> TranscriptEntry {
     TranscriptEntry::StateCut(StateCutEntry {
         active_message_count,
+    })
+}
+
+/// Build a `TranscriptEntry::RunEvent` for the given session and run.
+pub fn make_run_event_entry(
+    session_id: &str,
+    run_id: &str,
+    event: RunEvent,
+    msg_index: Option<u32>,
+) -> TranscriptEntry {
+    TranscriptEntry::RunEvent(RunEventEntry {
+        session_id: session_id.to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        run_id: run_id.to_string(),
+        msg_index,
+        event,
+    })
+}
+
+/// Build a `TranscriptEntry::RunCheckpoint` for one mutating tool call.
+pub fn make_run_checkpoint_entry(
+    session_id: &str,
+    run_id: &str,
+    tool_use_id: &str,
+    tool_name: &str,
+    status: RunCheckpointStatus,
+    file_paths: Vec<String>,
+    summary: &str,
+    msg_index: Option<u32>,
+) -> TranscriptEntry {
+    TranscriptEntry::RunCheckpoint(RunCheckpointEntry {
+        session_id: session_id.to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        run_id: run_id.to_string(),
+        tool_use_id: tool_use_id.to_string(),
+        tool_name: tool_name.to_string(),
+        status,
+        file_paths,
+        summary: summary.to_string(),
+        msg_index,
     })
 }
 
@@ -3195,5 +3598,59 @@ mod tests {
         assert_eq!(moved, 0, "nothing should move");
         assert!(root_file.exists());
         assert!(scratch_file.exists());
+    }
+
+    #[test]
+    fn run_journal_fold_keeps_active_branch_and_drops_cut_checkpoint() {
+        let started = make_run_checkpoint_entry(
+            "sess-j",
+            "run-1",
+            "call-1",
+            "Write",
+            RunCheckpointStatus::Started,
+            vec!["src/a.rs".to_string()],
+            "",
+            Some(2),
+        );
+        let cut = make_state_cut_entry(2);
+        let completed = make_run_checkpoint_entry(
+            "sess-j",
+            "run-2",
+            "call-2",
+            "Edit",
+            RunCheckpointStatus::Completed,
+            vec![],
+            "",
+            Some(3),
+        );
+        let entries = vec![started, cut, completed];
+        let state = run_journal_state_from_entries(&entries);
+        assert!(
+            !state.has_incomplete_tool(),
+            "the started checkpoint before the cut must be dropped"
+        );
+        assert_eq!(state.checkpointed_tools, 1);
+        assert_eq!(state.latest_checkpoint.unwrap().tool_name, "Edit");
+    }
+
+    #[test]
+    fn run_journal_wire_format_uses_snake_case_event_kinds() {
+        let entry = make_run_event_entry(
+            "sess-w",
+            "run-w",
+            RunEvent::AttemptFailed {
+                attempt: 1,
+                provider: "free".to_string(),
+                model: "free/auto".to_string(),
+                recovery: "rate_limited".to_string(),
+                retryable: true,
+                visible_output: false,
+            },
+            Some(4),
+        );
+        let line = serde_json::to_string(&entry).unwrap();
+        assert!(line.contains("\"type\":\"run-event\""));
+        assert!(line.contains("\"kind\":\"attempt_failed\""));
+        assert!(line.contains("\"msgIndex\":4"));
     }
 }

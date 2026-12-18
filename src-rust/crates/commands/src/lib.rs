@@ -3060,6 +3060,7 @@ pub fn all_commands() -> Vec<Box<dyn SlashCommand>> {
         // Advisor
         Box::new(AdvisorCommand),
         // Diagnostics / analysis
+        Box::new(DiagnosticsCommand),
         Box::new(HeapdumpCommand),
         Box::new(InsightsCommand),
         Box::new(UltrareviewCommand),

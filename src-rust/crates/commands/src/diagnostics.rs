@@ -1,4 +1,4 @@
-// Diagnostic commands: `/btw`, `/ctx-viz`, `/heapdump`, `/insights`.
+// Diagnostic commands: `/btw`, `/ctx-viz`, `/diagnostics`, `/heapdump`, `/insights`.
 //
 // Extracted from lib.rs (issue #232).
 
@@ -7,6 +7,7 @@ use async_trait::async_trait;
 
 pub struct BtwCommand;
 pub struct CtxVizCommand;
+pub struct DiagnosticsCommand;
 pub struct HeapdumpCommand;
 pub struct InsightsCommand;
 
@@ -131,6 +132,104 @@ impl SlashCommand for CtxVizCommand {
             tc = tool_calls,
             cost = total_cost,
         ))
+    }
+}
+
+// ---- /diagnostics (durable execution journal) -----------------------------
+
+fn format_run_diagnostics(
+    session_id: &str,
+    state: &clawde_core::session_storage::RunJournalState,
+) -> String {
+    if state.run_id.is_none() && state.latest_checkpoint.is_none() {
+        return format!(
+            "Run Diagnostics\n\
+             ─────────────────────────────\n\
+             Session        : {session_id}\n\
+             Run state      : no run journal yet"
+        );
+    }
+
+    let mut lines = vec![
+        format!("  Session           : {session_id}"),
+        format!(
+            "  Latest run        : {}",
+            state.run_id.as_deref().unwrap_or("(none)")
+        ),
+        format!("  Run state         : {}", state.status.as_str()),
+        format!(
+            "  Recovery reason   : {}",
+            state.recovery_reason.as_deref().unwrap_or("none")
+        ),
+    ];
+    if let Some(error) = state.last_error.as_deref() {
+        lines.push(format!("  Last error        : {error}"));
+    }
+    lines.push(format!(
+        "  Attempts          : {} ({} failed)",
+        state.attempts, state.failed_attempts
+    ));
+    lines.push(format!(
+        "  Tool checkpoints  : {}",
+        state.checkpointed_tools
+    ));
+    if let Some(blocked) = state.blocked_tool.as_deref() {
+        lines.push(format!("  Blocked tool      : {blocked}"));
+    }
+    if let Some(incomplete) = state.incomplete_tool.as_ref() {
+        lines.push(format!(
+            "  Incomplete tool   : {} ({}) [{}]",
+            incomplete.tool_name,
+            incomplete.tool_use_id,
+            incomplete.status.as_str()
+        ));
+    }
+    if let Some(checkpoint) = state.latest_checkpoint.as_ref() {
+        let paths = if checkpoint.file_paths.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", checkpoint.file_paths.join(", "))
+        };
+        lines.push(format!(
+            "  Latest checkpoint : {} {} [{}]{paths}",
+            checkpoint.tool_name,
+            checkpoint.tool_use_id,
+            checkpoint.status.as_str()
+        ));
+    }
+    if let Some(updated) = state.updated_at.as_deref() {
+        lines.push(format!("  Updated           : {updated}"));
+    }
+    format!(
+        "Run Diagnostics\n─────────────────────────────\n{}",
+        lines.join("\n")
+    )
+}
+
+#[async_trait]
+impl SlashCommand for DiagnosticsCommand {
+    fn name(&self) -> &str {
+        "diagnostics"
+    }
+    fn description(&self) -> &str {
+        "Show latest run state and recovery reason"
+    }
+    fn help(&self) -> &str {
+        "Usage: /diagnostics\n\n\
+         Shows the durable execution journal for the current session:\n\
+         latest run id and state, recovery reason, provider attempts,\n\
+         mutating-tool checkpoints, and any blocked incomplete tool call."
+    }
+
+    async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
+        match clawde_core::session_store::load_run_journal(&ctx.working_dir, &ctx.session_id).await
+        {
+            Ok(state) => CommandResult::Message(format_run_diagnostics(&ctx.session_id, &state)),
+            Err(error) => CommandResult::Error(format!(
+                "Could not load run journal for session '{}': {error}",
+                ctx.session_id
+            )),
+        }
     }
 }
 
@@ -286,5 +385,39 @@ impl SlashCommand for InsightsCommand {
             total_tool_calls = total_tool_calls,
             most_frequent_tool = most_frequent_tool,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clawde_core::session_storage::{RunJournalState, RunJournalStatus};
+
+    #[test]
+    fn diagnostics_formats_latest_run_state_and_recovery_reason() {
+        let state = RunJournalState {
+            run_id: Some("run-42".to_string()),
+            status: RunJournalStatus::Blocked,
+            recovery_reason: Some(
+                "incomplete mutating tool call 'Write' (tool_use_id call-1); resume failed closed"
+                    .to_string(),
+            ),
+            attempts: 3,
+            failed_attempts: 2,
+            blocked_tool: Some("Write".to_string()),
+            ..Default::default()
+        };
+        let output = format_run_diagnostics("sess-diag", &state);
+        assert!(output.contains("Latest run        : run-42"));
+        assert!(output.contains("Run state         : blocked"));
+        assert!(output.contains("Recovery reason   : incomplete mutating tool call 'Write'"));
+        assert!(output.contains("Attempts          : 3 (2 failed)"));
+        assert!(output.contains("Blocked tool      : Write"));
+    }
+
+    #[test]
+    fn diagnostics_reports_empty_journal() {
+        let output = format_run_diagnostics("sess-empty", &RunJournalState::default());
+        assert!(output.contains("no run journal yet"));
     }
 }

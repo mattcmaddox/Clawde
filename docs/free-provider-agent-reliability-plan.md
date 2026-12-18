@@ -13,7 +13,8 @@ This plan follows the research review completed on 2026-08-19. It deliberately s
 - Phase 3 capacity routing: upstream-level observation, reset/retry timing, native Anthropic/Gemini response capture, exact rotating-key attribution, local estimates, and compact command/TUI status exposure are implemented; richer dedicated visualization remains follow-up work.
 - Phase 6 mock-provider harness: the deterministic local SSE mock (scripted pre-first-byte failures and mid-stream truncation) is implemented in `crates/api/tests/common/mock_provider.rs` and exercised by `crates/api/tests/free_recovery.rs`; learned routing and the remaining injection modes (latency / quota / tool side effects) remain follow-up work.
 - Phase 2 replay-safety hardening: every adapter now accumulates visible output and attaches it as `StreamError::partial_response` (via the shared `StreamEvent::committed_output_text` helper), so a mid-stream failure classifies as `VisibleStreamFailure` (replay-unsafe) for any caller, not just `RetryingFreeStream`'s first-byte watchdog. Covered: openai_compat, openai, azure, anthropic, minimax, google, cohere, copilot, codex, bedrock.
-- Remaining phases: not started in this implementation pass.
+- Phase 5 durable execution journal: implemented in `crates/core/src/session_storage.rs` (`run-event` / `run-checkpoint` metadata entries, reducer, streaming loader), `crates/core/src/session_store.rs` wrappers, `crates/query/src/run_journal.rs`, `crates/query/src/tool_exec.rs`, the query loop, and `/diagnostics` (`crates/commands/src/diagnostics.rs`).
+- Remaining work: Phase 4 tool contract and agent safety is not implemented in this pass; Phase 6 injection modes (latency / quota / tool side effects) and learned routing remain follow-up work.
 
 ## Design principles
 
@@ -165,6 +166,10 @@ Make long-running or interrupted agent runs resumable and auditable.
 - Detect incomplete tool calls on resume and fail closed rather than replaying blindly.
 - Keep provider fallback attempts separate from committed transcript entries.
 - Add `/diagnostics` output for the latest run state and recovery reason.
+
+### Current implementation slice
+
+Implemented 2026-12-18. Run and provider-attempt lifecycle events (`run-started`, `run-completed`, `run-interrupted`, `run-failed`, `recovery-blocked`, `attempt-started`, `attempt-failed`, `attempt-succeeded`) and mutating-tool checkpoints (`started`, `completed`, `failed`, `interrupted`, `abandoned`) are append-only transcript metadata on the active branch. They never enter `active_branch_messages`. The query loop writes a `started` checkpoint before an executing mutating tool batch and a terminal checkpoint after results; cancellation writes `interrupted`. On resume, an incomplete (`started` or `interrupted`) mutating checkpoint blocks the run with a `recovery-blocked` event and error message naming the tool, and marks the checkpoint `abandoned` so the next explicit prompt can continue after workspace inspection. `/diagnostics` prints the latest run id/state, recovery reason, attempt counts, checkpoints, and any blocked or incomplete tool. Provider fallback attempts are journaled without adding messages to the committed conversation.
 
 ## Phase 6 — Evaluation and adaptive routing
 

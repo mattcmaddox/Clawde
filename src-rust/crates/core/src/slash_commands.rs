@@ -51,6 +51,7 @@ pub const PROMPT_COMMANDS: &[PromptCommand] = &[
     PromptCommand { name: "copy", description: "Copy the last assistant response to clipboard", category: "Review & History", tui_only: false },
     PromptCommand { name: "cost", description: "Show cost breakdown", category: "Diagnostics", tui_only: false },
     PromptCommand { name: "diff", description: "Inspect the current git diff", category: "Review & History", tui_only: false },
+    PromptCommand { name: "diagnostics", description: "Show latest run state and recovery reason", category: "Diagnostics", tui_only: false },
     PromptCommand { name: "doctor", description: "Run diagnostics", category: "Diagnostics", tui_only: false },
     PromptCommand { name: "edit-agents", description: "Edit this project's AGENTS.md in the built-in editor", category: "Tools", tui_only: true },
     PromptCommand { name: "edit-skill", description: "Edit a discovered skill's markdown (usage: /edit-skill <name>)", category: "Tools", tui_only: true },

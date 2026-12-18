@@ -33,6 +33,7 @@ pub(crate) mod mode_reminder;
 pub mod plan_interview;
 pub mod relevant_context;
 pub(crate) mod repeat_guard;
+pub(crate) mod run_journal;
 pub mod sanitize;
 pub mod session_memory;
 pub mod session_synopsis;
@@ -2901,6 +2902,11 @@ pub async fn run_query_loop(
     cancel_token: tokio_util::sync::CancellationToken,
     pending_messages: Option<&mut Vec<String>>,
 ) -> QueryOutcome {
+    let mut run_journal = run_journal::RunJournal::new(
+        &tool_ctx.working_dir,
+        &tool_ctx.session_id,
+        config.session_state_owner,
+    );
     let outcome = run_query_loop_inner(
         client,
         messages,
@@ -2911,8 +2917,10 @@ pub async fn run_query_loop(
         event_tx,
         cancel_token,
         pending_messages,
+        &mut run_journal,
     )
     .await;
+    run_journal.record_outcome(&outcome).await;
     // A cancelled turn that never reached the model leaves the user's message
     // dangling as the last history entry. If the next prompt is appended
     // as-is, the request carries two consecutive user messages and small
@@ -2937,6 +2945,7 @@ async fn run_query_loop_inner(
     event_tx: Option<mpsc::UnboundedSender<QueryEvent>>,
     cancel_token: tokio_util::sync::CancellationToken,
     mut pending_messages: Option<&mut Vec<String>>,
+    run_journal: &mut run_journal::RunJournal,
 ) -> QueryOutcome {
     // Rebind the tool context to carry the loop's actual cancel token so the
     // parallel tool executor — and any tools or sub-agents that read
@@ -3038,6 +3047,14 @@ async fn run_query_loop_inner(
     } else {
         state_emission::StateEventEmitter::disabled()
     };
+    // Durable execution journal: fail closed on an incomplete mutating tool
+    // checkpoint from a previous run, then record this run's lifecycle.
+    if config.session_state_owner {
+        if let Err(reason) = run_journal.check_resume_guard().await {
+            return QueryOutcome::Error(ClaudeError::Api(reason));
+        }
+        run_journal.record_run_started().await;
+    }
 
     // Opt-in prompt-injection guard (decide.rs): block before any model call
     // when a user TEXT message carries an instruction-override phrase.
@@ -5131,9 +5148,23 @@ async fn run_query_loop_inner(
                     // Use create_message_stream so the TUI receives real-time
                     // text deltas instead of waiting for the full response.
                     let request_has_images = messages_have_images(messages);
+                    let attempt = run_journal
+                        .start_attempt(&provider_id_str, &model_id_str)
+                        .await;
                     let mut stream = match provider.create_message_stream(provider_request).await {
                         Ok(s) => s,
                         Err(e) => {
+                            let recovery = e.recovery_class();
+                            run_journal
+                                .fail_attempt(
+                                    attempt,
+                                    &provider_id_str,
+                                    &model_id_str,
+                                    recovery.as_str(),
+                                    recovery.may_retry_same_provider() || recovery.may_fallback(),
+                                    false,
+                                )
+                                .await;
                             // T6: Context-overflow recovery. When the API
                             // rejects the request because the conversation
                             // exceeds the context window, attempt compaction
@@ -5589,6 +5620,16 @@ async fn run_query_loop_inner(
                         // the server may still be running (see
                         // `stall_timeout_for`). Fail loudly instead so the
                         // wedged box is visible rather than silently retried.
+                        run_journal
+                            .fail_attempt(
+                                attempt,
+                                &provider_id_str,
+                                &model_id_str,
+                                "stream_stalled",
+                                false,
+                                !streamed_blocks.is_empty(),
+                            )
+                            .await;
                         error!(
                             provider = %provider_id_str,
                             model = %model_id_str,
@@ -5603,6 +5644,16 @@ async fn run_query_loop_inner(
                         )));
                     }
                     if provider_stream_stalled && retries_left > 0 {
+                        run_journal
+                            .fail_attempt(
+                                attempt,
+                                &provider_id_str,
+                                &model_id_str,
+                                "stream_stalled",
+                                true,
+                                !streamed_blocks.is_empty(),
+                            )
+                            .await;
                         retries_left -= 1;
                         request_retries += 1;
                         warn!(provider = %provider_id_str, model = %model_id_str, retries_left, "Provider stream stalled — retrying");
@@ -5629,6 +5680,18 @@ async fn run_query_loop_inner(
                     // the budget lasts; auth/config-class errors escalate
                     // immediately — never burn retries blindly on a bad key.
                     if let Some(err) = provider_stream_error {
+                        let recovery_class = err.recovery_class();
+                        run_journal
+                            .fail_attempt(
+                                attempt,
+                                &provider_id_str,
+                                &model_id_str,
+                                recovery_class.as_str(),
+                                recovery_class.may_retry_same_provider()
+                                    || recovery_class.may_fallback(),
+                                !streamed_blocks.is_empty(),
+                            )
+                            .await;
                         // T6: Context-overflow recovery for mid-stream errors.
                         // A ContextOverflow during streaming means the
                         // cumulative context exceeded the model's limit. Compact
@@ -5949,11 +6012,20 @@ async fn run_query_loop_inner(
                     // T6: Reset overflow retry counter on successful response.
                     overflow_retries = 0;
 
+                    run_journal
+                        .succeed_attempt(
+                            attempt,
+                            &provider_id_str,
+                            &model_id_str,
+                            actual_upstream_id.as_deref(),
+                        )
+                        .await;
                     messages.push(assistant_msg.clone());
                     // Branch anchor for state-event replay: tool/validation
                     // emissions of this turn carry this message's index, the
                     // exact coordinate a rewind cuts against.
                     state_emitter.set_message_index((messages.len() - 1) as u32);
+                    run_journal.set_message_index((messages.len() - 1) as u32);
                     // Live projection fidelity: fold the assistant turn (tool
                     // calls -> counters/changed files; text -> proposal
                     // evidence) into the state exactly as the replay pass
@@ -6023,6 +6095,7 @@ async fn run_query_loop_inner(
                             active_task_id: active_task_id.as_deref(),
                             cancel_token: &tool_ctx.cancel_token,
                             event_tx: event_tx.as_ref(),
+                            run_journal: Some(&*run_journal),
                         };
                         let (tool_results, batch_cancelled) = crate::tool_exec::execute_tool_batch(
                             &tool_exec_ctx,
@@ -6305,9 +6378,22 @@ async fn run_query_loop_inner(
 
         // Send to API
         debug!(turn, model = %effective_model, "Sending API request");
+        let attempt = run_journal
+            .start_attempt("anthropic", &effective_model)
+            .await;
         let mut stream_rx = match client.create_message_stream(request, handler).await {
             Ok(rx) => rx,
             Err(e) => {
+                run_journal
+                    .fail_attempt(
+                        attempt,
+                        "anthropic",
+                        &effective_model,
+                        run_journal::claude_error_recovery(&e),
+                        true,
+                        false,
+                    )
+                    .await;
                 // T6: Context-overflow recovery (deepseek-harness pattern).
                 // When the conversation exceeds the context window, trigger
                 // compaction and retry with a bounded counter that resets on
@@ -6467,6 +6553,16 @@ async fn run_query_loop_inner(
         };
 
         if stream_stalled && retries_left > 0 {
+            run_journal
+                .fail_attempt(
+                    attempt,
+                    "anthropic",
+                    &effective_model,
+                    "stream_stalled",
+                    true,
+                    false,
+                )
+                .await;
             retries_left -= 1;
             request_retries += 1;
             warn!(model = %effective_model, retries_left, "Stream stalled — retrying request");
@@ -6528,9 +6624,13 @@ async fn run_query_loop_inner(
         }
 
         // Append assistant message to conversation
+        run_journal
+            .succeed_attempt(attempt, "anthropic", &effective_model, None)
+            .await;
         messages.push(assistant_msg.clone());
         // Branch anchor for state-event replay (see the tool-use path).
         state_emitter.set_message_index((messages.len() - 1) as u32);
+        run_journal.set_message_index((messages.len() - 1) as u32);
         // Live projection fidelity (see the tool-use path's twin).
         task_state.apply_message(&assistant_msg);
 
@@ -7355,6 +7455,7 @@ async fn run_query_loop_inner(
                         active_task_id: active_task_id.as_deref(),
                         cancel_token: &tool_ctx.cancel_token,
                         event_tx: event_tx.as_ref(),
+                        run_journal: Some(&*run_journal),
                     };
                     let (result_blocks, batch_cancelled) = crate::tool_exec::execute_tool_batch(
                         &tool_exec_ctx,
@@ -8031,7 +8132,7 @@ mod tests {
     // store. A tokio mutex lets async tests hold it with `.lock().await`; sync
     // tests use `.blocking_lock()` (never called from inside a runtime, so no
     // panic). Same pattern as `crates/cli/src/main.rs::ENV_LOCK`.
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn active_plan_context_is_bound_to_approved_progress() {
@@ -9763,6 +9864,99 @@ mod tests {
         }
     }
 
+    /// Fails the first provider attempt, then answers on the fallback attempt.
+    struct FailOnceProvider {
+        id: clawde_core::provider_id::ProviderId,
+        calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl clawde_api::LlmProvider for FailOnceProvider {
+        fn id(&self) -> &clawde_core::provider_id::ProviderId {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "fail-once-mock"
+        }
+
+        async fn create_message(
+            &self,
+            _request: clawde_api::ProviderRequest,
+        ) -> Result<clawde_api::ProviderResponse, clawde_api::ProviderError> {
+            unimplemented!("this test only uses create_message_stream")
+        }
+
+        async fn create_message_stream(
+            &self,
+            _request: clawde_api::ProviderRequest,
+        ) -> Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = Result<clawde_api::StreamEvent, clawde_api::ProviderError>,
+                        > + Send,
+                >,
+            >,
+            clawde_api::ProviderError,
+        > {
+            use clawde_api::provider_types::StopReason;
+            use clawde_api::StreamEvent;
+            let call = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if call == 0 {
+                return Err(clawde_api::ProviderError::ServerError {
+                    provider: self.id.clone(),
+                    status: Some(503),
+                    message: "temporary outage".to_string(),
+                    is_retryable: true,
+                });
+            }
+            let events: Vec<Result<StreamEvent, clawde_api::ProviderError>> = vec![
+                Ok(StreamEvent::MessageStart {
+                    id: "m1".to_string(),
+                    model: "fallback-model".to_string(),
+                    usage: UsageInfo::default(),
+                }),
+                Ok(StreamEvent::ContentBlockStart {
+                    index: 0,
+                    content_block: ContentBlock::Text {
+                        text: String::new(),
+                    },
+                }),
+                Ok(StreamEvent::TextDelta {
+                    index: 0,
+                    text: "recovered after fallback".to_string(),
+                }),
+                Ok(StreamEvent::MessageDelta {
+                    stop_reason: Some(StopReason::EndTurn),
+                    usage: None,
+                }),
+                Ok(StreamEvent::MessageStop),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        async fn health_check(
+            &self,
+        ) -> Result<clawde_api::ProviderStatus, clawde_api::ProviderError> {
+            Ok(clawde_api::ProviderStatus::Healthy)
+        }
+
+        fn capabilities(&self) -> clawde_api::ProviderCapabilities {
+            clawde_api::ProviderCapabilities {
+                streaming: true,
+                tool_calling: false,
+                thinking: false,
+                image_input: false,
+                pdf_input: false,
+                audio_input: false,
+                video_input: false,
+                caching: false,
+                structured_output: false,
+                system_prompt_style: clawde_api::SystemPromptStyle::TopLevel,
+            }
+        }
+    }
+
     struct ImageFallbackProvider {
         id: clawde_core::provider_id::ProviderId,
         fail: bool,
@@ -9959,6 +10153,82 @@ mod tests {
             crate::continuation::ContinuationMode::Default,
         )
         .await
+    }
+
+    /// Phase 5: a failed provider attempt is journaled separately from the
+    /// committed transcript, and the fallback attempt succeeds without adding
+    /// attempt messages to the conversation history.
+    #[tokio::test]
+    async fn run_journal_records_fallback_attempt_separately_from_messages() {
+        let _env = ENV_LOCK.lock().await;
+        let old_home = std::env::var_os("CLAWDE_HOME");
+        let scratch_home = tempfile::tempdir().expect("scratch home");
+        std::env::set_var("CLAWDE_HOME", scratch_home.path());
+        let project = tempfile::tempdir().expect("project dir");
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider = Arc::new(FailOnceProvider {
+            id: clawde_core::provider_id::ProviderId::new("mockprov"),
+            calls: calls.clone(),
+        });
+        let mut registry = clawde_api::ProviderRegistry::new();
+        registry.register(provider);
+
+        let client = clawde_api::AnthropicClient::new(clawde_api::client::ClientConfig {
+            api_key: "test-key".to_string(),
+            ..Default::default()
+        })
+        .expect("build test client");
+        let mut ctx = deny_all_context();
+        ctx.working_dir = project.path().to_path_buf();
+        ctx.session_id = "journal-loop-test".to_string();
+        ctx.config.provider = Some("mockprov".to_string());
+
+        let mut config = make_config(None, None);
+        config.model = "primary-model".to_string();
+        config.max_turns = 2;
+        config.provider_registry = Some(Arc::new(registry));
+        config.session_state_owner = true;
+        config.fallback_model = Some("fallback-model".to_string());
+
+        let mut messages = vec![Message::user("start")];
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_query_loop(
+                &client,
+                &mut messages,
+                &noop_tools(),
+                &ctx,
+                &config,
+                clawde_core::cost::CostTracker::new(),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            ),
+        )
+        .await
+        .expect("loop must not hang");
+        assert!(matches!(outcome, QueryOutcome::EndTurn { .. }));
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(messages.len(), 2, "fallback attempts must not add messages");
+        assert_eq!(messages[1].get_all_text(), "recovered after fallback");
+
+        let journal =
+            clawde_core::session_store::load_run_journal(project.path(), "journal-loop-test")
+                .await
+                .expect("load run journal");
+        assert_eq!(journal.attempts, 2);
+        assert_eq!(journal.failed_attempts, 1);
+        assert_eq!(journal.status.as_str(), "completed");
+        assert_eq!(
+            journal.recovery_reason.as_deref(),
+            Some("transient_provider")
+        );
+
+        match old_home {
+            Some(value) => std::env::set_var("CLAWDE_HOME", value),
+            None => std::env::remove_var("CLAWDE_HOME"),
+        }
     }
 
     /// The placeholder emitted by `RetryingFreeStream` (a bare `TextDelta` with

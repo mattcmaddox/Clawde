@@ -416,6 +416,56 @@ pub async fn append_state_snapshot(
     session_storage::write_transcript_entry(&path, &entry).await
 }
 
+/// Append a run-lifecycle or provider-attempt event to the live project
+/// transcript. Journal metadata never enters conversation history.
+pub async fn append_run_event(
+    working_dir: &Path,
+    session_id: &str,
+    run_id: &str,
+    event: session_storage::RunEvent,
+    msg_index: Option<u32>,
+) -> crate::Result<()> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    let entry = session_storage::make_run_event_entry(session_id, run_id, event, msg_index);
+    session_storage::write_transcript_entry(&path, &entry).await
+}
+
+/// Append a checkpoint around a mutating tool call to the live transcript.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_run_checkpoint(
+    working_dir: &Path,
+    session_id: &str,
+    run_id: &str,
+    tool_use_id: &str,
+    tool_name: &str,
+    status: session_storage::RunCheckpointStatus,
+    file_paths: Vec<String>,
+    summary: &str,
+    msg_index: Option<u32>,
+) -> crate::Result<()> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    let entry = session_storage::make_run_checkpoint_entry(
+        session_id,
+        run_id,
+        tool_use_id,
+        tool_name,
+        status,
+        file_paths,
+        summary,
+        msg_index,
+    );
+    session_storage::write_transcript_entry(&path, &entry).await
+}
+
+/// Load the folded durable run journal for a session.
+pub async fn load_run_journal(
+    working_dir: &Path,
+    session_id: &str,
+) -> crate::Result<session_storage::RunJournalState> {
+    let path = transcript_path_in_working_dir(working_dir, session_id)?;
+    session_storage::load_run_journal_from_file(&path).await
+}
+
 /// Record the latest user prompt for tail-read previews.
 pub async fn record_last_prompt(
     working_dir: &Path,

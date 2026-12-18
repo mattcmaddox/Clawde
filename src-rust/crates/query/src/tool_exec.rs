@@ -103,6 +103,9 @@ pub(crate) struct ToolExecCtx<'a> {
     pub(crate) active_task_id: Option<&'a str>,
     pub(crate) cancel_token: &'a tokio_util::sync::CancellationToken,
     pub(crate) event_tx: Option<&'a mpsc::UnboundedSender<QueryEvent>>,
+    /// Durable journal for mutating-tool checkpoints. `None` when the loop is
+    /// not the session owner (sub-agents must not write the parent journal).
+    pub(crate) run_journal: Option<&'a crate::run_journal::RunJournal>,
 }
 
 /// Phase 1: sequential pre-hook pass over the turn's tool calls.
@@ -219,6 +222,29 @@ pub(crate) async fn execute_tool_batch(
     wrote_files: &mut bool,
     repeat_detector: &mut RepeatCallDetector,
 ) -> (Vec<clawde_core::types::ContentBlock>, bool) {
+    // Durable checkpoints: write `started` before any mutating tool runs so a
+    // crash mid-tool is visible on resume. Only tools that actually execute
+    // (not pre-blocked calls) are checkpointed.
+    let mut checkpointed = vec![false; prepared.len()];
+    if let Some(journal) = ctx.run_journal {
+        for (index, p) in prepared.iter().enumerate() {
+            if p.blocked_result.is_none()
+                && crate::run_journal::is_mutating_tool(ctx.tools, &p.name)
+            {
+                checkpointed[index] = true;
+                journal
+                    .record_checkpoint(
+                        &p.id,
+                        &p.name,
+                        clawde_core::session_storage::RunCheckpointStatus::Started,
+                        crate::run_journal::file_paths_from_input(&p.input),
+                        "",
+                    )
+                    .await;
+            }
+        }
+    }
+
     let exec_futures: Vec<_> = prepared
         .iter()
         .map(|p| {
@@ -245,8 +271,33 @@ pub(crate) async fn execute_tool_batch(
     // TUI stay consistent.
     let mut result_blocks: Vec<clawde_core::types::ContentBlock> =
         Vec::with_capacity(prepared.len());
-    for (p, result) in prepared.iter().zip(exec_results) {
+    for (index, (p, result)) in prepared.iter().zip(exec_results).enumerate() {
         state.observe(&p.name, &result);
+        if checkpointed.get(index).copied().unwrap_or(false) {
+            if let Some(journal) = ctx.run_journal {
+                let status = if batch_cancelled {
+                    clawde_core::session_storage::RunCheckpointStatus::Interrupted
+                } else if result.is_error {
+                    clawde_core::session_storage::RunCheckpointStatus::Failed
+                } else {
+                    clawde_core::session_storage::RunCheckpointStatus::Completed
+                };
+                let summary = if result.is_error || batch_cancelled {
+                    crate::run_journal::truncate_checkpoint_summary(&result.content)
+                } else {
+                    String::new()
+                };
+                journal
+                    .record_checkpoint(
+                        &p.id,
+                        &p.name,
+                        status,
+                        crate::run_journal::file_paths_from_input(&p.input),
+                        &summary,
+                    )
+                    .await;
+            }
+        }
         if !result.is_error && is_write_tool(&p.name) {
             *wrote_files = true;
         }
@@ -472,6 +523,7 @@ mod tests {
             active_task_id: None,
             cancel_token: &tool_ctx.cancel_token,
             event_tx: Some(tx),
+            run_journal: None,
         }
     }
 
@@ -840,6 +892,7 @@ mod tests {
             active_task_id: None,
             cancel_token: &cancelled,
             event_tx: Some(&tx),
+            run_journal: None,
         };
         let mut state = TurnToolState::default();
         let mut wrote_files = false;
@@ -867,6 +920,87 @@ mod tests {
         // Cancelled results are counted as fatal errors by observe().
         assert_eq!(state.error_count, 1);
         assert_eq!(state.fatal_error_count, 1);
+    }
+
+    struct MutatingFakeTool;
+
+    #[async_trait::async_trait]
+    impl Tool for MutatingFakeTool {
+        fn name(&self) -> &str {
+            "Write"
+        }
+        fn description(&self) -> &str {
+            "mutating fake tool"
+        }
+        fn permission_level(&self) -> clawde_tools::PermissionLevel {
+            clawde_tools::PermissionLevel::Write
+        }
+        fn self_gates(&self) -> bool {
+            false
+        }
+        fn stateful(&self) -> bool {
+            false
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, _input: Value, _ctx: &ToolContext) -> ToolResult {
+            ToolResult::success("written")
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_tool_batch_checkpoints_mutating_tool() {
+        let _env = crate::tests::ENV_LOCK.lock().await;
+        let old_home = std::env::var_os("CLAWDE_HOME");
+        let scratch_home = tempfile::tempdir().unwrap();
+        std::env::set_var("CLAWDE_HOME", scratch_home.path());
+        let project = tempfile::tempdir().unwrap();
+
+        let journal = crate::run_journal::RunJournal::new(project.path(), "tool-checkpoint", true);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(MutatingFakeTool)];
+        let mut tool_ctx = test_ctx();
+        tool_ctx.working_dir = project.path().to_path_buf();
+        tool_ctx.session_id = "tool-checkpoint".to_string();
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let exec_ctx = ToolExecCtx {
+            tools: &tools,
+            tool_ctx: &tool_ctx,
+            active_task_id: None,
+            cancel_token: &cancelled,
+            event_tx: Some(&tx),
+            run_journal: Some(&journal),
+        };
+        let mut state = TurnToolState::default();
+        let mut wrote_files = false;
+        let mut detector = RepeatCallDetector::new();
+
+        let (blocks, batch_cancelled) = execute_tool_batch(
+            &exec_ctx,
+            &[prepared("call-1", "Write", None)],
+            &mut state,
+            &mut wrote_files,
+            &mut detector,
+        )
+        .await;
+
+        assert!(!batch_cancelled);
+        assert_eq!(blocks.len(), 1);
+        let loaded = journal.load_state().await;
+        assert_eq!(loaded.checkpointed_tools, 1);
+        assert!(!loaded.has_incomplete_tool());
+        let latest = loaded.latest_checkpoint.expect("checkpoint entry");
+        assert_eq!(latest.tool_name, "Write");
+        assert_eq!(
+            latest.status,
+            clawde_core::session_storage::RunCheckpointStatus::Completed
+        );
+
+        match old_home {
+            Some(value) => std::env::set_var("CLAWDE_HOME", value),
+            None => std::env::remove_var("CLAWDE_HOME"),
+        }
     }
 
     #[test]
