@@ -12,6 +12,7 @@
 // parameters; grouping them into structs is a larger refactor out of scope here.
 #![allow(clippy::too_many_arguments)]
 
+mod account_transfer;
 mod build;
 mod codex_oauth_flow;
 mod diagnostics;
@@ -946,6 +947,7 @@ async fn refresh_project_state_for_directory(
         let plugin_registry = clawde_plugins::load_plugins(working_dir, &[]).await;
         clawde_plugins::set_global_hooks(plugin_registry.build_hook_registry());
         clawde_plugins::set_global_registry(plugin_registry);
+        clawde_plugins::refresh_plugin_output_styles();
     }
     project_root
 }
@@ -1795,6 +1797,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         provider_registry: None, // filled below with the canonical Arc
         managed_agent_config: config.managed_agents.clone(),
+        run_budget: None,
         // Effort is rebound per turn by run_query_loop from the QueryConfig.
         effort: None,
         completion_notifier: None,
@@ -1873,6 +1876,11 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+    // Publish the loaded plugins so slash commands, tools, and hooks see one
+    // registry instead of each doing a fresh disk scan.
+    clawde_plugins::set_global_hooks(plugin_registry.build_hook_registry());
+    clawde_plugins::set_global_registry(plugin_registry);
+    clawde_plugins::refresh_plugin_output_styles();
 
     // Build model registry for dynamic model/provider resolution.
     // The registry is pre-populated with a hardcoded snapshot and enriched
@@ -1969,6 +1977,7 @@ async fn main() -> anyhow::Result<()> {
             filter_tools_for_agent(
                 tools,
                 &access,
+                &def.tools,
                 &config,
                 mcp_manager_arc.clone(),
                 is_non_interactive,
@@ -2535,23 +2544,6 @@ fn cache_is_fresh(path: &std::path::Path, ttl: std::time::Duration) -> bool {
     }
 }
 
-/// Background-refresh the models cache from the configured source URL.
-///
-/// Honors:
-/// * `CLAWDE_DISABLE_MODELS_FETCH` — skips the network call entirely.
-/// * `CLAWDE_MODELS_URL` / `MODELS_DEV_URL` — overrides the source URL.
-/// * 5-minute mtime-based freshness check — avoids hammering models.dev
-///   on every CLI invocation.
-fn spawn_models_cache_refresh() {
-    if std::env::var("CLAWDE_DISABLE_MODELS_FETCH").is_ok() {
-        tracing::debug!("CLAWDE_DISABLE_MODELS_FETCH set — skipping models.dev refresh");
-        return;
-    }
-    tokio::spawn(async move {
-        refresh_models_cache_once().await;
-    });
-}
-
 /// TUI-startup analogue of opencode's `ModelsDev` background refresh
 /// (models-dev.ts:233-236): fire one refresh now (gated by the 5-minute TTL),
 /// then repeat spaced ~60 minutes so a long-running session keeps a fresh
@@ -2623,91 +2615,18 @@ async fn refresh_models_cache_once() {
     tracing::debug!(path = %cache_path.display(), "Models cache refreshed from {}", url);
 }
 
-async fn remove_file_if_exists(path: &std::path::Path) -> anyhow::Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
 struct RefreshedProviderRuntime {
     config: Config,
     client: Arc<clawde_api::AnthropicClient>,
     provider_registry: Arc<clawde_api::ProviderRegistry>,
     model_registry: Arc<clawde_api::ModelRegistry>,
-    auth_store: clawde_core::AuthStore,
 }
 
-async fn refresh_provider_runtime_state(
-    current_config: &Config,
-) -> anyhow::Result<RefreshedProviderRuntime> {
-    // Clear model caches so the next request re-fetches fresh model metadata.
-    // Credentials (auth store, OAuth tokens) are NOT deleted — they are
-    // preserved across rebuilds so that free/auto and other credential-
-    // dependent modes keep working.
-    remove_file_if_exists(&models_cache_path())
-        .await
-        .context("Failed to clear model cache")?;
-    remove_file_if_exists(&models_dev_cache_path())
-        .await
-        .context("Failed to clear legacy model cache")?;
-
-    let mut settings = Settings::load()
-        .await
-        .context("Failed to load settings for /refresh")?;
-    settings.provider = None;
-    settings.config.provider = None;
-    settings.config.model = None;
-    settings.config.api_key = None;
-    settings
-        .save()
-        .await
-        .context("Failed to save refreshed settings")?;
-
-    let mut config = current_config.clone();
-    config.api_key = None;
-    config.provider = None;
-    config.model = None;
-
-    let (api_key, use_bearer_auth) = config
-        .resolve_anthropic_auth_async()
-        .await
-        .unwrap_or((String::new(), false));
-    // Apply the user-configured request timeout (issue #175) before rebuilding.
-    clawde_api::set_request_timeout_secs(config.resolve_request_timeout_secs_active());
-    let client_config = clawde_api::client::ClientConfig {
-        api_key,
-        api_base: config.resolve_anthropic_api_base(),
-        use_bearer_auth,
-        ..Default::default()
-    };
-    let client = Arc::new(
-        clawde_api::AnthropicClient::new(client_config.clone())
-            .context("Failed to rebuild Anthropic client")?,
-    );
-    let provider_registry = Arc::new(clawde_api::ProviderRegistry::from_config(
-        &config,
-        client_config,
-    ));
-    let model_registry = load_cached_model_registry(&config);
-
-    spawn_models_cache_refresh();
-
-    Ok(RefreshedProviderRuntime {
-        config,
-        client,
-        provider_registry,
-        model_registry,
-        auth_store: clawde_core::AuthStore::default(),
-    })
-}
-
-/// Non-destructive counterpart to [`refresh_provider_runtime_state`]: re-resolve
-/// credentials for the CURRENT provider (e.g. right after an in-session OAuth
-/// login) and rebuild the client + provider registry, keeping the active
-/// provider and model. Mirrors the startup resolution so a just-completed
-/// Claude Pro/Max login works without a restart.
+/// Non-destructive provider reload: re-resolve credentials for the CURRENT
+/// provider (e.g. right after an in-session OAuth login) and rebuild the
+/// client and provider registry, keeping the active provider and model.
+/// Mirrors the startup resolution so a just-completed Claude Pro/Max login
+/// works without a restart.
 async fn reload_provider_runtime_state(
     current_config: &Config,
 ) -> anyhow::Result<RefreshedProviderRuntime> {
@@ -2744,7 +2663,6 @@ async fn reload_provider_runtime_state(
         client,
         provider_registry,
         model_registry,
-        auth_store: clawde_core::AuthStore::default(),
     })
 }
 
@@ -2863,19 +2781,28 @@ fn routing_strategy_changed(before: &Config, after: &Config) -> bool {
     before_strategy != after_strategy
 }
 
-/// Filter the tool list based on the agent's access level.
+/// Filter the tool list based on the agent's access level and optional tool
+/// allowlist. Access runs first; the allowlist then narrows that set by tool
+/// name (case-insensitive). An empty allowlist keeps the access-tier set.
 /// - "full"        → all tools allowed (no filtering)
 /// - "read-only"   → only ReadOnly/None permission tools and AskUserQuestion
 /// - "search-only" → only Grep, Glob, Read, WebSearch, WebFetch tools
 fn filter_tools_for_agent(
     tools: Arc<Vec<Box<dyn clawde_tools::Tool>>>,
     access: &str,
+    allowed_tools: &[String],
     config: &Config,
     mcp_manager: Option<Arc<clawde_mcp::McpManager>>,
     non_interactive: bool,
 ) -> Arc<Vec<Box<dyn clawde_tools::Tool>>> {
     use clawde_tools::PermissionLevel as PL;
     let network_blocked = clawde_core::network_isolation_enabled(config);
+    let allowlist_allows = |tool: &dyn clawde_tools::Tool| {
+        allowed_tools.is_empty()
+            || allowed_tools
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(tool.name()))
+    };
     match access {
         "read-only" => {
             // Collect names first because `Box<dyn Tool>` is not Clone. Rebuild
@@ -2900,6 +2827,7 @@ fn filter_tools_for_agent(
             let filtered: Vec<Box<dyn clawde_tools::Tool>> = rebuilt
                 .into_iter()
                 .filter(|t| allowed_names.iter().any(|n| n == t.name()))
+                .filter(|t| allowlist_allows(&**t))
                 .collect();
             Arc::new(filtered)
         }
@@ -2914,11 +2842,28 @@ fn filter_tools_for_agent(
                         || !t.network_capable()
                         || t.available_in_ollama_isolated_mode()
                 })
+                .filter(|t| allowlist_allows(&**t))
                 .collect();
             Arc::new(filtered)
         }
         _ => {
-            if network_blocked {
+            if !allowed_tools.is_empty() {
+                // Rebuild from the runtime registry because the Arc holds boxed
+                // trait objects that cannot be moved out by value, then narrow
+                // to the declared allowlist.
+                let rebuilt = build_tools_with_mcp_vec(mcp_manager, config, non_interactive);
+                Arc::new(
+                    rebuilt
+                        .into_iter()
+                        .filter(|t| {
+                            (!network_blocked
+                                || !t.network_capable()
+                                || t.available_in_ollama_isolated_mode())
+                                && allowlist_allows(&**t)
+                        })
+                        .collect(),
+                )
+            } else if network_blocked {
                 // Rebuild from the same runtime registry because the Arc holds
                 // boxed trait objects that cannot be moved out by value.
                 Arc::new(build_tools_with_mcp_vec(
@@ -2951,6 +2896,7 @@ fn tools_for_agent_mode(
         Some(def) => filter_tools_for_agent(
             all_tools.clone(),
             &def.access,
+            &def.tools,
             config,
             mcp_manager,
             non_interactive,
@@ -3293,7 +3239,7 @@ async fn run_headless(
     cli: &Cli,
     verbose: bool,
     client: Arc<clawde_api::AnthropicClient>,
-    tools: Arc<Vec<Box<dyn clawde_tools::Tool>>>,
+    mut tools: Arc<Vec<Box<dyn clawde_tools::Tool>>>,
     mut tool_ctx: ToolContext,
     mut config: Config,
     mut query_config: clawde_query::QueryConfig,
@@ -3304,12 +3250,12 @@ async fn run_headless(
     use clawde_query::{QueryEvent, QueryOutcome};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+    let default_max_turns = query_config.max_turns;
 
-    // Price the run from its effective model before any usage accrues. The
-    // tracker starts on Opus pricing and only the TUI ever re-priced it, so
-    // headless runs billed every provider at the top tier — the default
-    // free/auto route reported a nonzero cost for a free request.
-    cost_tracker.set_model(config.effective_model());
+    // Price the run from its provider and effective model before any usage
+    // accrues. Local providers are unmetered even when the model is a bare
+    // server tag, and the tracker no longer starts on a paid tier.
+    cost_tracker.set_provider_model(config.selected_provider_id(), config.effective_model());
 
     let resumed_session = if let Some(id) = resume_id {
         let loaded = load_headless_resume_session(id).await?;
@@ -3544,10 +3490,96 @@ async fn run_headless(
                 }
                 return Ok(());
             }
-            // Slash-shaped but unknown: fail loudly rather than sending
-            // "/nosuchcmd" to the model as if it were a prompt.
-            eprintln!("Error: unknown command: /{cmd_name}");
-            std::process::exit(1);
+            // User-defined command templates from settings.json: expand the
+            // template and send the prompt to the model, applying its agent and
+            // model overrides to this single run. Built-in commands above keep
+            // their print-and-exit behavior.
+            if let Some(cmd) = clawde_commands::commands_from_settings(&config)
+                .into_iter()
+                .find(|c| c.name() == cmd_name)
+            {
+                let mut cmd_ctx = clawde_commands::CommandContext {
+                    config: config.clone(),
+                    cost_tracker: cost_tracker.clone(),
+                    messages: messages.clone(),
+                    working_dir: tool_ctx.working_dir.clone(),
+                    session_id: tool_ctx.session_id.clone(),
+                    session_title: None,
+                    remote_session_url: None,
+                    mcp_manager: tool_ctx.mcp_manager.clone(),
+                    mcp_auth_runner: None,
+                    provider_registry: query_config.provider_registry.clone(),
+                    test_provider: None,
+                    effort: None,
+                    tool_use_tracker: None,
+                    autonomy: None,
+                    transient_prev_config: None,
+                };
+                let (text, agent, model) = match cmd.execute(cmd_args, &mut cmd_ctx).await {
+                    clawde_commands::CommandResult::UserMessage(text) => (text, None, None),
+                    clawde_commands::CommandResult::UserMessageWith { text, agent, model } => {
+                        (text, agent, model)
+                    }
+                    clawde_commands::CommandResult::Message(text) => {
+                        if !text.is_empty() {
+                            println!("{text}");
+                        }
+                        return Ok(());
+                    }
+                    clawde_commands::CommandResult::Error(text) => {
+                        eprintln!("Error: {text}");
+                        std::process::exit(1);
+                    }
+                    other => {
+                        eprintln!(
+                            "headless: /{cmd_name} returned {:?} which has no headless rendering — ignoring",
+                            other
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Some(last) = messages.last_mut() {
+                    if last.role == clawde_core::types::Role::User {
+                        *last = clawde_core::types::Message::user(text.clone());
+                    }
+                }
+                if let Some(agent_name) = agent {
+                    if let Some(def) = clawde_tui::agents_view::resolve_agent(
+                        &tool_ctx.working_dir,
+                        &config.agents,
+                        &agent_name,
+                    ) {
+                        query_config.agent_name = Some(agent_name.clone());
+                        query_config.max_turns = def.max_turns.unwrap_or(default_max_turns);
+                        tools = filter_tools_for_agent(
+                            tools,
+                            &def.access,
+                            &def.tools,
+                            &config,
+                            tool_ctx.mcp_manager.clone(),
+                            tool_ctx.non_interactive,
+                        );
+                        query_config.agent_definition = Some(def);
+                    } else {
+                        eprintln!(
+                            "Warning: unknown agent '{}' in command template.",
+                            agent_name
+                        );
+                    }
+                }
+                if let Some(model) = model {
+                    if let Some(def) = query_config.agent_definition.as_mut() {
+                        def.model = Some(model);
+                    } else {
+                        query_config.model = model;
+                    }
+                }
+            } else {
+                // Slash-shaped but unknown: fail loudly rather than sending
+                // "/nosuchcmd" to the model as if it were a prompt.
+                eprintln!("Error: unknown command: /{cmd_name}");
+                std::process::exit(1);
+            }
         }
     }
 
@@ -4617,10 +4649,13 @@ async fn run_interactive(
                     taken_at.elapsed() < std::time::Duration::from_secs(2)
                 });
                 if !fresh {
-                    let mut names: Vec<String> =
-                        clawde_core::discover_skills(&completion_root, &completion_skills)
-                            .into_keys()
-                            .collect();
+                    let mut names: Vec<String> = clawde_core::discover_skills_with_roots(
+                        &completion_root,
+                        &completion_skills,
+                        &clawde_plugins::plugin_skill_roots(),
+                    )
+                    .into_keys()
+                    .collect();
                     names.sort_unstable();
                     *cache = Some((std::time::Instant::now(), names));
                 }
@@ -4719,8 +4754,8 @@ async fn run_interactive(
     let mut last_health_gen = 0u64;
     if let Some(ref provider_registry) = provider_registry {
         // Publish the free composite so the poller mutates the live one. It is
-        // refreshed on every rebuild (routing change, credential mutation,
-        // /refresh); the poller re-reads it each sweep instead of capturing it.
+        // refreshed on every rebuild (routing change, credential mutation); the
+        // poller re-reads it each sweep instead of capturing it.
         clawde_api::health_poller::set_current_free_provider(
             provider_registry
                 .get(&clawde_core::ProviderId::new("free"))
@@ -5614,6 +5649,9 @@ async fn run_interactive(
                         // Advisory prompt-injection warning (no API call; never blocks).
                         app.warn_if_prompt_injection(&input);
 
+                        // Per-turn agent/model overrides from a command template.
+                        let mut turn_overrides: Option<(Option<String>, Option<String>)> = None;
+
                         // Check for slash command
                         if input.starts_with('/') {
                             let (cmd_name, cmd_args) =
@@ -5761,12 +5799,11 @@ async fn run_interactive(
                             }
 
                             let cli_result = execute_command(&input, &mut cmd_ctx).await;
-                            // Key / auth mutations (/keys, /logout, /refresh clears
-                            // saved auth) change the free-mode chain — refresh the
-                            // TUI's cached free-model defaults and registry copy so
-                            // /ctx-viz and the prompt status line reflect the live
-                            // chain immediately.
-                            if matches!(cmd_name.as_str(), "keys" | "logout" | "refresh") {
+                            // Key / auth mutations (/keys, /logout) change the
+                            // free-mode chain — refresh the TUI's cached free-model
+                            // defaults and registry copy so /ctx-viz and the prompt
+                            // status line reflect the live chain immediately.
+                            if matches!(cmd_name.as_str(), "keys" | "logout") {
                                 app.refresh_free_provider();
                             }
                             // Start optimistically true; set false for Silent/None below.
@@ -6001,59 +6038,6 @@ async fn run_interactive(
                                     }
                                     clawde_tui::update_terminal_title(Some(&title));
                                 }
-                                Some(CommandResult::RefreshProviderState) => {
-                                    if app.is_streaming || current_query.is_some() {
-                                        app.status_message = Some(
-                                            "Wait for the current response to finish before running /refresh."
-                                                .to_string(),
-                                        );
-                                    } else {
-                                        match refresh_provider_runtime_state(&cmd_ctx.config).await
-                                        {
-                                            Ok(refreshed) => {
-                                                cmd_ctx.config = refreshed.config.clone();
-                                                tool_ctx.config = refreshed.config.clone();
-                                                cmd_ctx.provider_registry =
-                                                    Some(refreshed.provider_registry.clone());
-                                                base_query_config.provider_registry =
-                                                    Some(refreshed.provider_registry.clone());
-                                                base_query_config.model_registry =
-                                                    Some(refreshed.model_registry.clone());
-                                                base_query_config.model =
-                                                    clawde_api::effective_model_for_config(
-                                                        &cmd_ctx.config,
-                                                        refreshed.model_registry.as_ref(),
-                                                    );
-                                                client = refreshed.client;
-                                                model_registry = refreshed.model_registry;
-                                                session.model =
-                                                    clawde_api::effective_model_for_config(
-                                                        &cmd_ctx.config,
-                                                        model_registry.as_ref(),
-                                                    );
-                                                session.updated_at = chrono::Utc::now();
-                                                clawde_api::health_poller::set_current_free_provider(
-                                                    refreshed
-                                                        .provider_registry
-                                                        .get(&clawde_core::ProviderId::new("free"))
-                                                        .cloned(),
-                                                );
-                                                app.apply_provider_refresh(
-                                                    refreshed.config,
-                                                    Some(refreshed.provider_registry),
-                                                    refreshed.auth_store,
-                                                    false,
-                                                    "Saved provider state cleared. Run /connect to reconnect."
-                                                        .to_string(),
-                                                );
-                                            }
-                                            Err(err) => {
-                                                app.status_message =
-                                                    Some(format!("Error: {}", err));
-                                            }
-                                        }
-                                    }
-                                }
                                 Some(CommandResult::McpAuthFlow {
                                     server_name,
                                     auth_url,
@@ -6236,6 +6220,10 @@ async fn run_interactive(
                                         clawde_core::config::PermissionMode::Plan
                                     );
                                     app.config = applied_cfg.clone();
+                                    // Config-changing commands may alter Ollama
+                                    // `num_ctx` (e.g. `/ollama set num_ctx 32K`);
+                                    // refresh the tracked window immediately.
+                                    app.refresh_context_window_size();
                                     // Mode preset changes propagate immediately so
                                     // effective_mode_name_for_turn reads the new value
                                     // on the very next turn.
@@ -6257,9 +6245,9 @@ async fn run_interactive(
                                     // A free-mode routing strategy change applies
                                     // immediately: rebuild the provider registry in place
                                     // so /routing auto (or sequential/random/latency/task)
-                                    // takes effect without /refresh. Non-destructive —
-                                    // unlike /refresh it does not clear saved provider
-                                    // state. A fresh FreeProvider resets in-memory
+                                    // takes effect immediately and non-destructively:
+                                    // saved provider state is kept. A fresh FreeProvider
+                                    // resets in-memory
                                     // cooldown/latency samples, acceptable for an explicit
                                     // strategy switch (key-ring exhaustion state survives
                                     // via its disk persistence).
@@ -6291,6 +6279,12 @@ async fn run_interactive(
                                 Some(CommandResult::UserMessage(msg)) => {
                                     // Queue a user-visible turn for the model.
                                     submit_user_msg = Some(msg);
+                                }
+                                Some(CommandResult::UserMessageWith { text, agent, model }) => {
+                                    // Queue the expanded prompt plus this-turn
+                                    // agent/model overrides (applied below).
+                                    submit_user_msg = Some(text);
+                                    turn_overrides = Some((agent, model));
                                 }
                                 Some(CommandResult::StartOAuthFlow(with_claude_ai)) => {
                                     clawde_tui::restore_terminal(&mut terminal).ok();
@@ -6821,6 +6815,52 @@ async fn run_interactive(
                             clawde_tui::update_terminal_title(Some(&topic));
                         }
 
+                        // Per-turn overrides from a command template: apply to the
+                        // turn config and tool slice, then restore once both are
+                        // captured (same transient pattern as /mode X --turn).
+                        type TurnToolVec = Arc<Vec<Box<dyn clawde_tools::Tool>>>;
+                        let mut turn_restore: Option<(
+                            Option<String>,
+                            Option<clawde_core::AgentDefinition>,
+                            u32,
+                            TurnToolVec,
+                        )> = None;
+                        let mut turn_model_override: Option<String> = None;
+                        if let Some((agent_override, model_override)) = turn_overrides.take() {
+                            turn_restore = Some((
+                                base_query_config.agent_name.clone(),
+                                base_query_config.agent_definition.clone(),
+                                base_query_config.max_turns,
+                                tools_arc.clone(),
+                            ));
+                            if let Some(agent_name) = agent_override {
+                                if let Some(def) = clawde_tui::agents_view::resolve_agent(
+                                    &cmd_ctx.working_dir,
+                                    &cmd_ctx.config.agents,
+                                    &agent_name,
+                                ) {
+                                    base_query_config.agent_name = Some(agent_name);
+                                    base_query_config.max_turns =
+                                        def.max_turns.unwrap_or(default_max_turns);
+                                    tools_arc = filter_tools_for_agent(
+                                        all_tools_arc.clone(),
+                                        &def.access,
+                                        &def.tools,
+                                        &cmd_ctx.config,
+                                        tool_ctx.mcp_manager.clone(),
+                                        tool_ctx.non_interactive,
+                                    );
+                                    base_query_config.agent_definition = Some(def);
+                                } else {
+                                    app.status_message = Some(format!(
+                                        "Unknown agent '{}' in command template.",
+                                        agent_name
+                                    ));
+                                }
+                            }
+                            turn_model_override = model_override;
+                        }
+
                         // Start async query
                         app.is_streaming = true;
                         app.streaming_text.clear();
@@ -6843,6 +6883,13 @@ async fn run_interactive(
                             &cmd_ctx.config,
                             &model_registry,
                         );
+                        if let Some(model) = turn_model_override.take() {
+                            if let Some(def) = qcfg.agent_definition.as_mut() {
+                                def.model = Some(model);
+                            } else {
+                                qcfg.model = model;
+                            }
+                        }
                         qcfg.max_tokens = cmd_ctx.config.effective_max_tokens();
                         qcfg.append_system_prompt = cmd_ctx.config.append_system_prompt.clone();
                         // Inject followup usage feedback so the model learns
@@ -6907,6 +6954,17 @@ async fn run_interactive(
                             *msgs_arc_clone.lock().await = msgs;
                             outcome
                         });
+
+                        // Restore the saved agent/model/tool slice after the turn
+                        // captured its own copies.
+                        if let Some((agent_name, agent_definition, max_turns, tools)) =
+                            turn_restore.take()
+                        {
+                            base_query_config.agent_name = agent_name;
+                            base_query_config.agent_definition = agent_definition;
+                            base_query_config.max_turns = max_turns;
+                            tools_arc = tools;
+                        }
 
                         // Store the Arc so we can read messages after task completes
                         current_query = Some((handle, msgs_arc));
@@ -7111,8 +7169,8 @@ async fn run_interactive(
                         clawde_core::network_isolation_enabled(&cmd_ctx.config);
                     // The task-routing dialog (/routing edit) writes pins and
                     // flips the strategy directly into app.config; rebuild the
-                    // provider registry in place so it applies immediately
-                    // (no /refresh), mirroring the ConfigChangeMessage arm.
+                    // provider registry in place so it applies immediately,
+                    // mirroring the ConfigChangeMessage arm.
                     if app.take_routing_changed() {
                         match reload_provider_runtime_state(&cmd_ctx.config).await {
                             Ok(refreshed) => {
@@ -9561,6 +9619,30 @@ fn print_codex_usage() {
 // ---------------------------------------------------------------------------
 
 fn handle_accounts_command(args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("export") => {
+            handle_accounts_export(&args[1..]);
+            return;
+        }
+        Some("import") => {
+            handle_accounts_import(&args[1..]);
+            return;
+        }
+        Some("help") | Some("--help") | Some("-h") => {
+            println!(
+                "Usage: clawde accounts [--json]\n\
+                 \x20      clawde accounts export [--out <path>] [--encrypt]\n\
+                 \x20      clawde accounts import <bundle.json> [--overwrite] [--dry-run]\n\n\
+                 Export and import move stored Anthropic/Codex profiles between machines.\n\
+                 Import merges and never deletes; existing profiles are skipped unless\n\
+                 --overwrite is given. Encrypted exports use AES-256-GCM with a\n\
+                 PBKDF2-derived key from CLAWDE_ACCOUNTS_PASSPHRASE. The bundle contains\n\
+                 live credentials — keep it private and delete it after the move."
+            );
+            return;
+        }
+        _ => {}
+    }
     if args.iter().any(|a| a == "--json") {
         let registry = clawde_core::accounts::AccountRegistry::load();
         let json = serde_json::to_string_pretty(&registry).unwrap_or_else(|_| "{}".into());
@@ -9571,6 +9653,129 @@ fn handle_accounts_command(args: &[String]) {
     print_account_list(clawde_core::accounts::PROVIDER_ANTHROPIC, "Anthropic");
     println!();
     print_account_list(clawde_core::accounts::PROVIDER_CODEX, "Codex");
+}
+
+fn handle_accounts_export(args: &[String]) {
+    let mut out: Option<PathBuf> = None;
+    let mut encrypt = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--out" | "-o" => {
+                let Some(value) = iter.next() else {
+                    eprintln!("--out requires a path");
+                    std::process::exit(2);
+                };
+                out = Some(PathBuf::from(value));
+            }
+            "--encrypt" | "-e" => encrypt = true,
+            other => {
+                eprintln!("Unknown option: {}", other);
+                std::process::exit(2);
+            }
+        }
+    }
+    let passphrase = if encrypt {
+        match std::env::var("CLAWDE_ACCOUNTS_PASSPHRASE")
+            .ok()
+            .filter(|value| !value.is_empty())
+        {
+            Some(passphrase) => Some(passphrase),
+            None => {
+                eprintln!("--encrypt requires CLAWDE_ACCOUNTS_PASSPHRASE to be set");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    let out_path = out.unwrap_or_else(|| {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        dir.join(format!(
+            "clawde-accounts-{}.json",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S")
+        ))
+    });
+    match account_transfer::export_accounts(
+        &Settings::config_dir(),
+        &out_path,
+        passphrase.as_deref(),
+    ) {
+        Ok(summary) => {
+            println!(
+                "Exported {} account profile(s) and {} credential file(s) to {}{}.",
+                summary.profiles,
+                summary.files,
+                summary.path.display(),
+                if summary.encrypted {
+                    " (encrypted)"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "The file contains live credentials. Move it over a trusted channel and delete it afterwards."
+            );
+        }
+        Err(error) => {
+            eprintln!("Export failed: {error:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn handle_accounts_import(args: &[String]) {
+    let mut input: Option<PathBuf> = None;
+    let mut overwrite = false;
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--overwrite" | "-f" => overwrite = true,
+            "--dry-run" | "-n" => dry_run = true,
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option: {}", other);
+                std::process::exit(2);
+            }
+            path => {
+                if input.is_some() {
+                    eprintln!("Import takes exactly one bundle path");
+                    std::process::exit(2);
+                }
+                input = Some(PathBuf::from(path));
+            }
+        }
+    }
+    let Some(input) = input else {
+        eprintln!("Usage: clawde accounts import <bundle.json> [--overwrite] [--dry-run]");
+        std::process::exit(2);
+    };
+    let passphrase = std::env::var("CLAWDE_ACCOUNTS_PASSPHRASE")
+        .ok()
+        .filter(|value| !value.is_empty());
+    match account_transfer::import_accounts(
+        &Settings::config_dir(),
+        &input,
+        passphrase.as_deref(),
+        overwrite,
+        dry_run,
+    ) {
+        Ok(summary) => {
+            println!(
+                "{} {} profile(s), skipped {} existing profile(s), wrote {} file(s).",
+                if dry_run { "Would import" } else { "Imported" },
+                summary.profiles_imported,
+                summary.profiles_skipped,
+                summary.files_written
+            );
+            if dry_run {
+                println!("Dry run — no files changed.");
+            }
+        }
+        Err(error) => {
+            eprintln!("Import failed: {error:#}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn remove_account(provider: &str, display_name: &str, id: &str) -> ! {
@@ -10512,8 +10717,8 @@ mod bare_mode_tests {
     fn restricted_agent_modes_exclude_bash() {
         let config = Config::default();
         let full = build_tools_with_mcp(None, &config, false);
-        let plan = filter_tools_for_agent(full.clone(), "read-only", &config, None, false);
-        let explore = filter_tools_for_agent(full, "search-only", &config, None, false);
+        let plan = filter_tools_for_agent(full.clone(), "read-only", &[], &config, None, false);
+        let explore = filter_tools_for_agent(full, "search-only", &[], &config, None, false);
 
         assert!(!plan.iter().any(|tool| tool.name() == "Bash"));
         assert!(!plan

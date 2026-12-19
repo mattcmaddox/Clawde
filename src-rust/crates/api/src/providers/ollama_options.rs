@@ -85,19 +85,34 @@ pub const OLLAMA_TOP_P_PRESETS: &[(&str, f64)] = &[
     ("1.0 (off)", 1.0),
 ];
 
+/// Top-k presets. `0` disables the cutoff in Ollama.
+pub const OLLAMA_TOP_K_PRESETS: &[(&str, i64)] = &[
+    ("0 (off)", 0),
+    ("20", 20),
+    ("40", 40),
+    ("64", 64),
+    ("100", 100),
+    ("200", 200),
+];
+
 /// Canonical Ollama option keys persisted under
 /// `provider_configs["ollama"].options` (and mirrored to the top-level
-/// `providers` map by the settings layer).
+/// `providers` map by the settings layer). Order is the display order in
+/// `/ollama` and `/ollama options`.
 pub const OLLAMA_OPTION_KEYS: &[&str] = &[
     "num_ctx",
     "num_predict",
     "keep_alive",
     "temperature",
     "top_p",
+    "top_k",
     "seed",
     "stop",
     "repeat_penalty",
     "repeat_last_n",
+    "num_keep",
+    "presence_penalty",
+    "frequency_penalty",
     "min_p",
     "typical_p",
     "tfs_z",
@@ -105,6 +120,127 @@ pub const OLLAMA_OPTION_KEYS: &[&str] = &[
     "mirostat_tau",
     "mirostat_eta",
 ];
+
+/// Value shape for one canonical Ollama option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OllamaOptionKind {
+    TokenCount,
+    KeepAlive,
+    Float,
+    Integer,
+    Stop,
+}
+
+/// One canonical Ollama option with its human description and value shape.
+pub struct OllamaOptionSpec {
+    pub key: &'static str,
+    pub description: &'static str,
+    pub kind: OllamaOptionKind,
+}
+
+/// The complete schema of user-editable Ollama request and residency options.
+pub const OLLAMA_OPTION_SPECS: &[OllamaOptionSpec] = &[
+    OllamaOptionSpec {
+        key: "num_ctx",
+        description: "Context window in tokens (options.num_ctx).",
+        kind: OllamaOptionKind::TokenCount,
+    },
+    OllamaOptionSpec {
+        key: "num_predict",
+        description: "Maximum output tokens per reply.",
+        kind: OllamaOptionKind::TokenCount,
+    },
+    OllamaOptionSpec {
+        key: "keep_alive",
+        description: "How long Ollama keeps the model loaded.",
+        kind: OllamaOptionKind::KeepAlive,
+    },
+    OllamaOptionSpec {
+        key: "temperature",
+        description: "Sampling temperature (0 = deterministic).",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "top_p",
+        description: "Nucleus sampling probability cutoff (0-1).",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "top_k",
+        description: "Keep only the top K token candidates (0 = off).",
+        kind: OllamaOptionKind::Integer,
+    },
+    OllamaOptionSpec {
+        key: "seed",
+        description: "Random seed for reproducible output.",
+        kind: OllamaOptionKind::Integer,
+    },
+    OllamaOptionSpec {
+        key: "stop",
+        description: "Stop sequences, separated by commas.",
+        kind: OllamaOptionKind::Stop,
+    },
+    OllamaOptionSpec {
+        key: "repeat_penalty",
+        description: "Penalty applied to repeated tokens.",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "repeat_last_n",
+        description: "Recent-token window for repeat_penalty (-1 = context).",
+        kind: OllamaOptionKind::Integer,
+    },
+    OllamaOptionSpec {
+        key: "num_keep",
+        description: "Initial prompt tokens kept in the KV cache.",
+        kind: OllamaOptionKind::Integer,
+    },
+    OllamaOptionSpec {
+        key: "presence_penalty",
+        description: "Penalty for tokens that already appeared.",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "frequency_penalty",
+        description: "Penalty scaled by token frequency.",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "min_p",
+        description: "Minimum probability relative to the top token (0-1).",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "typical_p",
+        description: "Typical-sampling cumulative probability (0-1).",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "tfs_z",
+        description: "Tail-free sampling z value (1 = off).",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "mirostat",
+        description: "Mirostat sampling mode (0 off, 1, 2).",
+        kind: OllamaOptionKind::Integer,
+    },
+    OllamaOptionSpec {
+        key: "mirostat_tau",
+        description: "Mirostat target entropy.",
+        kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "mirostat_eta",
+        description: "Mirostat learning rate.",
+        kind: OllamaOptionKind::Float,
+    },
+];
+
+/// Look up an option spec by key.
+pub fn option_spec(key: &str) -> Option<&'static OllamaOptionSpec> {
+    OLLAMA_OPTION_SPECS.iter().find(|spec| spec.key == key)
+}
 
 // ---------------------------------------------------------------------------
 // Preset conversion helpers (display string <-> raw value)
@@ -262,13 +398,96 @@ pub fn label_to_top_p(label: &str) -> Option<f64> {
 // Canonical value normalization (settings raw value <-> canonical JSON)
 // ---------------------------------------------------------------------------
 
-/// Normalize one persisted value for the common options into its canonical
-/// JSON shape: numbers over numeric strings, keep_alive duration strings
-/// resolved to seconds, zero token counts treated as unset. Returns `None`
-/// for unset-shaped (null/empty) or unrepresentable values so callers can
-/// omit the key entirely instead of persisting a value that renders as
-/// "unset".
-pub fn normalize_common_option(key: &str, value: &Value) -> Option<Value> {
+/// Preset labels and canonical values for one option, in display order.
+/// Empty means the option has presets disabled and must be typed with Enter.
+pub fn option_presets(key: &str) -> Vec<(String, Value)> {
+    match key {
+        "num_ctx" => OLLAMA_CTX_PRESETS
+            .iter()
+            .map(|(label, value)| ((*label).to_string(), json!(value)))
+            .collect(),
+        "num_predict" => OLLAMA_PREDICT_PRESETS
+            .iter()
+            .map(|(label, value)| ((*label).to_string(), json!(value)))
+            .collect(),
+        "keep_alive" => OLLAMA_KEEP_ALIVE_PRESETS
+            .iter()
+            .map(|(label, value)| ((*label).to_string(), json!(value)))
+            .collect(),
+        "temperature" => OLLAMA_TEMPERATURE_PRESETS
+            .iter()
+            .map(|(label, value)| ((*label).to_string(), json!(value)))
+            .collect(),
+        "top_p" => OLLAMA_TOP_P_PRESETS
+            .iter()
+            .map(|(label, value)| ((*label).to_string(), json!(value)))
+            .collect(),
+        "top_k" => OLLAMA_TOP_K_PRESETS
+            .iter()
+            .map(|(label, value)| ((*label).to_string(), json!(value)))
+            .collect(),
+        "repeat_penalty" => vec![
+            ("0.8".to_string(), json!(0.8)),
+            ("1.0 (off)".to_string(), json!(1.0)),
+            ("1.1".to_string(), json!(1.1)),
+            ("1.2".to_string(), json!(1.2)),
+        ],
+        "repeat_last_n" => vec![
+            ("64".to_string(), json!(64)),
+            ("128".to_string(), json!(128)),
+            ("512".to_string(), json!(512)),
+            ("2048".to_string(), json!(2048)),
+        ],
+        "num_keep" => vec![
+            ("0".to_string(), json!(0)),
+            ("24".to_string(), json!(24)),
+            ("64".to_string(), json!(64)),
+        ],
+        "presence_penalty" | "frequency_penalty" => vec![
+            ("0 (off)".to_string(), json!(0.0)),
+            ("0.5".to_string(), json!(0.5)),
+            ("1.0".to_string(), json!(1.0)),
+        ],
+        "min_p" => vec![
+            ("0 (off)".to_string(), json!(0.0)),
+            ("0.05".to_string(), json!(0.05)),
+            ("0.1".to_string(), json!(0.1)),
+        ],
+        "typical_p" => vec![
+            ("0.9".to_string(), json!(0.9)),
+            ("0.95".to_string(), json!(0.95)),
+            ("1.0 (off)".to_string(), json!(1.0)),
+        ],
+        "tfs_z" => vec![
+            ("0 (off)".to_string(), json!(0.0)),
+            ("0.9".to_string(), json!(0.9)),
+            ("1.0".to_string(), json!(1.0)),
+        ],
+        "mirostat" => vec![
+            ("0 (off)".to_string(), json!(0)),
+            ("1".to_string(), json!(1)),
+            ("2".to_string(), json!(2)),
+        ],
+        "mirostat_tau" => vec![
+            ("3.0".to_string(), json!(3.0)),
+            ("5.0".to_string(), json!(5.0)),
+            ("10.0".to_string(), json!(10.0)),
+        ],
+        "mirostat_eta" => vec![
+            ("0.05".to_string(), json!(0.05)),
+            ("0.1".to_string(), json!(0.1)),
+            ("0.2".to_string(), json!(0.2)),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Normalize one persisted value into its canonical JSON shape. Numbers win
+/// over numeric strings, keep_alive duration strings resolve to seconds,
+/// zero token counts mean unset, and stop strings normalize to arrays.
+/// Returns `None` for unset-shaped (null/empty) or invalid values so callers
+/// omit the key instead of persisting a value that renders as unset.
+pub fn normalize_option_value(key: &str, value: &Value) -> Option<Value> {
     if value.is_null() {
         return None;
     }
@@ -276,6 +495,9 @@ pub fn normalize_common_option(key: &str, value: &Value) -> Option<Value> {
         if s.trim().is_empty() {
             return None;
         }
+    }
+    if option_spec(key).is_none() {
+        return Some(value.clone());
     }
     match key {
         "num_ctx" | "num_predict" => {
@@ -291,34 +513,238 @@ pub fn normalize_common_option(key: &str, value: &Value) -> Option<Value> {
             (n > 0).then_some(json!(n))
         }
         "keep_alive" => keep_alive_value_to_secs(value).map(|n| json!(n)),
-        "temperature" | "top_p" => {
-            let t = value
+        "top_k" | "seed" | "repeat_last_n" | "num_keep" | "mirostat" => {
+            let n = value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))?;
+            let valid = match key {
+                "top_k" | "seed" | "num_keep" => n >= 0,
+                "repeat_last_n" => n >= -1,
+                "mirostat" => (0..=2).contains(&n),
+                _ => false,
+            };
+            valid.then_some(json!(n))
+        }
+        "stop" => match normalize_stop(value) {
+            Ok(Value::Array(items)) if !items.is_empty() => Some(Value::Array(items)),
+            _ => None,
+        },
+        _ => {
+            let n = value
                 .as_f64()
                 .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
-            Some(json!(t))
+            if !n.is_finite() {
+                return None;
+            }
+            let valid = match key {
+                "temperature" => n >= 0.0,
+                "top_p" | "min_p" | "typical_p" => (0.0..=1.0).contains(&n),
+                "tfs_z" => (0.0..=1.0).contains(&n),
+                "repeat_penalty" | "presence_penalty" | "frequency_penalty" => n >= 0.0,
+                "mirostat_tau" | "mirostat_eta" => n > 0.0,
+                _ => true,
+            };
+            valid.then_some(json!(n))
         }
-        _ => Some(value.clone()),
     }
 }
 
-/// Display label for one canonical raw common-option value. Callers
-/// representing "unset" use an absent raw value, never an empty string;
-/// this helper is only invoked for values that are actually set.
-pub fn common_option_label(key: &str, value: &Value) -> String {
+/// Backward-compatible alias for the original common-option normalizer.
+pub fn normalize_common_option(key: &str, value: &Value) -> Option<Value> {
+    normalize_option_value(key, value)
+}
+
+/// Display label for one canonical raw option value. Callers representing
+/// unset use an absent raw value, never an empty string; this helper is only
+/// invoked for values that are actually set.
+pub fn format_option_value(key: &str, value: &Value) -> String {
+    let normalized = normalize_option_value(key, value).unwrap_or_else(|| value.clone());
     match key {
-        "num_ctx" => num_ctx_to_label(value.as_u64().unwrap_or(0)),
-        "num_predict" => num_predict_to_label(value.as_u64().unwrap_or(0)),
-        "keep_alive" => keep_alive_to_label(value.as_i64().unwrap_or(-1)),
-        "temperature" => value
+        "num_ctx" => num_ctx_to_label(normalized.as_u64().unwrap_or(0)),
+        "num_predict" => num_predict_to_label(normalized.as_u64().unwrap_or(0)),
+        "keep_alive" => keep_alive_to_label(normalized.as_i64().unwrap_or(-1)),
+        "temperature" => normalized
             .as_f64()
             .map(temperature_to_label)
-            .unwrap_or_else(|| value.to_string()),
-        "top_p" => value
+            .unwrap_or_else(|| normalized.to_string()),
+        "top_p" => normalized
             .as_f64()
             .map(top_p_to_label)
-            .unwrap_or_else(|| value.to_string()),
-        _ => value.to_string(),
+            .unwrap_or_else(|| normalized.to_string()),
+        _ => {
+            if let Some((label, _)) = option_presets(key)
+                .into_iter()
+                .find(|(_, preset)| values_equal(preset, &normalized))
+            {
+                return label;
+            }
+            match key {
+                "stop" => match normalize_stop(&normalized) {
+                    Ok(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => normalized.to_string(),
+                },
+                _ => normalized.to_string(),
+            }
+        }
     }
+}
+
+/// Backward-compatible alias for the common-option display helper.
+pub fn common_option_label(key: &str, value: &Value) -> String {
+    format_option_value(key, value)
+}
+
+/// Compare two canonical JSON values by numeric value (so `1` and `1.0`
+/// match when a preset stores `1.0`).
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x - y).abs() < 1e-9,
+        _ => a == b,
+    }
+}
+
+/// Parse one user-entered option value (dialog text field or `/ollama set`).
+/// Returns `Ok(None)` for an empty input (unset), `Ok(Some(value))` for a
+/// canonical persisted value, or `Err(message)` for invalid input.
+pub fn parse_option_input(key: &str, input: &str) -> Result<Option<Value>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if option_spec(key).is_none() {
+        return Err(format!("Unknown Ollama option '{key}'"));
+    }
+    // Preset labels win before raw parsing so labels such as "0.2 (precise)"
+    // or "unload after request" map to their canonical values.
+    if let Some((_, value)) = option_presets(key)
+        .into_iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(Some(value));
+    }
+    let bare = trimmed.strip_suffix(" (custom)").unwrap_or(trimmed);
+    let value = match key {
+        "num_ctx" => {
+            let n = label_to_num_ctx(bare).filter(|n| *n > 0).ok_or_else(|| {
+                "num_ctx must be a positive integer (or a K value like 32K)".to_string()
+            })?;
+            json!(n)
+        }
+        "num_predict" => {
+            let n = label_to_num_predict(bare)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    "num_predict must be a positive integer (or a K value like 2K)".to_string()
+                })?;
+            json!(n)
+        }
+        "keep_alive" => {
+            let n = label_to_keep_alive(bare).ok_or_else(|| {
+                "keep_alive must be seconds or a duration like 5m, 1h, or -1".to_string()
+            })?;
+            json!(n)
+        }
+        "stop" => {
+            if bare.starts_with('[') {
+                let parsed: Value = serde_json::from_str(bare).map_err(|_| {
+                    "stop must be a JSON string array or comma-separated text".to_string()
+                })?;
+                let normalized = normalize_stop(&parsed)?;
+                if normalized.as_array().is_none_or(Vec::is_empty) {
+                    return Err("stop must contain at least one sequence".to_string());
+                }
+                normalized
+            } else {
+                let items: Vec<Value> = bare
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(|item| Value::String(item.to_string()))
+                    .collect();
+                if items.is_empty() {
+                    return Err("stop must contain at least one sequence".to_string());
+                }
+                Value::Array(items)
+            }
+        }
+        "top_k" => {
+            let n = bare
+                .parse::<i64>()
+                .map_err(|_| "top_k must be an integer >= 0".to_string())?;
+            if n < 0 {
+                return Err("top_k must be >= 0".to_string());
+            }
+            json!(n)
+        }
+        "seed" => {
+            let n = bare
+                .parse::<i64>()
+                .map_err(|_| "seed must be an integer >= 0".to_string())?;
+            if n < 0 {
+                return Err("seed must be >= 0".to_string());
+            }
+            json!(n)
+        }
+        "repeat_last_n" => {
+            let n = bare
+                .parse::<i64>()
+                .map_err(|_| "repeat_last_n must be an integer >= -1".to_string())?;
+            if n < -1 {
+                return Err("repeat_last_n must be >= -1".to_string());
+            }
+            json!(n)
+        }
+        "num_keep" => {
+            let n = bare
+                .parse::<i64>()
+                .map_err(|_| "num_keep must be an integer >= 0".to_string())?;
+            if n < 0 {
+                return Err("num_keep must be >= 0".to_string());
+            }
+            json!(n)
+        }
+        "mirostat" => {
+            let n = bare
+                .parse::<i64>()
+                .map_err(|_| "mirostat must be 0, 1, or 2".to_string())?;
+            if !(0..=2).contains(&n) {
+                return Err("mirostat must be 0, 1, or 2".to_string());
+            }
+            json!(n)
+        }
+        _ => {
+            let n = bare
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("{key} must be a number"))?;
+            let valid = match key {
+                "temperature" => n >= 0.0,
+                "top_p" | "min_p" | "typical_p" => (0.0..=1.0).contains(&n),
+                "tfs_z" => (0.0..=1.0).contains(&n),
+                "repeat_penalty" | "presence_penalty" | "frequency_penalty" => n >= 0.0,
+                "mirostat_tau" | "mirostat_eta" => n > 0.0,
+                _ => true,
+            };
+            if !valid {
+                let range = match key {
+                    "temperature" => ">= 0",
+                    "top_p" | "min_p" | "typical_p" => "between 0 and 1",
+                    "tfs_z" => "between 0 and 1",
+                    "repeat_penalty" | "presence_penalty" | "frequency_penalty" => ">= 0",
+                    "mirostat_tau" | "mirostat_eta" => "> 0",
+                    _ => "a finite number",
+                };
+                return Err(format!("{key} must be {range}"));
+            }
+            json!(n)
+        }
+    };
+    Ok(Some(value))
 }
 
 // ---------------------------------------------------------------------------
@@ -339,18 +765,63 @@ pub fn canonical_options(
     if let Some(top) = settings.providers.get("ollama") {
         for key in OLLAMA_OPTION_KEYS {
             if let Some(value) = top.options.get(*key) {
-                merged.insert((*key).to_string(), value.clone());
+                if let Some(canonical) = normalize_option_value(key, value) {
+                    merged.insert((*key).to_string(), canonical);
+                }
             }
         }
     }
     if let Some(embedded) = settings.config.provider_configs.get("ollama") {
         for key in OLLAMA_OPTION_KEYS {
             if let Some(value) = embedded.options.get(*key) {
-                merged.insert((*key).to_string(), value.clone());
+                if let Some(canonical) = normalize_option_value(key, value) {
+                    merged.insert((*key).to_string(), canonical);
+                }
             }
         }
     }
     merged
+}
+
+/// Persist the canonical option map to BOTH settings locations so the
+/// effective-config merge can never revive a stale top-level value after a
+/// nested key is cleared. Non-option keys (`mode`, `default_host`, `model`,
+/// `auto_unload`, …) in the provider option maps are left untouched.
+pub fn persist_options(
+    settings: &mut clawde_core::config::Settings,
+    options: &serde_json::Map<String, Value>,
+) {
+    let apply = |target: &mut std::collections::HashMap<String, Value>| {
+        for key in OLLAMA_OPTION_KEYS {
+            match options.get(*key) {
+                Some(value) => {
+                    target.insert((*key).to_string(), value.clone());
+                }
+                None => {
+                    target.remove(*key);
+                }
+            }
+        }
+    };
+    apply(
+        &mut settings
+            .config
+            .provider_configs
+            .entry("ollama".to_string())
+            .or_default()
+            .options,
+    );
+    if let Some(provider) = settings.providers.get_mut("ollama") {
+        apply(&mut provider.options);
+    }
+}
+
+/// Effective configured context window from an Ollama option map.
+pub fn options_num_ctx(options: &serde_json::Map<String, Value>) -> Option<u64> {
+    options
+        .get("num_ctx")
+        .and_then(|value| normalize_option_value("num_ctx", value))
+        .and_then(|value| value.as_u64())
 }
 
 /// Build the native-transport options payload for a dispatch from the
@@ -381,26 +852,14 @@ pub fn native_options_value(options: &serde_json::Map<String, Value>) -> Value {
         // Zero means "Ollama/model default" for the token-count options (the
         // UI preset tables map 0 to unset); other keys treat 0 as a real
         // value (keep_alive 0 = unload after request, temperature 0 = greedy).
-        // Common keys also canonicalize here (numeric strings over strings,
-        // keep_alive durations to seconds) so hand-edited settings values
-        // reach the wire in Ollama's expected shape.
-        if COMMON_OPTION_KEYS.contains(key) {
-            let Some(canonical) = normalize_common_option(key, value) else {
-                continue;
-            };
-            obj.insert((*key).to_string(), canonical);
+        // Every canonical key canonicalizes here (numeric strings over
+        // strings, keep_alive durations to seconds, stop strings to arrays)
+        // so hand-edited settings values reach the wire in Ollama's expected
+        // shape.
+        let Some(canonical) = normalize_option_value(key, value) else {
             continue;
-        }
-        if *key == "stop" {
-            match normalize_stop(value) {
-                Ok(normalized) if !normalized.is_null() => {
-                    obj.insert((*key).to_string(), normalized);
-                }
-                _ => {}
-            }
-        } else {
-            obj.insert((*key).to_string(), value.clone());
-        }
+        };
+        obj.insert((*key).to_string(), canonical);
     }
     if obj.is_empty() {
         Value::Null
@@ -423,23 +882,7 @@ pub fn effective_preview(options: &serde_json::Map<String, Value>) -> Vec<(Strin
         if value.is_null() || (value.is_string() && value.as_str().unwrap_or_default().is_empty()) {
             continue;
         }
-        let display = match *key {
-            "num_ctx" => num_ctx_to_label(value.as_u64().unwrap_or(0)),
-            "num_predict" => num_predict_to_label(value.as_u64().unwrap_or(0)),
-            "keep_alive" => keep_alive_to_label(value.as_i64().unwrap_or(-1)),
-            "temperature" => value
-                .as_f64()
-                .map(temperature_to_label)
-                .unwrap_or_else(|| value.to_string()),
-            "top_p" => value
-                .as_f64()
-                .map(top_p_to_label)
-                .unwrap_or_else(|| value.to_string()),
-            _ => match value.as_str() {
-                Some(s) => s.to_string(),
-                None => value.to_string(),
-            },
-        };
+        let display = format_option_value(key, value);
         let status = if *key == "keep_alive" {
             "applied (unload timer)"
         } else {
@@ -676,5 +1119,80 @@ mod tests {
         );
         assert!(normalize_stop(&json!([1])).is_err());
         assert!(normalize_stop(&Value::Null).unwrap().is_null());
+    }
+
+    #[test]
+    fn specs_match_canonical_keys_and_parse_round_trip() {
+        let spec_keys: Vec<&str> = OLLAMA_OPTION_SPECS.iter().map(|spec| spec.key).collect();
+        assert_eq!(spec_keys, OLLAMA_OPTION_KEYS);
+
+        for (key, input, expected) in [
+            ("num_ctx", "32K", json!(32_768)),
+            ("num_predict", "2048", json!(2048)),
+            ("keep_alive", "5m", json!(300)),
+            ("temperature", "0.2", json!(0.2)),
+            ("top_p", "0.95", json!(0.95)),
+            ("top_k", "20", json!(20)),
+            ("seed", "42", json!(42)),
+            ("stop", "END, STOP", json!(["END", "STOP"])),
+            ("repeat_penalty", "1.1", json!(1.1)),
+            ("repeat_last_n", "-1", json!(-1)),
+            ("num_keep", "24", json!(24)),
+            ("presence_penalty", "0.5", json!(0.5)),
+            ("frequency_penalty", "0.0", json!(0.0)),
+            ("min_p", "0.05", json!(0.05)),
+            ("typical_p", "0.9", json!(0.9)),
+            ("tfs_z", "1.0", json!(1.0)),
+            ("mirostat", "2", json!(2)),
+            ("mirostat_tau", "5.0", json!(5.0)),
+            ("mirostat_eta", "0.1", json!(0.1)),
+        ] {
+            let parsed = parse_option_input(key, input).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(parsed, Some(expected), "{key}");
+            let display = format_option_value(key, parsed.as_ref().unwrap());
+            let reparsed = parse_option_input(key, &display)
+                .unwrap_or_else(|e| panic!("{key} display {display}: {e}"));
+            assert_eq!(reparsed, parsed, "{key} display round-trip");
+        }
+        assert!(parse_option_input("top_p", "1.5").is_err());
+        assert!(parse_option_input("unknown", "1").is_err());
+        assert_eq!(parse_option_input("num_ctx", "").unwrap(), None);
+    }
+
+    #[test]
+    fn native_options_carries_advanced_keys() {
+        let options = json!({
+            "top_k": "20",
+            "presence_penalty": 0.5,
+            "repeat_last_n": "128"
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        assert_eq!(
+            native_options_value(&options),
+            json!({"top_k": 20, "presence_penalty": 0.5, "repeat_last_n": 128})
+        );
+    }
+
+    #[test]
+    fn persist_options_clears_stale_top_level_keys() {
+        let mut settings = clawde_core::config::Settings::default();
+        settings
+            .providers
+            .entry("ollama".to_string())
+            .or_default()
+            .options
+            .insert("num_ctx".to_string(), json!(4096));
+        let mut options = serde_json::Map::new();
+        options.insert("top_k".to_string(), json!(20));
+        persist_options(&mut settings, &options);
+        let nested = &settings.config.provider_configs["ollama"].options;
+        assert_eq!(nested.get("top_k"), Some(&json!(20)));
+        assert!(!nested.contains_key("num_ctx"));
+        let top = &settings.providers["ollama"].options;
+        assert_eq!(top.get("top_k"), Some(&json!(20)));
+        assert!(!top.contains_key("num_ctx"));
+        assert!(!nested.contains_key("num_ctx"));
     }
 }

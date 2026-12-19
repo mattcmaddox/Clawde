@@ -22,7 +22,7 @@ fn apply_ollama_mode_command(
         Err(error) => {
             return CommandResult::Error(format!(
                 "Failed to load settings before changing Ollama mode: {error}"
-            ))
+            ));
         }
     };
     settings.set_ollama_mode(mode);
@@ -294,7 +294,7 @@ impl SlashCommand for FastCommand {
                 return CommandResult::Error(format!(
                     "Unknown argument '{}'. Use: /fast [on|off]",
                     other
-                ))
+                ));
             }
         };
 
@@ -394,6 +394,105 @@ impl SlashCommand for ColorSetCommand {
 
 // ---- /ollama --------------------------------------------------------------
 
+/// Show every canonical Ollama option with its current override or default,
+/// plus the connection/mode/context summary that those options feed into.
+fn ollama_options_report(ctx: &CommandContext) -> String {
+    use clawde_api::providers::ollama_options as oo;
+
+    let mut options = Settings::load_sync()
+        .map(|settings| oo::canonical_options(&settings))
+        .unwrap_or_default();
+    if let Some(provider) = ctx.config.provider_configs.get("ollama") {
+        for key in oo::OLLAMA_OPTION_KEYS {
+            if let Some(value) = provider
+                .options
+                .get(*key)
+                .and_then(|value| oo::normalize_option_value(key, value))
+            {
+                options.insert((*key).to_string(), value);
+            }
+        }
+    }
+
+    let model = ctx.config.effective_model().to_string();
+    let host = ctx
+        .config
+        .resolve_provider_api_base("ollama")
+        .and_then(|base| clawde_core::config::normalize_ollama_host(&base))
+        .unwrap_or_else(|| "(not configured)".to_string());
+    let mode = match ctx.config.resolve_ollama_mode() {
+        clawde_core::OllamaMode::Online => "Online (network tools allowed)",
+        clawde_core::OllamaMode::Isolated => "Isolated (network tools blocked)",
+    };
+    let registry = clawde_api::ModelRegistry::new();
+    let context_window = clawde_query::compact::resolve_context_window_for_config(
+        Some(&registry),
+        &ctx.config,
+        "ollama",
+        &model,
+    );
+    let context_source = if oo::options_num_ctx(&options).is_some() {
+        "from Clawde num_ctx override"
+    } else {
+        "Ollama/model default"
+    };
+
+    let mut out = String::from("Ollama settings\n");
+    out.push_str(&format!(
+        "  provider: {}\n",
+        ctx.config.selected_provider_id()
+    ));
+    out.push_str(&format!("  model: {model}\n"));
+    out.push_str(&format!("  host: {host}\n"));
+    out.push_str(&format!("  mode: {mode}\n"));
+    out.push_str(&format!(
+        "  context window: {context_window} tokens ({context_source})\n\n"
+    ));
+    out.push_str("Options (Clawde override wins over Ollama/model default):\n");
+    for spec in oo::OLLAMA_OPTION_SPECS {
+        let (value, source) = match options.get(spec.key) {
+            Some(value) => (oo::format_option_value(spec.key, value), "Clawde override"),
+            None => ("Ollama/model default".to_string(), "default"),
+        };
+        out.push_str(&format!("  {:<18} {:<20} {}\n", spec.key, value, source));
+    }
+    out.push_str("\nEdit: /ollama set <option> <value> · /ollama unset <option> · /ollama (opens the editor)\n");
+    out.push_str("Examples: /ollama set num_ctx 32K · /ollama set temperature 0.2 · /ollama set top_k 20 · /ollama unset top_k");
+    out
+}
+
+/// Persist one option change to both canonical settings locations, mirror it
+/// into the live session config, and return the updated config so the caller
+/// can emit a `ConfigChangeMessage`.
+fn persist_ollama_option_command(
+    ctx: &mut CommandContext,
+    key: &str,
+    value: Option<serde_json::Value>,
+) -> Result<Config, String> {
+    use clawde_api::providers::ollama_options as oo;
+    let mut settings =
+        Settings::load_sync().map_err(|error| format!("Failed to load settings: {error}"))?;
+    let mut map = oo::canonical_options(&settings);
+    match value {
+        Some(value) => {
+            map.insert(key.to_string(), value);
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+    oo::persist_options(&mut settings, &map);
+    settings
+        .save_sync()
+        .map_err(|error| format!("Failed to save Ollama option: {error}"))?;
+    if let Some(saved) = settings.config.provider_configs.get("ollama") {
+        ctx.config
+            .provider_configs
+            .insert("ollama".to_string(), saved.clone());
+    }
+    Ok(ctx.config.clone())
+}
+
 #[async_trait]
 impl SlashCommand for OllamaModeCommand {
     fn name(&self) -> &str {
@@ -412,6 +511,21 @@ impl SlashCommand for OllamaModeCommand {
             ArgCompletion {
                 value: "status".into(),
                 description: "Show loaded models and reported VRAM usage".into(),
+                available: true,
+            },
+            ArgCompletion {
+                value: "options".into(),
+                description: "Show every Ollama option and its effective value".into(),
+                available: true,
+            },
+            ArgCompletion {
+                value: "set".into(),
+                description: "Set an Ollama option: /ollama set <option> <value>".into(),
+                available: true,
+            },
+            ArgCompletion {
+                value: "unset".into(),
+                description: "Clear an Ollama override: /ollama unset <option>".into(),
                 available: true,
             },
             ArgCompletion {
@@ -478,19 +592,87 @@ impl SlashCommand for OllamaModeCommand {
             };
         }
 
+        if arg.eq_ignore_ascii_case("options") {
+            return CommandResult::Message(ollama_options_report(ctx));
+        }
+
+        let lower = arg.to_ascii_lowercase();
+        if lower == "set" || lower.starts_with("set ") {
+            use clawde_api::providers::ollama_options as oo;
+            let rest = arg[3..].trim();
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let key = parts.next().unwrap_or("").trim();
+            let value = parts.next().unwrap_or("").trim();
+            if key.is_empty() || value.is_empty() {
+                return CommandResult::Error(
+                    "Usage: /ollama set <option> <value> (for example: /ollama set num_ctx 32K). Use /ollama options to list options.".to_string(),
+                );
+            }
+            let parsed = match oo::parse_option_input(key, value) {
+                Ok(Some(value)) => value,
+                Ok(None) => {
+                    return CommandResult::Error(
+                        "A value is required. Use /ollama unset <option> to clear an override."
+                            .to_string(),
+                    );
+                }
+                Err(error) => return CommandResult::Error(error),
+            };
+            let display = oo::format_option_value(key, &parsed);
+            return match persist_ollama_option_command(ctx, key, Some(parsed)) {
+                Ok(config) => CommandResult::ConfigChangeMessage(
+                    config,
+                    format!("Ollama option {key} set to {display} (Clawde override)."),
+                ),
+                Err(error) => CommandResult::Error(error),
+            };
+        }
+        if lower == "unset" || lower.starts_with("unset ") {
+            use clawde_api::providers::ollama_options as oo;
+            let key = arg[5..].trim();
+            if key.is_empty() || key.split_whitespace().count() != 1 {
+                return CommandResult::Error("Usage: /ollama unset <option>".to_string());
+            }
+            if oo::option_spec(key).is_none() {
+                return CommandResult::Error(format!(
+                    "Unknown Ollama option '{key}'. Use /ollama options to list options."
+                ));
+            }
+            let present = Settings::load_sync()
+                .map(|settings| oo::canonical_options(&settings).contains_key(key))
+                .unwrap_or(false)
+                || ctx
+                    .config
+                    .provider_configs
+                    .get("ollama")
+                    .is_some_and(|provider| provider.options.contains_key(key));
+            if !present {
+                return CommandResult::Message(format!(
+                    "Ollama option {key} is already at the Ollama/model default."
+                ));
+            }
+            return match persist_ollama_option_command(ctx, key, None) {
+                Ok(config) => CommandResult::ConfigChangeMessage(
+                    config,
+                    format!("Ollama option {key} unset (Ollama/model default)."),
+                ),
+                Err(error) => CommandResult::Error(error),
+            };
+        }
+
         if arg.eq_ignore_ascii_case("config") || arg.is_empty() {
             return CommandResult::Message(
-                "Open the Ollama configuration screen with /ollama to set the remote host, select an installed model, and tune context, keep-alive, and output limits.".to_string(),
+                "Open the Ollama configuration screen with /ollama to set the remote host, select an installed model, and tune every request option. In headless mode use /ollama options, /ollama set <option> <value>, and /ollama unset <option>.".to_string(),
             );
         }
 
-        match arg.to_ascii_lowercase().as_str() {
+        match lower.as_str() {
             "online" => apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Online),
             "isolated" | "offline" => {
                 apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Isolated)
             }
             _ => CommandResult::Message(
-                "Usage: /ollama [config|status|online|isolated|offline]. Online permits network tools; isolated/offline blocks them immediately. The TUI configuration screen is the centralized place for Ollama host, installed-model selection, and inference options.".to_string(),
+                "Usage: /ollama [config|status|options|set <option> <value>|unset <option>|online|isolated|offline]. Online permits network tools; isolated/offline blocks them immediately. The TUI configuration screen shows every Ollama option with its source and lets you edit them.".to_string(),
             ),
         }
     }
@@ -574,5 +756,92 @@ mod tests {
             .and_then(|c| c.options.get("mode"))
             .is_none());
         clawde_core::set_ollama_network_blocked(was_blocked);
+    }
+
+    #[tokio::test]
+    async fn ollama_options_commands_report_set_and_unset() {
+        let _home = crate::keys::tests::TestHome::new();
+        let mut ctx = test_ctx();
+
+        // Seed a stale top-level value to prove set/unset keep both settings
+        // locations in sync and cannot revive old values.
+        let mut settings = Settings::load_sync().expect("settings load");
+        settings
+            .providers
+            .entry("ollama".to_string())
+            .or_default()
+            .options
+            .insert("num_ctx".to_string(), serde_json::json!(4096));
+        settings.save_sync().expect("settings save");
+
+        let report = OllamaModeCommand.execute("options", &mut ctx).await;
+        let CommandResult::Message(report) = report else {
+            panic!("expected options report, got {report:?}");
+        };
+        assert!(report.contains("Ollama settings"));
+        assert!(report.contains("num_ctx"));
+        assert!(report.contains("top_k"));
+        assert!(report.contains("Ollama/model default"));
+        assert!(report.contains("/ollama set"));
+
+        let result = OllamaModeCommand.execute("set num_ctx 32K", &mut ctx).await;
+        let CommandResult::ConfigChangeMessage(cfg, message) = result else {
+            panic!("expected config change, got {result:?}");
+        };
+        assert!(message.contains("num_ctx") && message.contains("32K"));
+        assert_eq!(
+            cfg.provider_configs["ollama"]
+                .options
+                .get("num_ctx")
+                .and_then(|v| v.as_u64()),
+            Some(32_768)
+        );
+        let settings = Settings::load_sync().expect("settings load");
+        assert_eq!(
+            settings.providers["ollama"]
+                .options
+                .get("num_ctx")
+                .and_then(|v| v.as_u64()),
+            Some(32_768)
+        );
+
+        let result = OllamaModeCommand.execute("set top_k 20", &mut ctx).await;
+        assert!(matches!(result, CommandResult::ConfigChangeMessage(..)));
+        assert_eq!(
+            ctx.config.provider_configs["ollama"]
+                .options
+                .get("top_k")
+                .and_then(|v| v.as_u64()),
+            Some(20)
+        );
+
+        let report = OllamaModeCommand.execute("options", &mut ctx).await;
+        let CommandResult::Message(report) = report else {
+            panic!("expected options report");
+        };
+        assert!(report.contains("32768"));
+        assert!(report.contains("Clawde override"));
+
+        let result = OllamaModeCommand.execute("unset num_ctx", &mut ctx).await;
+        assert!(matches!(result, CommandResult::ConfigChangeMessage(..)));
+        let settings = Settings::load_sync().expect("settings load");
+        assert!(!settings.config.provider_configs["ollama"]
+            .options
+            .contains_key("num_ctx"));
+        assert!(!settings.providers["ollama"].options.contains_key("num_ctx"));
+        assert!(!ctx.config.provider_configs["ollama"]
+            .options
+            .contains_key("num_ctx"));
+
+        let result = OllamaModeCommand.execute("set top_p 1.5", &mut ctx).await;
+        assert!(matches!(result, CommandResult::Error(ref e) if e.contains("between 0 and 1")));
+        let result = OllamaModeCommand.execute("set bogus 1", &mut ctx).await;
+        assert!(
+            matches!(result, CommandResult::Error(ref e) if e.contains("Unknown Ollama option"))
+        );
+        let result = OllamaModeCommand.execute("unset bogus", &mut ctx).await;
+        assert!(
+            matches!(result, CommandResult::Error(ref e) if e.contains("Unknown Ollama option"))
+        );
     }
 }

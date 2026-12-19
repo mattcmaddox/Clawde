@@ -209,8 +209,8 @@ explicit provider pin remains first. When persistence is enabled, these
 observations are stored privately in `capacity-state/free.json`, separate from
 `auth.json` and key cooldown state. For providers without usable headers, Free
 Mode also keeps a conservative local sliding-window estimate only where an
-explicit catalog limit is known: Groq (1K requests/day), Cerebras (5 RPM / 30K
-TPM), and Poolside (200 requests/hour). Dispatches count estimated input
+explicit catalog limit is known: Groq (100 requests/day, the current free-tier
+per-model limit reported by its console). Dispatches count estimated input
 usage and successful completions add known output usage; each window resets on
 its own schedule. Providers with ambiguous limits remain neutral, and fresh
 server metadata always takes precedence over the local estimate.
@@ -254,8 +254,7 @@ selects upstream providers:
 
 The setting is persisted in `~/.clawde/settings.json` under
 `providers.free.options.routing.strategy` and applies immediately — the
-active provider is rebuilt on the change, so no restart or `/refresh` is
-needed.
+active provider is rebuilt on the change, so no restart is needed.
 
 **Task-based routing (audit spec Phase 2):** with `strategy: "task_based"`,
 Clawde classifies each request into a task type (`code_generation`, `code_edit`,
@@ -263,10 +262,13 @@ Clawde classifies each request into a task type (`code_generation`, `code_edit`,
 upstreams best suited to that task first, then the remaining upstreams in
 catalog order. The built-in preferences are:
 
-- **code generation** → OpenRouter (DeepSeek), Cerebras, Hugging Face, …
-- **reasoning** → Gemini, Groq, NVIDIA, …
-- **verification** → Groq, Cloudflare, OpenCode Zen, … (fastest tokens)
-- **simple edit** → Z.AI, OpenCode Zen, NVIDIA, … (cheapest)
+- **code generation** → OpenRouter, NVIDIA, Groq, Cline
+- **code edit** → Groq, NVIDIA, Cloudflare
+- **reasoning** → Gemini, NVIDIA, Groq, OpenRouter, Z.AI
+- **planning** → Gemini, NVIDIA, Groq, OpenRouter, Cline, Z.AI
+- **verification** → Groq, Cloudflare, Z.AI (fastest tokens)
+- **simple edit** → Z.AI, NVIDIA (cheapest)
+- **search** → Cloudflare, NVIDIA, Groq, OpenRouter
 
 Override the per-task preference lists in `settings.json` — a task with an
 override uses it verbatim; tasks without one keep their built-in defaults:
@@ -289,10 +291,10 @@ override uses it verbatim; tasks without one keep their built-in defaults:
 }
 ```
 
-Upstream ids must match the free catalog (e.g. `groq`, `cerebras`,
-`google`, `openrouter`, `zai`, `cloudflare`, `nvidia`, `cline`, `poolside`).
-OpenCode Zen is not a free upstream — its free models are OpenCode-only; see
-the Console harness section above.
+Upstream ids must match the free catalog (`github-copilot`, `nvidia`, `google`,
+`cloudflare`, `groq`, `cline`, `zai`, `openrouter`). OpenCode Zen is not a free
+upstream — its free models are OpenCode-only; see the Console harness section
+above.
 
 ### Privacy and training policy
 
@@ -303,7 +305,6 @@ Each `FreeUpstream` in `FREE_CATALOG` records `training_policy`,
 | Upstream | Policy | Verified | Source |
 |---|---|---|---|
 | `github-copilot` | `configurable` | 2026-12-15 | <https://docs.github.com/en/copilot/how-tos/manage-your-account/manage-policies> |
-| `poolside` | `configurable` | 2026-12-15 | <https://poolside.ai/legal/eula> |
 | `nvidia` | `free-tier-trains` | 2026-12-15 | <https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf> |
 | `google` | `free-tier-trains` | 2026-12-15 | <https://ai.google.dev/gemini-api/terms> |
 | `cloudflare` | `no-training` | 2026-12-15 | <https://developers.cloudflare.com/workers-ai/platform/data-usage/> |
@@ -373,7 +374,7 @@ refinements on every request:
   `providers.free.options.routing.upstream_5xx_cooldown_secs` (default 45s);
   set it to `0` to disable.
 
-**Individual free upstreams (`groq/…`, `poolside/…`, …):** selecting a
+**Individual free upstreams (`groq/…`, `nvidia/…`, …):** selecting a
 free-catalog upstream — `clawde -m groq/llama-3.3-70b-versatile`,
 `/model <upstream>/<model>`, `--provider groq`, or a `provider`/`model` pair in
 settings.json — routes through the router's *pinned* route: the pinned upstream
@@ -747,12 +748,20 @@ Then run the explicitly configured remote model:
 clawde --provider ollama --model llama3.2 "explain this code"
 ```
 
-**Command surface (TUI):**
+**Command surface (TUI and headless):**
 
 - `/ollama`, `/ollama config`, `/connect ollama`, and Alt+O all open the
   same Ollama configuration screen: host, installed-model picker with
   loaded-in-VRAM markers and per-model VRAM sizes, connectivity mode, and
-  common request options.
+  every canonical request option (see below).
+- `/ollama options` prints every Ollama option with its current Clawde
+  override or `Ollama/model default`, plus host, model, mode, and the
+  effective context window.
+- `/ollama set <option> <value>` sets one option and persists it
+  immediately; `/ollama unset <option>` clears the override. Both work in
+  the TUI and headless (`clawde --print` / REPL), for example
+  `/ollama set num_ctx 32K`, `/ollama set top_k 20`, or
+  `/ollama unset temperature`.
 - `/ollama status` reports loaded models and the VRAM sizes reported by
   Ollama (headless-safe text output).
 - `/online` and `/offline` are top-level quick switches for Ollama's online
@@ -773,30 +782,45 @@ free/total GPU memory, so per-model VRAM usage is the metric shown. The
 VRAM column is dropped on terminals too narrow to fit it.
 
 Inside the screen: `t` runs a connection test, `r` refreshes the model
-list, the Mode row toggles Online/Isolated in place, and the Options rows
-cycle `num_ctx`, `num_predict`, `keep_alive`, `temperature`, and `top_p`
-through presets (Left/Right), including "Ollama/model default". The
-effective-options preview shows every set option as applied — the native
-transport honors them all.
+list, and the Mode row toggles Online/Isolated in place. The Options section
+is a scrollable list of all canonical Ollama options. Each row shows its
+effective value and source — `Clawde` when overridden, or `model default`
+showing the last `/api/show` value (or `Ollama default` when the server
+reports none). With Options focused: `j/k` moves rows, `←/→` (or `h/l`)
+cycles presets (wrapping through unset), and `Enter` opens a text editor for
+a custom value (`32K`, `0.15`, `5m`, `END, STOP`, etc.). An empty value
+clears the override. Invalid input keeps the editor open with the reason;
+valid changes persist immediately and update the live context window.
 
 **Request options and the native transport:**
 
 Clawde talks to Ollama through the native `/api/chat` endpoint (since
 2026-09; the OpenAI-compatible `/v1` shim is no longer used for chat). The
-native endpoint honors every canonical option, so the screen's options all
-take real effect:
+native endpoint honors every canonical option, and `native_options_value`
+normalizes all of them onto the wire (numeric strings become numbers,
+`keep_alive` duration strings become seconds, `stop` strings become arrays):
 
 | Option | Stored under | Effect over `/api/chat` |
 |---|---|---|
-| context size | `options.num_ctx` | applied (`options.num_ctx`) |
+| context size | `options.num_ctx` | applied (`options.num_ctx`); also drives Clawde's context-window display, `/context`, `/ctx-viz`, `/diagnostics`, token warnings, and auto-compaction thresholds |
 | max output | `options.num_predict` | applied (`options.num_predict`) |
 | keep-alive | `options.keep_alive` | applied (top-level `keep_alive`; unload semantics) |
 | temperature | `options.temperature` | applied (`options.temperature`) |
 | top_p | `options.top_p` | applied (`options.top_p`) |
-| stop sequences | `options.stop` | applied (`options.stop`) |
+| top_k | `options.top_k` | applied (`options.top_k`; 0 = off) |
 | seed | `options.seed` | applied (`options.seed`) |
-| repeat/min-p/typical-p/tfs-z/mirostat | `options.*` | applied (`options.*`) |
+| stop sequences | `options.stop` | applied (`options.stop`; comma-separated in the editor, stored as an array) |
+| repeat_penalty | `options.repeat_penalty` | applied |
+| repeat_last_n | `options.repeat_last_n` | applied |
+| num_keep | `options.num_keep` | applied |
+| presence_penalty / frequency_penalty | `options.*` | applied |
+| min_p / typical_p / tfs_z | `options.*` | applied |
+| mirostat / mirostat_tau / mirostat_eta | `options.*` | applied |
 
+Request options live under `config.provider_configs.ollama.options` (the
+`/ollama` and `/settings` write target); edits are mirrored to a top-level
+`providers.ollama.options` copy when that object exists, and clearing an
+override removes it from both so stale values cannot reappear after restart.
 Unset options are omitted entirely — the Ollama/model default remains
 authoritative. Tool calls use Ollama's native shape (results keyed by
 `tool_name`, history arguments as JSON objects); Clawde converts
@@ -935,6 +959,11 @@ Fast inference cloud with OpenAI-compatible API.
 **Base URL:** `https://api.groq.com/openai/v1`
 
 **Default model:** `llama-3.3-70b-versatile`
+
+**Free-tier limits (2026-12-18):** 10 RPM, 100 requests/day, 8K TPM and
+200K tokens/day per model, applied organization-wide, cached tokens excluded,
+with a daily reset at the UTC day boundary. The public docs table is stale;
+Groq's console `/settings/limits` page is the current source.
 
 **Configuration:**
 

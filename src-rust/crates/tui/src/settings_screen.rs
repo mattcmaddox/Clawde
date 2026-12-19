@@ -269,9 +269,9 @@ impl SettingsScreen {
             health_warning: String::new(),
             last_visible_rows: Cell::new(10),
             confirming_discard: false,
-            ollama_num_ctx: "12K".to_string(),
-            ollama_keep_alive: "forever".to_string(),
-            ollama_num_predict: "2K".to_string(),
+            ollama_num_ctx: "model default".to_string(),
+            ollama_keep_alive: "model default".to_string(),
+            ollama_num_predict: "model default".to_string(),
             ollama_require_explicit_host: true,
             ollama_allow_local_host: false,
             ollama_auto_unload: false,
@@ -435,15 +435,15 @@ impl SettingsScreen {
         self.ollama_num_ctx = ollama_opts
             .and_then(|o| o.get("num_ctx").and_then(|v| v.as_u64()))
             .map(num_ctx_to_preset)
-            .unwrap_or_else(|| "12K".to_string());
+            .unwrap_or_else(|| "model default".to_string());
         self.ollama_keep_alive = ollama_opts
             .and_then(|o| o.get("keep_alive").and_then(keep_alive_value_to_i64))
             .map(keep_alive_to_preset)
-            .unwrap_or_else(|| "forever".to_string());
+            .unwrap_or_else(|| "model default".to_string());
         self.ollama_num_predict = ollama_opts
             .and_then(|o| o.get("num_predict").and_then(|v| v.as_u64()))
             .map(num_predict_to_preset)
-            .unwrap_or_else(|| "2K".to_string());
+            .unwrap_or_else(|| "model default".to_string());
         self.ollama_require_explicit_host = ollama_opts
             .and_then(|o| o.get("require_explicit_host").and_then(|v| v.as_bool()))
             .unwrap_or(true);
@@ -1025,7 +1025,9 @@ fn ollama_predict_labels() -> Vec<&'static str> {
 }
 
 fn ollama_keep_alive_labels() -> Vec<&'static str> {
-    OLLAMA_KEEP_ALIVE_PRESETS.iter().map(|(l, _)| *l).collect()
+    let mut labels = vec!["model default"];
+    labels.extend(OLLAMA_KEEP_ALIVE_PRESETS.iter().map(|(l, _)| *l));
+    labels
 }
 
 /// Read the existing routing JSON from the free provider config, or return
@@ -1381,7 +1383,14 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
             "default".to_string(),
             SettingEffect::Immediate,
             SettingKind::Enum {
-                options: vec!["default", "concise", "explanatory", "learning"],
+                options: vec![
+                    "default",
+                    "concise",
+                    "explanatory",
+                    "learning",
+                    "caveman",
+                    "cathead",
+                ],
             },
             screen.output_style.clone(),
         ),
@@ -1698,9 +1707,9 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
     entries.push(make_entry(
         "ollama_num_ctx",
         "Ollama: Context window",
-        "Context window size for Ollama models. Lower = less VRAM, faster. Higher = more conversation history. 12K is a good default for 3B coding models.",
+        "Context window size for Ollama models (sent as options.num_ctx). Lower = less VRAM, faster. Higher = more conversation history. 'model default' omits the override. /ollama shows every option with its source.",
         SECTION_OLLAMA,
-        "12K".to_string(),
+        "model default".to_string(),
         SettingEffect::Immediate,
         SettingKind::Enum {
             options: ollama_ctx_labels(),
@@ -1710,9 +1719,9 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
     entries.push(make_entry(
         "ollama_keep_alive",
         "Ollama: Keep alive",
-        "How long Ollama keeps the model loaded in VRAM after the last request. 'forever' avoids reload delays but uses VRAM continuously.",
+        "How long Ollama keeps the model loaded in VRAM after the last request. 'model default' omits the override, 'forever' avoids reload delays but uses VRAM continuously.",
         SECTION_OLLAMA,
-        "forever".to_string(),
+        "model default".to_string(),
         SettingEffect::Immediate,
         SettingKind::Enum {
             options: ollama_keep_alive_labels(),
@@ -1722,9 +1731,9 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
     entries.push(make_entry(
         "ollama_num_predict",
         "Ollama: Max output",
-        "Maximum tokens the model can generate per response. Lower values are faster and prevent the model from rambling.",
+        "Maximum tokens the model can generate per response. Lower values are faster and prevent the model from rambling. 'model default' omits the override.",
         SECTION_OLLAMA,
-        "2K".to_string(),
+        "model default".to_string(),
         SettingEffect::Immediate,
         SettingKind::Enum {
             options: ollama_predict_labels(),
@@ -1744,7 +1753,7 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
     entries.push(make_entry(
         "ollama_allow_local_host",
         "Ollama: Allow local host",
-        "Allow localhost/127.0.0.1 only while Ollama mode is isolated. Enable this for a deliberately local WSL Ollama instance; it is ignored in auto mode.",
+        "Compatibility setting; ignored. Loopback/localhost endpoints are rejected unconditionally in every mode, so Ollama always targets a separate remote GPU host.",
         SECTION_OLLAMA,
         "false".to_string(),
         SettingEffect::Immediate,
@@ -2745,9 +2754,9 @@ fn sync_screen_field(screen: &mut SettingsScreen, key: &str) {
         "upstream_5xx_cooldown_secs" => screen.upstream_5xx_cooldown_secs = "45".to_string(),
         "health_poll_interval_secs" => screen.health_poll_interval_secs = "300".to_string(),
         "fallback_retries" => screen.fallback_retries = "0".to_string(),
-        "ollama_num_ctx" => screen.ollama_num_ctx = "12K".to_string(),
-        "ollama_keep_alive" => screen.ollama_keep_alive = "forever".to_string(),
-        "ollama_num_predict" => screen.ollama_num_predict = "2K".to_string(),
+        "ollama_num_ctx" => screen.ollama_num_ctx = "model default".to_string(),
+        "ollama_keep_alive" => screen.ollama_keep_alive = "model default".to_string(),
+        "ollama_num_predict" => screen.ollama_num_predict = "model default".to_string(),
         "allowed_tools" => screen.allowed_tools.clear(),
         "disallowed_tools" => screen.disallowed_tools.clear(),
         "ollama_allow_local_host" => screen.ollama_allow_local_host = false,
@@ -3053,54 +3062,120 @@ fn toggle_or_cycle_current(screen: &mut SettingsScreen, config: &mut Config) {
                         if let Some(ctx) = preset_to_num_ctx(new_value) {
                             let val = serde_json::Value::from(ctx);
                             provider.options.insert("num_ctx".to_string(), val.clone());
-                            config
-                                .provider_configs
-                                .get_mut("ollama")
-                                .and_then(|pc| pc.options.insert("num_ctx".to_string(), val));
+                            if let Some(pc) = config.provider_configs.get_mut("ollama") {
+                                pc.options.insert("num_ctx".to_string(), val);
+                            }
                         } else {
                             provider.options.remove("num_ctx");
                             if let Some(pc) = config.provider_configs.get_mut("ollama") {
                                 pc.options.remove("num_ctx");
                             }
                         }
+                        if let Some(top) = screen.settings_snapshot.providers.get_mut("ollama") {
+                            match preset_to_num_ctx(new_value) {
+                                Some(ctx) => {
+                                    top.options.insert(
+                                        "num_ctx".to_string(),
+                                        serde_json::Value::from(ctx),
+                                    );
+                                }
+                                None => {
+                                    top.options.remove("num_ctx");
+                                }
+                            }
+                        }
                         let _ = screen.settings_snapshot.save_sync();
                     }
                     "ollama_keep_alive" => {
                         screen.ollama_keep_alive = new_value.to_string();
-                        let val = serde_json::Value::from(preset_to_keep_alive(new_value));
-                        screen
+                        let val = (new_value != "model default")
+                            .then(|| serde_json::Value::from(preset_to_keep_alive(new_value)));
+                        let provider = screen
                             .settings_snapshot
                             .config
                             .provider_configs
                             .entry("ollama".to_string())
-                            .or_default()
-                            .options
-                            .insert("keep_alive".to_string(), val.clone());
-                        config
+                            .or_default();
+                        match &val {
+                            Some(val) => {
+                                provider
+                                    .options
+                                    .insert("keep_alive".to_string(), val.clone());
+                            }
+                            None => {
+                                provider.options.remove("keep_alive");
+                            }
+                        }
+                        let cfg_provider = config
                             .provider_configs
                             .entry("ollama".to_string())
-                            .or_default()
-                            .options
-                            .insert("keep_alive".to_string(), val);
+                            .or_default();
+                        match &val {
+                            Some(val) => {
+                                cfg_provider
+                                    .options
+                                    .insert("keep_alive".to_string(), val.clone());
+                            }
+                            None => {
+                                cfg_provider.options.remove("keep_alive");
+                            }
+                        }
+                        if let Some(top) = screen.settings_snapshot.providers.get_mut("ollama") {
+                            match &val {
+                                Some(val) => {
+                                    top.options.insert("keep_alive".to_string(), val.clone());
+                                }
+                                None => {
+                                    top.options.remove("keep_alive");
+                                }
+                            }
+                        }
                         let _ = screen.settings_snapshot.save_sync();
                     }
                     "ollama_num_predict" => {
                         screen.ollama_num_predict = new_value.to_string();
-                        let val = serde_json::Value::from(preset_to_num_predict(new_value));
-                        screen
+                        let val = (new_value != "model default")
+                            .then(|| serde_json::Value::from(preset_to_num_predict(new_value)));
+                        let provider = screen
                             .settings_snapshot
                             .config
                             .provider_configs
                             .entry("ollama".to_string())
-                            .or_default()
-                            .options
-                            .insert("num_predict".to_string(), val.clone());
-                        config
+                            .or_default();
+                        match &val {
+                            Some(val) => {
+                                provider
+                                    .options
+                                    .insert("num_predict".to_string(), val.clone());
+                            }
+                            None => {
+                                provider.options.remove("num_predict");
+                            }
+                        }
+                        let cfg_provider = config
                             .provider_configs
                             .entry("ollama".to_string())
-                            .or_default()
-                            .options
-                            .insert("num_predict".to_string(), val);
+                            .or_default();
+                        match &val {
+                            Some(val) => {
+                                cfg_provider
+                                    .options
+                                    .insert("num_predict".to_string(), val.clone());
+                            }
+                            None => {
+                                cfg_provider.options.remove("num_predict");
+                            }
+                        }
+                        if let Some(top) = screen.settings_snapshot.providers.get_mut("ollama") {
+                            match &val {
+                                Some(val) => {
+                                    top.options.insert("num_predict".to_string(), val.clone());
+                                }
+                                None => {
+                                    top.options.remove("num_predict");
+                                }
+                            }
+                        }
                         let _ = screen.settings_snapshot.save_sync();
                     }
                     _ => {}

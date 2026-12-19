@@ -78,20 +78,18 @@ curl http://127.0.0.1:11434/api/tags
 curl http://127.0.0.1:11434/v1/models
 ```
 
-Clawde's dedicated `ollama` provider rejects loopback endpoints by default to
-prevent an accidental local-CPU fallback. If you intentionally run Ollama on
-this machine, use an isolated profile with an explicit local opt-in:
+Clawde's dedicated `ollama` provider rejects loopback endpoints
+unconditionally — in every mode, including isolated profiles — to prevent an
+accidental local-CPU fallback. `allow_local_host` and `require_explicit_host`
+are retained only for settings-file compatibility and cannot enable a loopback
+endpoint. Point Clawde at a remote GPU host instead:
 
 ```json
 {
   "provider": "ollama",
   "providers": {
     "ollama": {
-      "api_base": "http://127.0.0.1:11434/v1",
-      "options": {
-        "mode": "isolated",
-        "allow_local_host": true
-      }
+      "api_base": "http://gpu-host.example:11434"
     }
   },
   "config": {
@@ -101,12 +99,9 @@ this machine, use an isolated profile with an explicit local opt-in:
 }
 ```
 
-`allow_local_host` is accepted only with `mode: "isolated"`; it is ignored in
-normal/automatic mode. The configured local ACP service uses this profile
-independently of your normal Free Mode configuration. Its settings live at
-`~/.clawde/ollama-acp/settings.json`, and its ACP endpoint is
-`127.0.0.1:9876`. This keeps normal `clawde` sessions on Free Mode while
-external ACP-capable apps can use the local Ollama agent.
+Use `/ollama` (or `/ollama options`, `/ollama set <option> <value>`) to inspect
+and change the remote host, model, context window, and every other Ollama
+request option from inside Clawde.
 
 ### Any other OpenAI-compatible server
 
@@ -314,8 +309,12 @@ A few UI details confuse people running local models:
   than a permanent `0`, so you can tell "no cache data reported" apart from "zero
   cache hits." Upgrade to a recent llama.cpp build (>= b4600) to get real
   numbers.
-- Local models are priced at `$0.00`, so the cost line stays at zero regardless
-  of cache activity — that's expected, not a bug.
+- Models served through Clawde's dedicated local providers (`ollama`,
+  `llamacpp`, `lmstudio`) are priced at `$0.00`, so the cost line stays at zero
+  regardless of cache activity — that's expected, not a bug. A generic
+  `openai` or `custom-openai` endpoint uses model-name pricing, so a
+  self-hosted backend on those providers can show an estimated cost from the
+  model name.
 
 ---
 

@@ -66,21 +66,25 @@ impl SlashCommand for CtxVizCommand {
     }
     fn help(&self) -> &str {
         "Usage: /ctx-viz\n\n\
-         Opens an interactive overlay showing context-window usage, rate\n\
-         limits, message counts, tool-call stats, and session cost.\n\
-         In headless mode, prints a compact one-line summary."
+         Opens an interactive overlay showing context-window usage, category\n\
+         breakdown, rate limits, message counts, tool-call stats, and session cost.\n\
+         In headless mode, prints a compact summary plus category breakdown."
     }
 
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         let model = ctx.config.effective_model().to_string();
         let provider_id = ctx.config.selected_provider_id();
         let registry = clawde_api::ModelRegistry::new();
-        let context_window =
-            clawde_query::compact::resolve_context_window(Some(&registry), provider_id, &model);
+        let context_window = clawde_query::compact::resolve_context_window_for_config(
+            Some(&registry),
+            &ctx.config,
+            provider_id,
+            &model,
+        );
 
-        let tracker = &ctx.cost_tracker;
-        let total_tokens = tracker.total_tokens();
-        let total_cost = tracker.total_cost_usd();
+        let analysis = clawde_query::context_analyzer::analyze_context(None, None, &ctx.messages);
+        let context_tokens = analysis.total_tokens;
+        let total_cost = ctx.cost_tracker.total_cost_usd();
 
         let msg_count = ctx.messages.len();
         let user_msgs = ctx
@@ -100,10 +104,11 @@ impl SlashCommand for CtxVizCommand {
             .count();
 
         let pct = if context_window > 0 {
-            (total_tokens as f64 / context_window as f64) * 100.0
+            (context_tokens as f64 / context_window as f64) * 100.0
         } else {
             0.0
         };
+        let breakdown = clawde_query::context_analyzer::format_ctx_viz(&analysis, context_window);
 
         // Last-seen GitHub API quota (populated by update checks / /update).
         let gh_line = clawde_core::github::last_rate_limit()
@@ -122,8 +127,8 @@ impl SlashCommand for CtxVizCommand {
 
         CommandResult::Message(format!(
             "Context: ~{total:.0}K / {window:.0}K tokens ({pct:.1}%) — \
-             {msgs} msgs ({user}U/{asst}A, {tc} tools) — ${cost:.4}{gh_line}",
-            total = total_tokens as f64 / 1000.0,
+             {msgs} msgs ({user}U/{asst}A, {tc} tools) — ${cost:.4}{gh_line}\n\n{breakdown}",
+            total = context_tokens as f64 / 1000.0,
             window = context_window as f64 / 1000.0,
             pct = pct,
             msgs = msg_count,

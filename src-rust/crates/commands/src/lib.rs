@@ -152,6 +152,14 @@ pub enum CommandResult {
     Message(String),
     /// Inject a message into the conversation as though the user typed it.
     UserMessage(String),
+    /// Inject a message with per-turn overrides (command templates). `agent`
+    /// activates a resolved agent and `model` overrides the model for this
+    /// turn only.
+    UserMessageWith {
+        text: String,
+        agent: Option<String>,
+        model: Option<String>,
+    },
     /// Modify the configuration.
     ConfigChange(Config),
     /// Modify the configuration and show a specific status message.
@@ -214,9 +222,6 @@ pub enum CommandResult {
     /// Render a verification-round report as the boxed verify indicator
     /// (the same box the auto-verify loop draws after writing turns).
     Verify(clawde_query::VerifyReport),
-    /// Clear saved provider auth, model selection, and model caches, then
-    /// rebuild the live runtime state.
-    RefreshProviderState,
     /// Start a fresh session (opencode's `/new`): reset to a blank home,
     /// preserving the current model/provider/effort selection and working
     /// directory. Lazy — the new session is only persisted on the first message.
@@ -470,8 +475,8 @@ mod mcp;
 pub use mcp::*;
 mod export;
 pub use export::*;
-mod share;
-pub use share::*;
+mod links;
+pub use links::*;
 mod copy;
 pub use copy::*;
 mod chrome;
@@ -908,18 +913,24 @@ fn current_output_style_name(config: &Config) -> &str {
     config.output_style.as_deref().unwrap_or("default")
 }
 
+/// Style names available for a project: project, user, built-in, and runtime
+/// plugin styles.
+pub(crate) fn available_output_style_names_for(
+    project_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    clawde_core::output_styles::all_styles_for(&Settings::config_dir(), project_dir)
+        .into_iter()
+        .map(|style| style.name)
+        .collect()
+}
+
 fn available_output_style_names() -> Vec<String> {
     // Cache the disk read per process lifetime — called on every keystroke
     // while the user types /output-style arguments.
     use std::sync::OnceLock;
     static STYLES: OnceLock<Vec<String>> = OnceLock::new();
     STYLES
-        .get_or_init(|| {
-            clawde_core::output_styles::all_styles(&Settings::config_dir())
-                .into_iter()
-                .map(|style| style.name)
-                .collect()
-        })
+        .get_or_init(|| available_output_style_names_for(None))
         .clone()
 }
 
@@ -1007,7 +1018,7 @@ fn command_category(name: &str) -> &'static str {
         "cost" | "stats" | "usage" | "extra-usage" | "context" | "ctx-viz" => "Usage & Cost",
         "status" | "doctor" | "terminal-setup" | "version" | "update" | "upgrade"
         | "release-notes" => "System",
-        "login" | "logout" | "refresh" | "permissions" | "keys" => "Auth & Permissions",
+        "login" | "logout" | "permissions" | "keys" => "Auth & Permissions",
         "memory" | "files" | "diff" | "init" | "commit" | "review" | "security-review"
         | "import-config" => "Project",
         "mcp" | "hooks" | "ide" | "chrome" => "Integrations",
@@ -1640,7 +1651,10 @@ impl SlashCommand for CostCommand {
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         let tracker = &ctx.cost_tracker;
         let model = ctx.config.effective_model();
-        let pricing = clawde_core::cost::ModelPricing::for_model(model);
+        let pricing = clawde_core::cost::ModelPricing::for_provider_model(
+            ctx.config.selected_provider_id(),
+            model,
+        );
 
         let input = tracker.input_tokens();
         let output = tracker.output_tokens();
@@ -2903,7 +2917,6 @@ pub fn all_commands() -> Vec<Box<dyn SlashCommand>> {
         Box::new(LogoutCommand),
         Box::new(AccountsCommand),
         Box::new(SwitchCommand),
-        Box::new(RefreshCommand),
         Box::new(CavemanCommand),
         Box::new(CatheadCommand),
         Box::new(NormalCommand),
@@ -2932,7 +2945,6 @@ pub fn all_commands() -> Vec<Box<dyn SlashCommand>> {
         Box::new(PrivacySettingsCommand),
         // New commands
         Box::new(ExportCommand),
-        Box::new(ShareCommand),
         Box::new(LinksCommand),
         Box::new(SkillsCommand),
         Box::new(RewindCommand),
@@ -2983,8 +2995,8 @@ pub fn all_commands() -> Vec<Box<dyn SlashCommand>> {
             slash_name: "ide",
             target_name: "ide",
             slash_aliases: &[],
-            slash_description: "Manage IDE integrations and show status",
-            slash_help: "Usage: /ide [status|connect|disconnect|open]",
+            slash_description: "Show detected IDE integrations and connection status",
+            slash_help: "Usage: /ide [status]",
         }),
         Box::new(NamedCommandAdapter {
             slash_name: "pr-comments",
@@ -3332,7 +3344,27 @@ impl SlashCommand for TemplateCommand {
             .replace("$ARGUMENTS", args)
             .replace("$1", arg1)
             .replace("$2", arg2);
-        CommandResult::UserMessage(prompt)
+        let agent = self
+            .template
+            .agent
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .cloned();
+        let model = self
+            .template
+            .model
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .cloned();
+        if agent.is_none() && model.is_none() {
+            CommandResult::UserMessage(prompt)
+        } else {
+            CommandResult::UserMessageWith {
+                text: prompt,
+                agent,
+                model,
+            }
+        }
     }
 }
 
@@ -3394,7 +3426,11 @@ pub fn commands_from_discovered_skills(
     cwd: &std::path::Path,
     skills_config: &clawde_core::SkillsConfig,
 ) -> Vec<Box<dyn SlashCommand>> {
-    let discovered = clawde_core::discover_skills(cwd, skills_config);
+    let discovered = clawde_core::discover_skills_with_roots(
+        cwd,
+        skills_config,
+        &clawde_plugins::plugin_skill_roots(),
+    );
     // Build a set of built-in command names so we can skip collisions.
     let all_cmds = all_commands();
     let builtin_names: std::collections::HashSet<&str> =
@@ -3453,7 +3489,11 @@ pub async fn execute_command(input: &str, ctx: &mut CommandContext) -> Option<Co
 
     // Check discovered skill commands (from .clawde/skills/, git URLs, etc.).
     {
-        let discovered = clawde_core::discover_skills(&ctx.working_dir, &ctx.config.skills);
+        let discovered = clawde_core::discover_skills_with_roots(
+            &ctx.working_dir,
+            &ctx.config.skills,
+            &clawde_plugins::plugin_skill_roots(),
+        );
         if let Some(skill) = discovered.get(cmd_name) {
             let sc = SkillCommand {
                 name: skill.name.clone(),
@@ -3821,7 +3861,6 @@ mod tests {
         assert!(find_command("clear").is_some());
         assert!(find_command("exit").is_some());
         assert!(find_command("model").is_some());
-        assert!(find_command("refresh").is_some());
         assert!(find_command("version").is_some());
     }
 
@@ -4114,7 +4153,6 @@ mod tests {
             "session",
             "login",
             "logout",
-            "refresh",
             "usage",
             "plugin",
             "reload-plugins",
@@ -4258,14 +4296,6 @@ mod tests {
             .execute("/definitely/not/a/real/path/xyz123", &mut ctx)
             .await;
         assert!(matches!(result, CommandResult::Error(_)));
-    }
-
-    #[tokio::test]
-    async fn test_refresh_command_requests_provider_reset() {
-        let mut ctx = make_ctx();
-        let cmd = find_command("refresh").unwrap();
-        let result = cmd.execute("", &mut ctx).await;
-        assert!(matches!(result, CommandResult::RefreshProviderState));
     }
 
     #[tokio::test]
@@ -4638,6 +4668,47 @@ mod tests {
         let cmd = find_command("import-config").unwrap();
         let result = cmd.execute("", &mut ctx).await;
         assert!(matches!(result, CommandResult::OpenImportConfigOverlay));
+    }
+
+    #[tokio::test]
+    async fn command_template_carries_agent_and_model_overrides() {
+        let mut ctx = make_ctx();
+        ctx.config.commands.insert(
+            "plan-review".to_string(),
+            clawde_core::CommandTemplate {
+                template: "Review $1 with $ARGUMENTS".to_string(),
+                description: Some("Review".to_string()),
+                agent: Some("plan".to_string()),
+                model: Some("anthropic/claude-haiku-4-5".to_string()),
+            },
+        );
+        ctx.config.commands.insert(
+            "plain".to_string(),
+            clawde_core::CommandTemplate {
+                template: "Plain $ARGUMENTS".to_string(),
+                description: None,
+                agent: None,
+                model: None,
+            },
+        );
+
+        let result = execute_command("/plan-review file.rs", &mut ctx)
+            .await
+            .expect("template resolves");
+        let CommandResult::UserMessageWith { text, agent, model } = result else {
+            panic!("expected UserMessageWith, got {result:?}");
+        };
+        assert_eq!(text, "Review file.rs with file.rs");
+        assert_eq!(agent.as_deref(), Some("plan"));
+        assert_eq!(model.as_deref(), Some("anthropic/claude-haiku-4-5"));
+
+        let result = execute_command("/plain hi", &mut ctx)
+            .await
+            .expect("plain template resolves");
+        let CommandResult::UserMessage(text) = result else {
+            panic!("expected UserMessage, got {result:?}");
+        };
+        assert_eq!(text, "Plain hi");
     }
 
     #[test]

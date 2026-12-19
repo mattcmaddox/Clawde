@@ -858,6 +858,44 @@ pub fn resolve_context_window(
     context_window_for_model(model)
 }
 
+/// Resolve the effective context window using explicit Ollama options.
+///
+/// Ollama clamps the server window to `options.num_ctx`; when Clawde sends
+/// `num_ctx`, that value is the real limit the model sees and must outrank
+/// the models.dev registry (which cannot know the user's local override).
+pub fn resolve_context_window_with_options(
+    registry: Option<&clawde_api::ModelRegistry>,
+    provider: &str,
+    model: &str,
+    ollama_options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> u64 {
+    if provider == "ollama" {
+        if let Some(window) = ollama_options.and_then(clawde_core::config::ollama_num_ctx_value) {
+            return window;
+        }
+    }
+    resolve_context_window(registry, provider, model)
+}
+
+/// Config-aware context window resolution: uses `provider_configs["ollama"].options.num_ctx`
+/// for the Ollama provider, otherwise delegates to [`resolve_context_window`].
+pub fn resolve_context_window_for_config(
+    registry: Option<&clawde_api::ModelRegistry>,
+    config: &clawde_core::config::Config,
+    provider: &str,
+    model: &str,
+) -> u64 {
+    let ollama_options = (provider == "ollama")
+        .then(|| {
+            config
+                .provider_configs
+                .get("ollama")
+                .map(|provider| &provider.options)
+        })
+        .flatten();
+    resolve_context_window_with_options(registry, provider, model, ollama_options)
+}
+
 /// Best-effort estimate of the CURRENT context size in tokens.
 ///
 /// Prefers the REAL context-token count the provider reported for the last
@@ -1039,19 +1077,12 @@ async fn summarise_head(
     let user_content = if let Some(prev) = previous_summary_for_prompt.as_deref() {
         format!(
             "{}\n\n<previous-summary>\n{}\n</previous-summary>\n\n<conversation_to_summarize original_messages=\"{}\" estimated_tokens=\"{}\">\n{}\n</conversation_to_summarize>",
-            compact_prompt,
-            prev,
-            original_count,
-            original_token_estimate,
-            transcript
+            compact_prompt, prev, original_count, original_token_estimate, transcript
         )
     } else {
         format!(
             "{}\n\n<conversation_to_summarize original_messages=\"{}\" estimated_tokens=\"{}\">\n{}\n</conversation_to_summarize>",
-            compact_prompt,
-            original_count,
-            original_token_estimate,
-            transcript
+            compact_prompt, original_count, original_token_estimate, transcript
         )
     };
 
@@ -2363,6 +2394,37 @@ mod tests {
         );
         assert_eq!(
             resolve_context_window(Some(&reg), "testprov", "tiny-model"),
+            100_000
+        );
+    }
+
+    #[test]
+    fn ollama_num_ctx_config_overrides_registry_and_fallback() {
+        let reg = registry_from_json(TEST_SNAPSHOT);
+        let mut config = clawde_core::config::Config::default();
+        config
+            .provider_configs
+            .entry("ollama".to_string())
+            .or_default()
+            .options
+            .insert("num_ctx".to_string(), serde_json::json!("32768"));
+        assert_eq!(
+            resolve_context_window_for_config(Some(&reg), &config, "ollama", "tiny-model"),
+            32_768
+        );
+        // Another provider must ignore the Ollama option.
+        assert_eq!(
+            resolve_context_window_for_config(Some(&reg), &config, "testprov", "tiny-model"),
+            100_000
+        );
+        config
+            .provider_configs
+            .get_mut("ollama")
+            .unwrap()
+            .options
+            .remove("num_ctx");
+        assert_eq!(
+            resolve_context_window_for_config(Some(&reg), &config, "ollama", "tiny-model"),
             100_000
         );
     }

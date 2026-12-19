@@ -15,13 +15,13 @@ This document is the complete reference for every slash command available in Cla
 7. [Search & Files](#search--files) — `/files`, `/context`
 8. [Memory & Context](#memory--context) — `/memory`, `/usage`, `/cost`, `/stats`, `/status`, `/insights`, `/auto-compact`, `/ctx-viz`
 9. [Agents & Tasks](#agents--tasks) — `/agents`, `/tasks`, `/goal`, `/managed-agents`, `/agent`
-10. [Planning & Review](#planning--review) — `/plan`, `/ultraplan`, `/ultrareview`
+10. [Planning & Review](#planning--review) — `/plan`, `/ultrareview`
 11. [MCP & Integrations](#mcp--integrations) — `/mcp`, `/skills`, `ultracode`, `/plugin`, `/chrome`
-12. [Authentication](#authentication) — `/login`, `/logout`, `/accounts`, `/switch`, `/refresh`
+12. [Authentication](#authentication) — `/login`, `/logout`, `/accounts`, `/switch`
 13. [Display & Terminal](#display--terminal) — `/theme`, `/output-style`, `/statusline`, `/vim`, `/terminal-setup`, `/caveman`, `/cathead`, `/normal`, `/mobile`, `/color`, `/stickers`
 14. [Diagnostics & Info](#diagnostics--info) — `/doctor`, `/health`, `/verify`, `/version`, `/update`
 15. [Export & Sharing](#export--sharing) — `/export`, `/copy`
-16. [Advanced & Internal](#advanced--internal) — `/thinking`, `/connect`, `/fork`, `/effort`, `/summary`, `/brief`, `/sandbox-toggle`, `/think-back`, `/thinkback-play`, `/remote-control`, `/remote-env`, `/web-setup`
+16. [Advanced & Internal](#advanced--internal) — `/thinking`, `/connect`, `/fork`, `/effort`, `/summary`, `/sandbox-toggle`, `/think-back`, `/thinkback-play`, `/remote-control`, `/remote-env`, `/web-setup`
 17. [Self-Hosting & Katban](#self-hosting--katban) — `/katban`
 18. [Command Availability](#command-availability)
 
@@ -395,6 +395,33 @@ Switch to a model with a specific capability (defaults to vision). After switchi
 ```
 
 Available capabilities are the same as [/model --capability](#capability-filtering---capability).
+
+---
+
+### /ollama
+
+Central Ollama control surface. Bare `/ollama` (or `/ollama config`) opens the
+interactive screen with host, LAN discovery, installed-model picker, mode,
+and the complete scrollable request-options editor. Headless-friendly forms:
+
+```
+/ollama options                         — list every option with override/default and context window
+/ollama set <option> <value>            — set and persist one option (e.g. /ollama set num_ctx 32K)
+/ollama unset <option>                  — clear an override (Ollama/model default)
+/ollama status                          — loaded models and per-model VRAM
+/ollama online | isolated | offline     — apply and persist tool-access mode
+/ollama refresh                         — re-probe the host and reopen the model list
+/ollama discover                        — bounded LAN scan for Ollama servers
+```
+
+Supported options: `num_ctx`, `num_predict`, `keep_alive`, `temperature`,
+`top_p`, `top_k`, `seed`, `stop`, `repeat_penalty`, `repeat_last_n`,
+`num_keep`, `presence_penalty`, `frequency_penalty`, `min_p`, `typical_p`,
+`tfs_z`, `mirostat`, `mirostat_tau`, `mirostat_eta`. Values accept presets or
+raw forms: `32K`, `0.2`, `5m`/`1h`, `-1` (keep alive forever), comma-separated
+stop sequences (`END, STOP`), or JSON arrays for `stop`. An explicit `num_ctx`
+is also the context window Clawde uses for auto-compaction, `/context`,
+`/ctx-viz`, `/diagnostics`, and the footer.
 
 ---
 
@@ -848,15 +875,15 @@ Toggle vim keybinding mode on or off. In vim mode the input field behaves like a
 
 ### /voice
 
-Configure voice input/output. Requires a supported audio backend. Subcommands control microphone selection, TTS voice, and push-to-talk behavior.
+Toggle push-to-talk voice input and report its transcription endpoint. Requires a supported audio backend.
 
 ```
-/voice
-/voice on
-/voice off
-/voice mic <device>
-/voice tts <voice-name>
+/voice          — toggle voice input
+/voice on|off   — enable or disable voice input
+/voice status   — show state, endpoint, and configured API key source
 ```
+
+Transcription uses a Whisper-compatible endpoint. `WHISPER_ENDPOINT_URL` selects a self-hosted server; otherwise OpenAI's endpoint is used with `OPENAI_API_KEY` (falling back to `ANTHROPIC_API_KEY`). `GROQ_API_KEY` selects Groq's free Whisper endpoint. The setting persists to `~/.clawde/ui-settings.json`; `CLAWDE_VOICE_DISABLED` force-disables voice. On Linux, ALSA headers are required (`libasound2-dev`).
 
 ---
 
@@ -1034,7 +1061,7 @@ List all files currently tracked (read or written) in the active session. Useful
 
 **Aliases:** `context-window`
 
-Analyze context window usage. Shows a breakdown of tokens consumed by system prompt, conversation history, file contents, and tool results. Helps identify what to compact or drop.
+Show estimated tokens carried by the current conversation against the active model's resolved context window, with percentage used and a usage bar. Use `/ctx-viz` for a category breakdown and `/compact` to reduce usage.
 
 ```
 /context
@@ -1047,7 +1074,7 @@ Analyze context window usage. Shows a breakdown of tokens consumed by system pro
 ### /memory
 **Aliases:** `mnemosyne`, `lethesyne`
 
-Manage memory files: the AGENTS.md instruction files that provide project context, plus the project auto-memory store (`MEMORY.md` index + session summaries) that is injected into the system prompt at session start.
+Manage memory files: the AGENTS.md instruction files that provide project context, plus the project auto-memory store (`MEMORY.md` index + session summaries) that is injected into the system prompt at session start. When auto memory is enabled, background extraction can also append durable facts to `<project>/.clawde/AGENTS.md` under `## Auto-extracted memories`.
 
 ```
 /memory               — show all AGENTS.md memory files
@@ -1168,7 +1195,7 @@ Toggle automatic context compaction. When enabled, Clawde compacts the conversat
 ### /ctx-viz
 **Aliases:** `context-visualizer`, `ctx`
 
-Open the context-window overlay: tokens used against the window, rate limits, message counts, tool-call statistics and session cost. In headless mode it prints a one-line summary instead.
+Open the context-window overlay: tokens used against the window, category breakdown (conversation history, tool results, attachments), rate limits, message counts, tool-call statistics and session cost. In headless mode it prints a summary and category breakdown as text.
 
 ```
 /ctx-viz
@@ -1289,16 +1316,6 @@ Enter plan mode (read-only). In plan mode the model can read files and reason ab
 For a non-trivial task the model interviews you before presenting the plan: it reads the files the task touches, states a short plan with its open questions, and asks about the genuinely ambiguous items through `AskUserQuestion` before waiting for your confirmation. Read-only lookups and mechanical edits skip that interview.
 
 To exit plan mode, use `/plan exit`, or the plan toggle / permission-mode cycle.
-
----
-
-### /ultraplan
-
-Extended planning mode with deeper reasoning. Like `/plan` but with an elevated thinking budget to allow more thorough analysis before acting.
-
-```
-/ultraplan
-```
 
 ---
 
@@ -1496,16 +1513,6 @@ Mode (`free/auto`). Run `/accounts` first to see available profile ids.
 
 ---
 
-### /refresh
-
-Refresh the provider authentication state. Forces a token refresh without full re-authentication. Useful when a session token has expired mid-session.
-
-```
-/refresh
-```
-
----
-
 ## Display & Terminal
 
 ### /theme
@@ -1627,12 +1634,12 @@ Run the Clawde diagnostics suite. Checks configuration integrity, provider conne
 
 Probe every stored free-mode API key and report per-key health. Each key is
 checked with a live request to the provider's `/v1/models` endpoint (5s
-timeout). Upstreams whose models endpoint does not validate the key —
-**nvidia**, **openrouter**, **cloudflare**, **poolside** — get a
-1-token `chat/completions` confirmation probe instead, so dead keys on those
-providers are actually caught (their models endpoint returns 200 even for a
-garbage key). Keys that fail authentication are marked exhausted in the
-running key rings (visible in the footer and `/ctx-viz`).
+timeout). Upstreams whose models endpoint does not validate the key get a
+confirmation probe instead: **nvidia** and **cloudflare** use a 1-token
+`chat/completions` request, and **openrouter** calls `GET /api/v1/key` so the
+health sweep spends no inference requests. Keys that fail authentication are
+marked exhausted in the running key rings (visible in the footer and
+`/ctx-viz`).
 
 Pass an upstream id to probe just that provider — useful when chasing one bad
 key without waiting for the whole catalog.
@@ -1866,16 +1873,6 @@ Generate a summary of the current session. The model produces a condensed descri
 
 ```
 /summary
-```
-
----
-
-### /brief
-
-Output a brief status message for use in non-interactive contexts. Renders minimal session info without the full TUI.
-
-```
-/brief
 ```
 
 ---

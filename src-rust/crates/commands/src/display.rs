@@ -31,12 +31,17 @@ impl SlashCommand for ContextCommand {
 
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         let model = ctx.config.effective_model();
-
-        // Every currently-supported Claude model family (3.5, opus, sonnet,
-        // haiku) shares a 200k-token context window, so this is constant for now.
-        let context_window: u64 = 200_000;
-
-        let used_tokens = ctx.cost_tracker.total_tokens();
+        let provider_id = ctx.config.selected_provider_id();
+        let registry = clawde_api::ModelRegistry::new();
+        let context_window = clawde_query::compact::resolve_context_window_for_config(
+            Some(&registry),
+            &ctx.config,
+            provider_id,
+            model,
+        );
+        // The session's accumulated API tokens are not the live context: they
+        // include every prior request. Estimate what the next request carries.
+        let used_tokens = clawde_query::compact::estimate_context_tokens(&ctx.messages, None);
         let pct = if context_window > 0 {
             (used_tokens as f64 / context_window as f64) * 100.0
         } else {
@@ -44,21 +49,15 @@ impl SlashCommand for ContextCommand {
         };
 
         let bar_width = 40usize;
-        let filled = ((pct / 100.0) * bar_width as f64).round() as usize;
+        let filled = (((pct / 100.0) * bar_width as f64).round() as usize).min(bar_width);
         let bar: String = "█".repeat(filled) + &"░".repeat(bar_width.saturating_sub(filled));
-
-        // Estimate approximate message tokens from the message list
-        let msg_char_count: usize = ctx.messages.iter().map(|m| m.get_all_text().len()).sum();
-        // Rough estimate: ~4 chars per token for message text
-        let msg_token_estimate = msg_char_count / 4;
 
         CommandResult::Message(format!(
             "Context Window Usage\n\
              ────────────────────\n\
              Model:          {model}\n\
              Context window: {window:>10} tokens\n\
-             API tokens used:{used:>10} tokens  ({pct:.1}%)\n\
-             Est. msg size:  {msg:>10} tokens  (approx)\n\
+             Est. context:   {used:>10} tokens  ({pct:.1}%)\n\
              Messages:       {msgs:>10}\n\n\
              [{bar}] {pct:.1}%\n\n\
              Use /compact to reduce context usage.",
@@ -66,7 +65,6 @@ impl SlashCommand for ContextCommand {
             window = context_window,
             used = used_tokens,
             pct = pct,
-            msg = msg_token_estimate,
             msgs = ctx.messages.len(),
             bar = bar,
         ))
@@ -112,7 +110,7 @@ impl SlashCommand for VimCommand {
                 return CommandResult::Error(format!(
                     "Unknown argument '{}'. Use: /vim [on|off]",
                     other
-                ))
+                ));
             }
         };
 

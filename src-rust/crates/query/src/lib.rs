@@ -39,7 +39,6 @@ pub mod sanitize;
 pub mod session_memory;
 pub mod session_synopsis;
 pub mod session_title;
-pub mod skill_prefetch;
 pub(crate) mod state_emission;
 pub mod stop_kind;
 pub mod task_state;
@@ -60,7 +59,8 @@ pub use compact::{
     calculate_token_warning_state_for_window, collapse_read_tool_results, collapse_search_results,
     compact_conversation, context_collapse, context_window_for_model, estimate_context_tokens,
     format_compact_summary, get_compact_prompt, group_messages_for_compact,
-    prune_oversized_tool_results, reactive_compact, resolve_context_window, should_auto_compact,
+    prune_oversized_tool_results, reactive_compact, resolve_context_window,
+    resolve_context_window_for_config, resolve_context_window_with_options, should_auto_compact,
     should_auto_compact_for_window, should_compact, should_context_collapse, should_prune,
     snip_compact, AutoCompactState, CompactResult, CompactTrigger, MessageGroup, PruneOutcome,
     TokenWarningState, ToolResultPrunerConfig,
@@ -88,9 +88,6 @@ pub use runner::*;
 pub use sanitize::sanitize_history;
 pub use session_memory::{
     ExtractedMemory, MemoryCategory, SessionMemoryExtractor, SessionMemoryState,
-};
-pub use skill_prefetch::{
-    format_skill_listing, prefetch_skills, SharedSkillIndex, SkillDefinition, SkillIndex,
 };
 pub use stop_kind::StopKind;
 pub use task_state::{
@@ -202,12 +199,6 @@ pub struct QueryConfig {
     /// shared (Arc-backed) so the TUI input thread can push commands while the
     /// loop is waiting for a model response.
     pub command_queue: Option<CommandQueue>,
-    /// T1-5: Optional shared skill index.
-    ///
-    /// When set, `prefetch_skills` is spawned once before the loop begins and
-    /// the resulting index is used to inject a skill listing attachment into
-    /// the conversation context.
-    pub skill_index: Option<SharedSkillIndex>,
     /// Optional USD spend cap. The query loop checks accumulated cost after
     /// each turn and aborts with `QueryOutcome::BudgetExceeded` when exceeded.
     pub max_budget_usd: Option<f64>,
@@ -241,6 +232,11 @@ pub struct QueryConfig {
     pub model_registry: Option<std::sync::Arc<clawde_api::ModelRegistry>>,
     /// Managed agent (manager-executor) configuration.
     pub managed_agents: Option<clawde_core::ManagedAgentConfig>,
+    /// Shared run budget created by a parent managed loop. When `None` and
+    /// managed agents or a USD cap are active, the loop creates a fresh one.
+    pub run_budget: Option<Arc<clawde_core::RunBudget>>,
+    /// Budget role charged for dispatches in this loop. `None` is the manager.
+    pub budget_role: Option<clawde_core::BudgetRole>,
     /// When true (the default), only core tools are advertised on the first
     /// request and ToolSearch exposes advanced built-ins on demand.
     pub defer_advanced_tools: bool,
@@ -335,7 +331,6 @@ impl Default for QueryConfig {
             tool_result_budget: 50_000,
             effort_level: None,
             command_queue: None,
-            skill_index: None,
             max_budget_usd: None,
             fallback_model: None,
             tool_model: None,
@@ -346,6 +341,8 @@ impl Default for QueryConfig {
             agent_definition: None,
             model_registry: None,
             managed_agents: None,
+            run_budget: None,
+            budget_role: None,
             defer_advanced_tools: true,
             enabled_tools: None,
             continuation: crate::continuation::ContinuationMode::Default,
@@ -718,6 +715,101 @@ fn memory_lane<P>(
         Some(free) => Some((free, free_model.to_string())),
         None => session_provider.map(|provider| (provider, session_model.to_string())),
     }
+}
+
+/// Claim and spawn one background session-memory extraction for a cleanly
+/// completed turn.
+///
+/// Called on both the provider-streaming path (the default free mode) and the
+/// Anthropic accumulator path, before any compaction runs. The claim is taken
+/// synchronously so a second turn cannot start the same extraction while the
+/// detached task is in flight; the cursor advances only after the target file
+/// write succeeds.
+fn spawn_session_memory_extraction(
+    config: &QueryConfig,
+    tool_ctx: &clawde_tools::ToolContext,
+    messages: &[Message],
+    assistant_msg: &Message,
+    context_tokens: u64,
+    compact_provider: Option<&Arc<dyn LlmProvider>>,
+    event_tx: Option<&mpsc::UnboundedSender<QueryEvent>>,
+) {
+    if !config.session_state_owner {
+        return;
+    }
+    if !clawde_core::memdir::is_auto_memory_enabled(config.memory_enabled) {
+        return;
+    }
+    if tool_ctx.session_id.trim().is_empty() || tool_ctx.session_id == "pre-session" {
+        return;
+    }
+
+    let project = config
+        .working_directory
+        .clone()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| tool_ctx.working_dir.clone());
+    let project_root = clawde_core::git_utils::project_root(&project);
+    let target = project_root.join(".clawde").join("AGENTS.md");
+    let state_dir = clawde_core::config::Settings::state_dir();
+    let claim = match session_memory::claim_due_extraction(
+        messages,
+        &tool_ctx.session_id,
+        &state_dir,
+        session_memory::unix_now_secs(),
+    ) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return,
+        Err(error) => {
+            debug!(error = %error, "Could not claim session memory extraction");
+            return;
+        }
+    };
+
+    let free_provider = config
+        .provider_registry
+        .as_ref()
+        .and_then(|registry| registry.get(&clawde_core::ProviderId::new("free")).cloned());
+    let lane = memory_lane(
+        free_provider,
+        compact_provider.cloned(),
+        &clawde_api::providers::free::fast_free_model(&clawde_core::AuthStore::load()),
+        &config.model,
+    );
+    let Some((memory_provider, memory_model)) = lane else {
+        session_memory::abandon_claim(&claim);
+        return;
+    };
+
+    let extractor = session_memory::SessionMemoryExtractor::new(&memory_model);
+    let report_len_chars = assistant_msg.get_all_text().chars().count();
+    let event_tx_for_memory = event_tx.cloned();
+    // Tracked so the exit drain can wait for this durable write instead of
+    // losing it to runtime teardown (see pending_writes).
+    clawde_core::pending_writes::spawn(async move {
+        match session_memory::execute_claim(
+            &claim,
+            &extractor,
+            memory_provider.as_ref(),
+            &project_root,
+            &target,
+            context_tokens,
+            report_len_chars,
+        )
+        .await
+        {
+            Ok(added) if added > 0 => {
+                info!(count = added, path = %target.display(), "Session memories updated");
+                if let Some(tx) = event_tx_for_memory {
+                    let _ = tx.send(QueryEvent::MemoryUpdated(target.display().to_string()));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                debug!(error = %error, "Session memory extraction failed (non-fatal)");
+            }
+        }
+    });
 }
 
 /// Convert a canonical Clawde model ID into the upstream model ID expected by
@@ -2180,7 +2272,10 @@ fn resolve_persona_guidance_summary(
 ) -> Option<String> {
     let style_name = effective_persona_style_name(config, messages);
     clawde_core::output_styles::find_style(
-        &clawde_core::output_styles::all_styles(config_dir),
+        &clawde_core::output_styles::all_styles_for(
+            config_dir,
+            config.working_directory.as_deref(),
+        ),
         &style_name,
     )
     .and_then(|style| {
@@ -2884,6 +2979,75 @@ fn partial_blocks_from_stream(streamed: &[StreamedBlock]) -> Vec<ContentBlock> {
     blocks
 }
 
+/// Blocks to carry into the next request when a provider stream fails after
+/// emitting visible text and the recovery policy retries. Returns `None` when
+/// the interrupted attempt cannot be continued safely: a tool block was
+/// started (its arguments may be half-written) or no visible text was
+/// committed (e.g. thinking only).
+fn continuation_blocks_after_interrupt(streamed: &[StreamedBlock]) -> Option<Vec<ContentBlock>> {
+    if streamed
+        .iter()
+        .any(|block| matches!(block.kind, StreamedBlockKind::Tool))
+    {
+        return None;
+    }
+    let has_visible_text = streamed
+        .iter()
+        .any(|block| matches!(&block.kind, StreamedBlockKind::Text(text) if !text.is_empty()));
+    if !has_visible_text {
+        return None;
+    }
+    let blocks = partial_blocks_from_stream(streamed);
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+/// Remove the synthetic `[assistant partial, user continuation instruction]`
+/// pairs pushed for mid-stream continuation attempts and return the partial
+/// blocks in emission order. The pairs exist only to shape the next provider
+/// request; the canonical transcript stores one combined assistant message.
+fn take_continuation_prefix(messages: &mut Vec<Message>, rounds: &mut u32) -> Vec<ContentBlock> {
+    let mut groups: Vec<Vec<ContentBlock>> = Vec::new();
+    for _ in 0..*rounds {
+        let is_instruction = messages.last().is_some_and(|message| {
+            message.role == Role::User
+                && message.get_all_text() == clawde_api::STREAM_CONTINUATION_INSTRUCTION
+        });
+        if !is_instruction {
+            break;
+        }
+        messages.pop();
+        let Some(partial) = messages.pop() else {
+            break;
+        };
+        if partial.role != Role::Assistant {
+            messages.push(partial);
+            break;
+        }
+        let blocks = match partial.content {
+            clawde_core::types::MessageContent::Text(text) => vec![ContentBlock::Text { text }],
+            clawde_core::types::MessageContent::Blocks(blocks) => blocks,
+        };
+        groups.push(blocks);
+    }
+    *rounds = 0;
+    groups.into_iter().rev().flatten().collect()
+}
+
+/// Collapse any pending continuation pairs plus `tail` into one assistant
+/// message. Used when a continued turn ends (success, error, or cancel) so the
+/// transcript stays `[user, assistant]` with no synthetic continuation prompt.
+fn collapse_continuation_prefix(
+    messages: &mut Vec<Message>,
+    rounds: &mut u32,
+    tail: Vec<ContentBlock>,
+) {
+    let mut blocks = take_continuation_prefix(messages, rounds);
+    blocks.extend(tail);
+    if !blocks.is_empty() {
+        messages.push(Message::assistant_blocks(blocks));
+    }
+}
+
 /// Run the agentic query loop.
 ///
 /// This sends the conversation to the API, handles tool calls in a loop, and
@@ -2937,6 +3101,155 @@ pub async fn run_query_loop(
     outcome
 }
 
+struct ManagerCloseGuard(Arc<clawde_core::RunBudget>);
+
+impl Drop for ManagerCloseGuard {
+    fn drop(&mut self) {
+        self.0.close_manager();
+    }
+}
+
+enum DispatchBudgetFailure {
+    Exceeded(clawde_core::BudgetLimitExceeded),
+    UnknownPricing(String),
+}
+
+fn estimate_dispatch_input_tokens(
+    messages: &[Message],
+    system_prompt: &SystemPrompt,
+    tool_chars: usize,
+) -> u64 {
+    let message_tokens = compact::estimate_context_tokens(messages, None);
+    let system_chars = match system_prompt {
+        SystemPrompt::Text(text) => text.len(),
+        SystemPrompt::Blocks(blocks) => blocks.iter().map(|block| block.text.len()).sum(),
+    };
+    let extra_chars = system_chars.saturating_add(tool_chars) as u64;
+    message_tokens.saturating_add(extra_chars.div_ceil(4))
+}
+
+fn budget_pricing_for_dispatch(
+    provider_id: &str,
+    model_id: &str,
+    effective_model: &str,
+    model_registry: Option<&clawde_api::ModelRegistry>,
+) -> Result<clawde_core::cost::ModelPricing, String> {
+    use clawde_core::cost::ModelPricing;
+
+    if ModelPricing::is_unmetered_provider(provider_id) {
+        return Ok(ModelPricing::FREE);
+    }
+
+    if let Some(entry) = model_registry.and_then(|registry| registry.get(provider_id, model_id)) {
+        if let (Some(input), Some(output)) = (entry.cost_input, entry.cost_output) {
+            if [input, output].iter().all(|v| v.is_finite() && *v >= 0.0) {
+                if input == 0.0 && output == 0.0 {
+                    return Ok(ModelPricing::FREE);
+                }
+                let cache_write = entry
+                    .cost_cache_write
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(input);
+                let cache_read = entry
+                    .cost_cache_read
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(input);
+                return Ok(ModelPricing {
+                    input_per_mtk: input,
+                    output_per_mtk: output,
+                    cache_creation_per_mtk: cache_write,
+                    cache_read_per_mtk: cache_read,
+                });
+            }
+        }
+    }
+
+    let prefixed = format!("{provider_id}/{model_id}");
+    for candidate in [model_id, effective_model, prefixed.as_str()] {
+        if let Some(pricing) = ModelPricing::try_for_provider_model(provider_id, candidate) {
+            return Ok(pricing);
+        }
+    }
+
+    Err(format!(
+        "Cannot enforce USD budget: unknown pricing for provider '{provider_id}' model '{model_id}'. \
+         Add models.dev pricing data for this model or remove the USD budget cap."
+    ))
+}
+
+fn reserve_dispatch_budget(
+    budget: Option<&Arc<clawde_core::RunBudget>>,
+    role: &clawde_core::BudgetRole,
+    provider_id: &str,
+    model_id: &str,
+    effective_model: &str,
+    model_registry: Option<&clawde_api::ModelRegistry>,
+    estimated_input_tokens: u64,
+    max_tokens: u32,
+) -> Result<Option<clawde_core::BudgetLease>, DispatchBudgetFailure> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    let pricing =
+        budget_pricing_for_dispatch(provider_id, model_id, effective_model, model_registry)
+            .map_err(DispatchBudgetFailure::UnknownPricing)?;
+    let model = format!("{provider_id}/{model_id}");
+    budget
+        .reserve(
+            role.clone(),
+            model,
+            pricing,
+            estimated_input_tokens,
+            max_tokens,
+        )
+        .map(Some)
+        .map_err(DispatchBudgetFailure::Exceeded)
+}
+
+fn budget_failure_to_outcome(
+    failure: DispatchBudgetFailure,
+    event_tx: Option<&mpsc::UnboundedSender<QueryEvent>>,
+) -> QueryOutcome {
+    match failure {
+        DispatchBudgetFailure::Exceeded(limit) => {
+            if let Some(tx) = event_tx {
+                let _ = tx.send(QueryEvent::Status(format!(
+                    "Budget exceeded before dispatch: {limit} — request not sent."
+                )));
+            }
+            QueryOutcome::BudgetExceeded {
+                cost_usd: limit.spent_usd + limit.reserved_usd,
+                limit_usd: limit.limit_usd,
+            }
+        }
+        DispatchBudgetFailure::UnknownPricing(message) => {
+            if let Some(tx) = event_tx {
+                let _ = tx.send(QueryEvent::Status(message.clone()));
+            }
+            QueryOutcome::Error(ClaudeError::Api(message))
+        }
+    }
+}
+
+fn settle_dispatch_budget(
+    lease: Option<clawde_core::BudgetLease>,
+    usage: &UsageInfo,
+    event_tx: Option<&mpsc::UnboundedSender<QueryEvent>>,
+) -> Option<QueryOutcome> {
+    let lease = lease?;
+    let settled = lease.settle(usage);
+    let limit = settled.over_limit?;
+    if let Some(tx) = event_tx {
+        let _ = tx.send(QueryEvent::Status(format!(
+            "Budget limit reached: {limit} — stopping before more work."
+        )));
+    }
+    Some(QueryOutcome::BudgetExceeded {
+        cost_usd: limit.spent_usd,
+        limit_usd: limit.limit_usd,
+    })
+}
+
 async fn run_query_loop_inner(
     client: &clawde_api::AnthropicClient,
     messages: &mut Vec<Message>,
@@ -2959,6 +3272,32 @@ async fn run_query_loop_inner(
     // Carry the loop's effective effort so sub-agents (which build their own
     // QueryConfig from the ToolContext) inherit the parent's override.
     loop_ctx.effort = config.effort_level;
+    let budget_role = config
+        .budget_role
+        .clone()
+        .unwrap_or(clawde_core::BudgetRole::Manager);
+    let run_budget = if let Some(existing) = config.run_budget.clone() {
+        Some(existing)
+    } else {
+        match clawde_core::BudgetPolicy::resolve(
+            config.managed_agents.as_ref(),
+            config.max_budget_usd,
+        ) {
+            Ok(Some(policy)) => Some(Arc::new(clawde_core::RunBudget::new(policy))),
+            Ok(None) => None,
+            Err(error) => {
+                return QueryOutcome::Error(ClaudeError::Api(format!(
+                    "Invalid budget configuration: {error}"
+                )));
+            }
+        }
+    };
+    let _manager_close_guard = if matches!(budget_role, clawde_core::BudgetRole::Manager) {
+        run_budget.clone().map(ManagerCloseGuard)
+    } else {
+        None
+    };
+    loop_ctx.run_budget = run_budget.clone();
     let tool_ctx = &loop_ctx;
     let repository_map = crate::repo_map::build_repository_map(
         &tool_ctx.working_dir,
@@ -3212,6 +3551,12 @@ async fn run_query_loop_inner(
     let mut runtime_provider_override: Option<String> = None;
     // How many automatic retries remain when a stream stalls (no data for 45s).
     let mut retries_left: u32 = 2;
+    // Bounded mid-stream continuations for non-free providers: when a stream
+    // fails after committing visible text, carry that text into the next
+    // request with a continuation instruction instead of replaying the whole
+    // request, which would duplicate output the user already saw.
+    let mut stream_continuation_rounds: u32 = 0;
+    const MAX_STREAM_CONTINUATION_ROUNDS: u32 = 2;
     // Max-steps recovery: allow bounded continuation windows with tools before
     // falling back to the tool-less handoff summary. The continuation reuses the
     // same transcript, so provider/key rotation and fallback-model selection can
@@ -4321,9 +4666,10 @@ async fn run_query_loop_inner(
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>(),
-            compact::resolve_context_window(
+            compact::resolve_context_window_for_config(
                 config.model_registry.as_deref(),
-                "anthropic",
+                &tool_ctx.config,
+                tool_ctx.config.selected_provider_id(),
                 &config.model,
             ),
         );
@@ -4696,7 +5042,7 @@ async fn run_query_loop_inner(
                 // TUI /routing dialog reads cooldowns from the registry
                 // instance, so its `·cool Ns` tags would never appear. The
                 // registry's free provider IS rebuilt on config / key changes
-                // (/routing, /refresh, /connect, /keys, free-mode dialog) via
+                // (/routing, /connect, /keys, free-mode dialog) via
                 // rebuild_free, so runtime mutations are still picked up — the
                 // registry is the single source of truth for "free".
                 let runtime_provider = if provider_id_str == "free" {
@@ -5122,6 +5468,20 @@ async fn run_query_loop_inner(
                         provider_messages.push(Message::user(budget.clone()));
                     }
 
+                    let provider_tool_chars: usize = provider_tools
+                        .iter()
+                        .map(|t| {
+                            t.name.len() + t.description.len() + t.input_schema.to_string().len()
+                        })
+                        .sum();
+                    let provider_input_tokens = estimate_dispatch_input_tokens(
+                        &provider_messages,
+                        &system_for_provider,
+                        provider_tool_chars,
+                    );
+                    let attempt = run_journal
+                        .start_attempt(&provider_id_str, &model_id_str)
+                        .await;
                     let provider_request = clawde_api::ProviderRequest {
                         model: provider_request_model(&provider_id_str, &model_id_str),
                         messages: provider_messages,
@@ -5158,13 +5518,25 @@ async fn run_query_loop_inner(
                         strict_route: tool_model_switched && provider_id_str == "free",
                         routing_hints: Default::default(),
                     };
+                    let budget_lease = match reserve_dispatch_budget(
+                        run_budget.as_ref(),
+                        &budget_role,
+                        &provider_id_str,
+                        &model_id_str,
+                        &effective_model,
+                        config.model_registry.as_deref(),
+                        provider_input_tokens,
+                        effective_max_tokens,
+                    ) {
+                        Ok(lease) => lease,
+                        Err(failure) => {
+                            return budget_failure_to_outcome(failure, event_tx.as_ref());
+                        }
+                    };
 
                     // Use create_message_stream so the TUI receives real-time
                     // text deltas instead of waiting for the full response.
                     let request_has_images = messages_have_images(messages);
-                    let attempt = run_journal
-                        .start_attempt(&provider_id_str, &model_id_str)
-                        .await;
                     let mut stream = match provider.create_message_stream(provider_request).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -5302,6 +5674,14 @@ async fn run_query_loop_inner(
                                     }
                                 }
                             }
+                            // A continuation prefix from an earlier attempt was
+                            // already shown to the user; keep it in history
+                            // without the synthetic continuation prompt.
+                            let prefix =
+                                take_continuation_prefix(messages, &mut stream_continuation_rounds);
+                            if !prefix.is_empty() {
+                                messages.push(Message::assistant_blocks(prefix));
+                            }
                             error!(provider = %provider_id_str, error = %e, "Provider stream failed");
                             return QueryOutcome::Error(clawde_core::error::ClaudeError::Api(
                                 e.to_string(),
@@ -5348,6 +5728,13 @@ async fn run_query_loop_inner(
                     loop {
                         tokio::select! {
                             _ = cancel_token.cancelled() => {
+                                let prefix = take_continuation_prefix(
+                                    messages,
+                                    &mut stream_continuation_rounds,
+                                );
+                                if !prefix.is_empty() {
+                                    messages.push(Message::assistant_blocks(prefix));
+                                }
                                 return QueryOutcome::Cancelled;
                             }
                             _ = &mut provider_stall => {
@@ -5756,6 +6143,22 @@ async fn run_query_loop_inner(
                                 | crate::decide::Recovery::Replan
                                 | crate::decide::Recovery::Refresh
                         ) {
+                            // Continue the interrupted answer instead of
+                            // replaying the request: the user already saw the
+                            // streamed prefix, so a replay would duplicate it.
+                            let mut continued_after_interrupt = false;
+                            if stream_continuation_rounds < MAX_STREAM_CONTINUATION_ROUNDS {
+                                if let Some(partial) =
+                                    continuation_blocks_after_interrupt(&streamed_blocks)
+                                {
+                                    stream_continuation_rounds += 1;
+                                    continued_after_interrupt = true;
+                                    messages.push(Message::assistant_blocks(partial));
+                                    messages.push(Message::user(
+                                        clawde_api::STREAM_CONTINUATION_INSTRUCTION,
+                                    ));
+                                }
+                            }
                             retries_left -= 1;
                             request_retries += 1;
                             warn!(
@@ -5786,6 +6189,13 @@ async fn run_query_loop_inner(
                                 }
                                 tokio::select! {
                                     _ = cancel_token.cancelled() => {
+                                        let prefix = take_continuation_prefix(
+                                            messages,
+                                            &mut stream_continuation_rounds,
+                                        );
+                                        if !prefix.is_empty() {
+                                            messages.push(Message::assistant_blocks(prefix));
+                                        }
                                         return QueryOutcome::Cancelled;
                                     }
                                     _ = tokio::time::sleep(
@@ -5793,10 +6203,18 @@ async fn run_query_loop_inner(
                                     ) => {}
                                 }
                             } else if let Some(ref tx) = event_tx {
-                                let _ = tx.send(QueryEvent::Status(format!(
-                                    "Stream error ({recovery:?}) — retrying ({} left)…",
-                                    retries_left + 1
-                                )));
+                                let status = if continued_after_interrupt {
+                                    format!(
+                                        "Stream interrupted — continuing from where it stopped ({} left)…",
+                                        retries_left + 1
+                                    )
+                                } else {
+                                    format!(
+                                        "Stream error ({recovery:?}) — retrying ({} left)…",
+                                        retries_left + 1
+                                    )
+                                };
+                                let _ = tx.send(QueryEvent::Status(status));
                             }
                             turn -= 1;
                             continue;
@@ -5816,13 +6234,21 @@ async fn run_query_loop_inner(
                         // call cannot be paired with a `tool_result`, and a
                         // half-written one must never be executed.
                         let partial_blocks = partial_blocks_from_stream(&streamed_blocks);
-                        if !partial_blocks.is_empty() {
-                            messages.push(Message::assistant_blocks(partial_blocks));
-                        }
+                        collapse_continuation_prefix(
+                            messages,
+                            &mut stream_continuation_rounds,
+                            partial_blocks,
+                        );
                         return QueryOutcome::Error(ClaudeError::Api(format!(
                             "Provider '{}' stream error (model '{}'): {} (recovery: {recovery:?})",
                             provider_id_str, model_id_str, err
                         )));
+                    }
+
+                    if let Some(outcome) =
+                        settle_dispatch_budget(budget_lease, &usage, event_tx.as_ref())
+                    {
+                        return outcome;
                     }
 
                     // Trajectory sanitization on free-chain upstream switch
@@ -5967,12 +6393,32 @@ async fn run_query_loop_inner(
                                     "Model wrote a tool call as prose (<{tag}>); nudging it to use the provided tools…"
                                 )));
                             }
+                            if stream_continuation_rounds > 0 {
+                                let prefix = take_continuation_prefix(
+                                    messages,
+                                    &mut stream_continuation_rounds,
+                                );
+                                if !prefix.is_empty() {
+                                    messages.push(Message::assistant_blocks(prefix));
+                                }
+                            }
                             messages.push(Message::user(format!(
                                 "{PROSE_TOOL_NUDGE_MSG}\n\nOffending tag: <{tag}>"
                             )));
                             turn -= 1; // don't count the dead retry against the turn budget
                             continue;
                         }
+                    }
+
+                    // Fold any continuation prefixes into this assistant turn so
+                    // the transcript holds one combined reply and no synthetic
+                    // continuation user prompt.
+                    let continuation_prefix =
+                        take_continuation_prefix(messages, &mut stream_continuation_rounds);
+                    if !continuation_prefix.is_empty() {
+                        let mut merged = continuation_prefix;
+                        merged.extend(content_blocks);
+                        content_blocks = merged;
                     }
 
                     // Tool-call dialect telemetry for this turn: how its tool calls
@@ -6347,6 +6793,19 @@ async fn run_query_loop_inner(
                         tool_ctx.working_dir.clone(),
                     );
 
+                    spawn_session_memory_extraction(
+                        config,
+                        tool_ctx,
+                        messages,
+                        &assistant_msg,
+                        compact::estimate_context_tokens(
+                            messages,
+                            (usage.total_input() > 0).then_some(usage.total_input()),
+                        ),
+                        compact_provider.as_ref(),
+                        event_tx.as_ref(),
+                    );
+
                     continue_or_end!(assistant_msg, usage, stop_str.as_str());
                 } else if provider_id_str != "anthropic" {
                     // Non-Anthropic provider detected but no API key / credentials
@@ -6392,6 +6851,27 @@ async fn run_query_loop_inner(
 
         // Send to API
         debug!(turn, model = %effective_model, "Sending API request");
+        let anthropic_tool_chars = request
+            .tools
+            .as_ref()
+            .and_then(|tools| serde_json::to_string(tools).ok())
+            .map(|json| json.len())
+            .unwrap_or(0);
+        let anthropic_input_tokens =
+            estimate_dispatch_input_tokens(messages, &system, anthropic_tool_chars);
+        let budget_lease = match reserve_dispatch_budget(
+            run_budget.as_ref(),
+            &budget_role,
+            "anthropic",
+            request.model.as_str(),
+            &effective_model,
+            config.model_registry.as_deref(),
+            anthropic_input_tokens,
+            request.max_tokens,
+        ) {
+            Ok(lease) => lease,
+            Err(failure) => return budget_failure_to_outcome(failure, event_tx.as_ref()),
+        };
         let attempt = run_journal
             .start_attempt("anthropic", &effective_model)
             .await;
@@ -6596,6 +7076,10 @@ async fn run_query_loop_inner(
         // single compaction recovery doesn't cascade across subsequent turns.
         overflow_retries = 0;
 
+        if let Some(outcome) = settle_dispatch_budget(budget_lease, &usage, event_tx.as_ref()) {
+            return outcome;
+        }
+
         // Track costs
         cost_tracker.add_usage(
             usage.input_tokens,
@@ -6619,23 +7103,6 @@ async fn run_query_loop_inner(
             completed_at: Some(clawde_core::types::now_rfc3339_ms()),
             tool_dialect: None,
         });
-
-        // Budget guard: abort the loop if the configured USD cap is exceeded.
-        if let Some(limit) = config.max_budget_usd {
-            let spent = cost_tracker.total_cost_usd();
-            if spent >= limit {
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(QueryEvent::Status(format!(
-                        "Budget limit ${:.4} exceeded (spent ${:.4}) — stopping.",
-                        limit, spent
-                    )));
-                }
-                return QueryOutcome::BudgetExceeded {
-                    cost_usd: spent,
-                    limit_usd: limit,
-                };
-            }
-        }
 
         // Append assistant message to conversation
         run_journal
@@ -6826,10 +7293,11 @@ async fn run_query_loop_inner(
         // for every provider — 1M Gemini/GPT windows, 32k local models) and
         // fall back to the Claude-centric heuristic only when the registry has
         // no usable entry. All threshold logic below keys off this. (#216)
-        let context_window = compact::resolve_context_window(
+        let context_window = compact::resolve_context_window_for_config(
             config.model_registry.as_deref(),
             // The effective provider — free mode by default, never implicitly
             // anthropic (paid-only, explicit choice).
+            &tool_ctx.config,
             tool_ctx.config.selected_provider_id(),
             &config.model,
         );
@@ -6857,6 +7325,20 @@ async fn run_query_loop_inner(
                     });
                 }
             }
+        }
+
+        // Session memory runs before compaction can replace the transcript it
+        // needs: this path does not pass through the streaming branch above.
+        if stop == "end_turn" {
+            spawn_session_memory_extraction(
+                config,
+                tool_ctx,
+                messages,
+                &assistant_msg,
+                context_tokens,
+                compact_provider.as_ref(),
+                event_tx.as_ref(),
+            );
         }
 
         // Auto-compact: if context is near-full, summarise older messages now
@@ -6998,39 +7480,7 @@ async fn run_query_loop_inner(
                         }
                     }
                 } else if stop == "end_turn" || stop == "tool_use" {
-                    // Auto-extract memories before compaction to preserve important facts.
-                    // Based on Aider's ChatSummary pattern of extracting key facts before summarization.
-                    let extractor =
-                        crate::session_memory::SessionMemoryExtractor::new(&config.model);
-                    if crate::session_memory::SessionMemoryExtractor::should_extract(messages) {
-                        if let Ok(extracted) = extractor
-                            .extract_before_compact(messages, &tool_ctx.working_dir)
-                            .await
-                        {
-                            if !extracted.is_empty() {
-                                info!(
-                                    count = extracted.len(),
-                                    "Extracted memories before auto-compaction"
-                                );
-                                // Persist extracted memories to the local, git-ignored .clawde/AGENTS.md
-                                let agents_path =
-                                    tool_ctx.working_dir.join(".clawde").join("AGENTS.md");
-                                if let Err(e) =
-                                    crate::session_memory::SessionMemoryExtractor::persist(
-                                        &extracted,
-                                        &agents_path,
-                                        &tool_ctx.session_id,
-                                    )
-                                    .await
-                                {
-                                    warn!(error = %e, "Failed to persist extracted memories");
-                                }
-                            }
-                        }
-                    }
-
                     // Proactive auto-compact (original path, used when reactive compact is off).
-                    // Memories have been extracted above; now compact the context.
                     if let Some(new_msgs) = compact::auto_compact_if_needed(
                         cp.as_ref(),
                         messages,
@@ -7085,92 +7535,6 @@ async fn run_query_loop_inner(
                         &tool_ctx.config,
                         tool_ctx.working_dir.clone(),
                     );
-
-                    // Asynchronously extract and persist session memories if warranted.
-                    // Runs in a detached Tokio task so it doesn't block the query loop.
-                    if session_memory::SessionMemoryExtractor::should_extract(messages) {
-                        // Memory extraction runs on the fast free chain the
-                        // titler and synopsizer use — one cheap completion
-                        // against a free upstream, independent of the session
-                        // provider. The previous version built an Anthropic
-                        // client from `ANTHROPIC_API_KEY` and so silently did
-                        // nothing on the default free-mode setup. Falls back to
-                        // the session's own provider when the free chain is not
-                        // registered (e.g. a sub-agent with no free keys).
-                        // The memory lane: the fast free chain when it is
-                        // registered, otherwise the session provider (see
-                        // `memory_lane`).
-                        let free_provider = config.provider_registry.as_ref().and_then(|reg| {
-                            reg.get(&clawde_core::ProviderId::new("free")).cloned()
-                        });
-                        let lane = memory_lane(
-                            free_provider,
-                            compact_provider.clone(),
-                            &clawde_api::providers::free::fast_free_model(
-                                &clawde_core::AuthStore::load(),
-                            ),
-                            &config.model,
-                        );
-                        if let Some((memory_provider, memory_model)) = lane {
-                            let messages_clone = messages.clone();
-                            let working_dir_clone = tool_ctx.working_dir.clone();
-                            let session_id_clone = tool_ctx.session_id.clone();
-                            let event_tx_for_memory = event_tx.clone();
-                            // The signal `decide_memory` budgets on: the turn's
-                            // assembled context (free providers report
-                            // `input_tokens: 0`, so the estimate is the only
-                            // truthful measurement) and the length of the
-                            // report this turn produced.
-                            let tokens_used = context_tokens as usize;
-                            let report_len_chars = assistant_msg.get_all_text().chars().count();
-                            // Tracked so the exit drain can wait for this
-                            // durable write instead of losing it to runtime
-                            // teardown (see pending_writes).
-                            clawde_core::pending_writes::spawn(async move {
-                                let extractor =
-                                    session_memory::SessionMemoryExtractor::new(&memory_model);
-                                match extractor
-                                    .extract(
-                                        &messages_clone,
-                                        &working_dir_clone,
-                                        memory_provider.as_ref(),
-                                        tokens_used,
-                                        report_len_chars,
-                                    )
-                                    .await
-                                {
-                                    Ok(memories) if !memories.is_empty() => {
-                                        let target =
-                                            working_dir_clone.join(".clawde").join("AGENTS.md");
-                                        if let Err(e) =
-                                            session_memory::SessionMemoryExtractor::persist(
-                                                &memories,
-                                                &target,
-                                                &session_id_clone,
-                                            )
-                                            .await
-                                        {
-                                            tracing::warn!(
-                                                error = %e,
-                                                "Failed to persist session memories"
-                                            );
-                                        } else if let Some(tx) = event_tx_for_memory {
-                                            let _ = tx.send(QueryEvent::MemoryUpdated(
-                                                target.display().to_string(),
-                                            ));
-                                        }
-                                    }
-                                    Ok(_) => {} // no memories extracted
-                                    Err(e) => {
-                                        tracing::debug!(
-                                            error = %e,
-                                            "Session memory extraction failed (non-fatal)"
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                    }
 
                     // Trigger AutoDream consolidation check (non-blocking, best-effort).
                     // maybe_trigger() checks gates + acquires lock. If it returns
@@ -8113,6 +8477,42 @@ mod tests {
     }
 
     #[test]
+    fn continuation_requires_visible_text_and_no_tool_block() {
+        let text_only = vec![StreamedBlock {
+            index: 0,
+            kind: StreamedBlockKind::Text("half an answer".into()),
+        }];
+        let blocks =
+            continuation_blocks_after_interrupt(&text_only).expect("visible text can be continued");
+        assert!(matches!(&blocks[0], ContentBlock::Text { text } if text == "half an answer"));
+
+        let thinking_only = vec![StreamedBlock {
+            index: 0,
+            kind: StreamedBlockKind::Thinking {
+                text: "thinking".into(),
+                signature: String::new(),
+            },
+        }];
+        assert!(continuation_blocks_after_interrupt(&thinking_only).is_none());
+
+        let with_tool = vec![
+            StreamedBlock {
+                index: 0,
+                kind: StreamedBlockKind::Text("partial ".into()),
+            },
+            StreamedBlock {
+                index: 1,
+                kind: StreamedBlockKind::Tool,
+            },
+        ];
+        assert!(
+            continuation_blocks_after_interrupt(&with_tool).is_none(),
+            "a started tool block makes continuation unsafe"
+        );
+        assert!(continuation_blocks_after_interrupt(&[]).is_none());
+    }
+
+    #[test]
     fn guard_blocks_text_user_messages_only() {
         use clawde_core::types::MessageContent;
         // A typed user message with an instruction-override phrase trips it.
@@ -8458,7 +8858,7 @@ mod tests {
         clawde_core::dead_code_guard::assert_no_dead_pub_functions(env!("CARGO_MANIFEST_DIR"));
     }
 
-    fn make_config(sys: Option<&str>, append: Option<&str>) -> QueryConfig {
+    pub(super) fn make_config(sys: Option<&str>, append: Option<&str>) -> QueryConfig {
         QueryConfig {
             model: "claude-sonnet-4-6".to_string(),
             max_tokens: 4096,
@@ -8487,7 +8887,6 @@ mod tests {
             tool_result_budget: 50_000,
             effort_level: None,
             command_queue: None,
-            skill_index: None,
             max_budget_usd: None,
             fallback_model: None,
             tool_model: None,
@@ -8498,6 +8897,8 @@ mod tests {
             agent_definition: None,
             model_registry: None,
             managed_agents: None,
+            run_budget: None,
+            budget_role: None,
             defer_advanced_tools: true,
             enabled_tools: None,
             continuation: crate::continuation::ContinuationMode::Default,
@@ -9020,7 +9421,7 @@ mod tests {
         }
     }
 
-    fn deny_all_context() -> ToolContext {
+    pub(super) fn deny_all_context() -> ToolContext {
         ToolContext {
             working_dir: std::path::PathBuf::from("/workspace"),
             permission_mode: clawde_core::config::PermissionMode::Default,
@@ -9036,6 +9437,7 @@ mod tests {
             config: clawde_core::config::Config::default(),
             provider_registry: None,
             managed_agent_config: None,
+            run_budget: None,
             effort: None,
             completion_notifier: None,
             pending_permissions: None,
@@ -9536,7 +9938,7 @@ mod tests {
         }
     }
 
-    fn noop_tools() -> Vec<Box<dyn Tool>> {
+    pub(super) fn noop_tools() -> Vec<Box<dyn Tool>> {
         vec![Box::new(MockTool {
             name: "noop_tool",
             level: PermissionLevel::ReadOnly,
@@ -10156,6 +10558,158 @@ mod tests {
             Some(value) => std::env::set_var("CLAWDE_HOME", value),
             None => std::env::remove_var("CLAWDE_HOME"),
         }
+    }
+
+    /// Provider that serves a different scripted event list per call, so a
+    /// test can interrupt one stream and complete the continued one.
+    struct SequencedStreamProvider {
+        id: clawde_core::provider_id::ProviderId,
+        calls: Arc<StdMutex<usize>>,
+        requests: Arc<StdMutex<Vec<Vec<Message>>>>,
+        scripts: Vec<Vec<Result<clawde_api::StreamEvent, clawde_api::ProviderError>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl clawde_api::LlmProvider for SequencedStreamProvider {
+        fn id(&self) -> &clawde_core::provider_id::ProviderId {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "sequenced-stream"
+        }
+
+        async fn create_message(
+            &self,
+            _request: clawde_api::ProviderRequest,
+        ) -> Result<clawde_api::ProviderResponse, clawde_api::ProviderError> {
+            unimplemented!("these tests only use create_message_stream")
+        }
+
+        async fn create_message_stream(
+            &self,
+            request: clawde_api::ProviderRequest,
+        ) -> Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = Result<clawde_api::StreamEvent, clawde_api::ProviderError>,
+                        > + Send,
+                >,
+            >,
+            clawde_api::ProviderError,
+        > {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                let call = *calls;
+                *calls += 1;
+                call
+            };
+            self.requests.lock().unwrap().push(request.messages.clone());
+            let events = self.scripts.get(call).cloned().unwrap_or_default();
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        async fn health_check(
+            &self,
+        ) -> Result<clawde_api::ProviderStatus, clawde_api::ProviderError> {
+            Ok(clawde_api::ProviderStatus::Healthy)
+        }
+
+        fn capabilities(&self) -> clawde_api::ProviderCapabilities {
+            clawde_api::ProviderCapabilities {
+                streaming: true,
+                tool_calling: false,
+                thinking: false,
+                image_input: false,
+                pdf_input: false,
+                audio_input: false,
+                video_input: false,
+                caching: false,
+                structured_output: false,
+                system_prompt_style: clawde_api::SystemPromptStyle::TopLevel,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn continued_stream_interruption_produces_one_combined_assistant_message() {
+        use clawde_api::provider_types::StopReason;
+        use clawde_api::StreamEvent;
+        let calls = Arc::new(StdMutex::new(0));
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let provider = Arc::new(SequencedStreamProvider {
+            id: clawde_core::provider_id::ProviderId::new("mockprov"),
+            calls: calls.clone(),
+            requests: requests.clone(),
+            scripts: vec![
+                vec![
+                    Ok(StreamEvent::MessageStart {
+                        id: "m1".to_string(),
+                        model: "mock-model".to_string(),
+                        usage: UsageInfo::default(),
+                    }),
+                    Ok(StreamEvent::TextDelta {
+                        index: 0,
+                        text: "half ".to_string(),
+                    }),
+                    Err(clawde_api::ProviderError::ServerError {
+                        provider: clawde_core::provider_id::ProviderId::new("mockprov"),
+                        status: Some(503),
+                        message: "interrupted".to_string(),
+                        is_retryable: true,
+                    }),
+                ],
+                vec![
+                    Ok(StreamEvent::MessageStart {
+                        id: "m2".to_string(),
+                        model: "mock-model".to_string(),
+                        usage: UsageInfo::default(),
+                    }),
+                    Ok(StreamEvent::TextDelta {
+                        index: 0,
+                        text: "answer".to_string(),
+                    }),
+                    Ok(StreamEvent::MessageDelta {
+                        stop_reason: Some(StopReason::EndTurn),
+                        usage: None,
+                    }),
+                    Ok(StreamEvent::MessageStop),
+                ],
+            ],
+        });
+
+        let (outcome, messages) = drive_loop_with_scripted(provider, noop_tools()).await;
+        assert!(
+            matches!(outcome, QueryOutcome::EndTurn { .. }),
+            "expected EndTurn, got {outcome:?}"
+        );
+        assert_eq!(
+            messages.len(),
+            2,
+            "transcript must be one user turn plus one combined assistant turn: {messages:?}"
+        );
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[1].get_all_text(), "half answer");
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "one interrupted attempt plus one continuation"
+        );
+        let second = &requests[1];
+        assert_eq!(
+            second.len(),
+            3,
+            "continuation request carries partial assistant plus instruction: {second:?}"
+        );
+        assert_eq!(second[1].role, Role::Assistant);
+        assert_eq!(second[1].get_all_text(), "half ");
+        assert_eq!(second[2].role, Role::User);
+        assert_eq!(
+            second[2].get_all_text(),
+            clawde_api::STREAM_CONTINUATION_INSTRUCTION
+        );
     }
 
     /// Drive `run_query_loop` against a scripted-stream provider. Returns the
@@ -13979,7 +14533,7 @@ mod tests {
     /// `text/event-stream` body per inbound connection, in order. Lets a test
     /// drive the *Anthropic* terminal path (which uses the real client) without
     /// any network.
-    fn anthropic_sse_mock(bodies: Vec<String>) -> (String, Arc<StdMutex<Vec<String>>>) {
+    pub(super) fn anthropic_sse_mock(bodies: Vec<String>) -> (String, Arc<StdMutex<Vec<String>>>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -14013,7 +14567,7 @@ mod tests {
     }
 
     /// A complete Anthropic SSE body from `(event, data)` frames.
-    fn anthropic_sse_body(frames: &[(&str, &str)]) -> String {
+    pub(super) fn anthropic_sse_body(frames: &[(&str, &str)]) -> String {
         frames
             .iter()
             .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
@@ -14650,7 +15204,11 @@ mod tests {
 
 #[cfg(test)]
 mod instruction_pin_tests {
+    use super::tests::{
+        anthropic_sse_body, anthropic_sse_mock, deny_all_context, make_config, noop_tools, ENV_LOCK,
+    };
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
     fn user(text: &str) -> Message {
         Message::user(text.to_string())
@@ -14723,7 +15281,9 @@ mod instruction_pin_tests {
 
     #[test]
     fn compact_summary_without_current_instruction_yields_no_pin() {
-        let summary = user("<compact-summary>\n1. Primary Request and Intent:\n\n   [description]\n</compact-summary>");
+        let summary = user(
+            "<compact-summary>\n1. Primary Request and Intent:\n\n   [description]\n</compact-summary>",
+        );
         let messages = vec![summary, assistant("done"), tool_result_block("ok")];
         assert_eq!(build_instruction_pin(&messages), None);
     }
@@ -14804,5 +15364,324 @@ mod instruction_pin_tests {
             "got: {}",
             step_budget_warning_pin(1)
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Managed-run budget enforcement
+    // -------------------------------------------------------------------
+
+    struct BudgetStreamProvider {
+        id: clawde_core::provider_id::ProviderId,
+        calls: Arc<AtomicU32>,
+        events: Vec<Result<clawde_api::StreamEvent, clawde_api::ProviderError>>,
+        fail_immediately: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl clawde_api::LlmProvider for BudgetStreamProvider {
+        fn id(&self) -> &clawde_core::provider_id::ProviderId {
+            &self.id
+        }
+        fn name(&self) -> &str {
+            "budget-mock"
+        }
+
+        async fn create_message(
+            &self,
+            _request: clawde_api::ProviderRequest,
+        ) -> Result<clawde_api::ProviderResponse, clawde_api::ProviderError> {
+            unimplemented!("budget tests only use create_message_stream")
+        }
+
+        async fn create_message_stream(
+            &self,
+            _request: clawde_api::ProviderRequest,
+        ) -> Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = Result<clawde_api::StreamEvent, clawde_api::ProviderError>,
+                        > + Send,
+                >,
+            >,
+            clawde_api::ProviderError,
+        > {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.fail_immediately {
+                return Err(clawde_api::ProviderError::AuthFailed {
+                    provider: self.id.clone(),
+                    message: "test key rejected".to_string(),
+                });
+            }
+            let events = self.events.clone();
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        async fn health_check(
+            &self,
+        ) -> Result<clawde_api::ProviderStatus, clawde_api::ProviderError> {
+            Ok(clawde_api::ProviderStatus::Healthy)
+        }
+
+        fn capabilities(&self) -> clawde_api::ProviderCapabilities {
+            clawde_api::ProviderCapabilities {
+                streaming: true,
+                tool_calling: false,
+                thinking: false,
+                image_input: false,
+                pdf_input: false,
+                audio_input: false,
+                video_input: false,
+                caching: false,
+                structured_output: false,
+                system_prompt_style: clawde_api::SystemPromptStyle::TopLevel,
+            }
+        }
+    }
+
+    fn end_turn_events(
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Vec<Result<clawde_api::StreamEvent, clawde_api::ProviderError>> {
+        use clawde_api::provider_types::StopReason;
+        use clawde_api::StreamEvent;
+        vec![
+            Ok(StreamEvent::MessageStart {
+                id: "m1".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                usage: UsageInfo::default(),
+            }),
+            Ok(StreamEvent::ContentBlockStart {
+                index: 0,
+                content_block: ContentBlock::Text {
+                    text: String::new(),
+                },
+            }),
+            Ok(StreamEvent::TextDelta {
+                index: 0,
+                text: "budget test answer".to_string(),
+            }),
+            Ok(StreamEvent::MessageDelta {
+                stop_reason: Some(StopReason::EndTurn),
+                usage: Some(UsageInfo {
+                    input_tokens,
+                    output_tokens,
+                    ..Default::default()
+                }),
+            }),
+            Ok(StreamEvent::MessageStop),
+        ]
+    }
+
+    async fn drive_budget_loop(
+        provider: Arc<dyn clawde_api::LlmProvider>,
+        model: &str,
+        max_budget_usd: Option<f64>,
+        run_budget: Option<Arc<clawde_core::RunBudget>>,
+    ) -> (QueryOutcome, Vec<Message>) {
+        let mut registry = clawde_api::ProviderRegistry::new();
+        registry.register(provider);
+        let registry = Arc::new(registry);
+        let client = clawde_api::AnthropicClient::new(clawde_api::client::ClientConfig {
+            api_key: "test-key".to_string(),
+            ..Default::default()
+        })
+        .expect("build test client");
+        let mut ctx = deny_all_context();
+        ctx.config.provider = Some("mockprov".to_string());
+        let mut config = make_config(None, None);
+        config.model = model.to_string();
+        config.max_turns = 1;
+        config.provider_registry = Some(registry);
+        config.max_budget_usd = max_budget_usd;
+        config.run_budget = run_budget;
+        let mut messages = vec![Message::user("start")];
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_query_loop(
+                &client,
+                &mut messages,
+                &noop_tools(),
+                &ctx,
+                &config,
+                clawde_core::cost::CostTracker::new(),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            ),
+        )
+        .await
+        .expect("budget loop must not hang");
+        (outcome, messages)
+    }
+
+    #[tokio::test]
+    async fn provider_budget_stops_before_tools_when_settled_usage_exceeds_cap() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider = Arc::new(BudgetStreamProvider {
+            id: clawde_core::provider_id::ProviderId::new("mockprov"),
+            calls: calls.clone(),
+            events: end_turn_events(1_000_000, 0),
+            fail_immediately: false,
+        });
+        let (outcome, messages) =
+            drive_budget_loop(provider, "claude-sonnet-4-6", Some(0.2), None).await;
+        assert!(
+            matches!(outcome, QueryOutcome::BudgetExceeded { .. }),
+            "settled usage above the cap must stop the loop, got {outcome:?}"
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            messages.len(),
+            1,
+            "no assistant turn or tool work after overage"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_budget_refuses_before_dispatch() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider = Arc::new(BudgetStreamProvider {
+            id: clawde_core::provider_id::ProviderId::new("mockprov"),
+            calls: calls.clone(),
+            events: end_turn_events(1, 1),
+            fail_immediately: false,
+        });
+        let (outcome, _) =
+            drive_budget_loop(provider, "claude-sonnet-4-6", Some(0.000001), None).await;
+        assert!(matches!(outcome, QueryOutcome::BudgetExceeded { .. }));
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            0,
+            "the provider must not be called when the reservation cannot fit"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_budget_failed_request_releases_reservation() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider = Arc::new(BudgetStreamProvider {
+            id: clawde_core::provider_id::ProviderId::new("mockprov"),
+            calls: calls.clone(),
+            events: Vec::new(),
+            fail_immediately: true,
+        });
+        let policy = clawde_core::BudgetPolicy::resolve(None, Some(10.0))
+            .expect("valid policy")
+            .expect("active");
+        let budget = Arc::new(clawde_core::RunBudget::new(policy));
+        let (outcome, _) =
+            drive_budget_loop(provider, "claude-sonnet-4-6", None, Some(budget.clone())).await;
+        assert!(matches!(outcome, QueryOutcome::Error(_)));
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            budget.snapshot().reserved_usd,
+            0.0,
+            "a failed dispatch must release its reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_budget_free_model_records_tokens_at_zero_cost() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let provider = Arc::new(BudgetStreamProvider {
+            id: clawde_core::provider_id::ProviderId::new("mockprov"),
+            calls: calls.clone(),
+            events: end_turn_events(1234, 567),
+            fail_immediately: false,
+        });
+        let policy = clawde_core::BudgetPolicy::resolve(None, Some(0.000001))
+            .expect("valid policy")
+            .expect("active");
+        let budget = Arc::new(clawde_core::RunBudget::new(policy));
+        let (outcome, _) =
+            drive_budget_loop(provider, "free/auto", None, Some(budget.clone())).await;
+        assert!(matches!(outcome, QueryOutcome::EndTurn { .. }));
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        let snapshot = budget.snapshot();
+        assert_eq!(snapshot.total_spent_usd, 0.0);
+        assert_eq!(snapshot.tokens.input_tokens, 1234);
+        assert_eq!(snapshot.tokens.output_tokens, 567);
+    }
+
+    #[test]
+    fn budget_pricing_prices_prefixed_free_upstream_and_fails_closed_on_unknown() {
+        let free = budget_pricing_for_dispatch(
+            "groq",
+            "llama-3.3-70b-versatile",
+            "llama-3.3-70b-versatile",
+            None,
+        )
+        .expect("direct free-upstream provider must resolve to $0 pricing");
+        assert_eq!(free, clawde_core::cost::ModelPricing::FREE);
+        assert!(
+            budget_pricing_for_dispatch("openai", "mystery-model", "mystery-model", None).is_err(),
+            "unknown pricing must fail closed while a USD cap is active"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_budget_stops_after_settled_usage_exceeds_cap() {
+        let _g = ENV_LOCK.lock().await;
+        const START: &str = r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1000000,"output_tokens":0}}}"#;
+        let body = anthropic_sse_body(&[
+            ("message_start", START),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"budget answer"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":0}}"#,
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ]);
+        let (base, seen) = anthropic_sse_mock(vec![body]);
+        let client = clawde_api::AnthropicClient::new(clawde_api::client::ClientConfig {
+            api_key: "test-key".to_string(),
+            api_base: base,
+            ..Default::default()
+        })
+        .expect("test client");
+        let mut ctx = deny_all_context();
+        ctx.config.provider = Some("anthropic".to_string());
+        let config = QueryConfig {
+            model: "claude-sonnet-4-6".to_string(),
+            max_tokens: 1024,
+            max_budget_usd: Some(1.0),
+            max_turns: 1,
+            ..Default::default()
+        };
+        let mut messages = vec![Message::user("start")];
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_query_loop(
+                &client,
+                &mut messages,
+                &noop_tools(),
+                &ctx,
+                &config,
+                clawde_core::cost::CostTracker::new(),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            ),
+        )
+        .await
+        .expect("Anthropic budget loop must not hang");
+        assert!(
+            matches!(outcome, QueryOutcome::BudgetExceeded { .. }),
+            "Anthropic path must enforce the same settled cap, got {outcome:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(messages.len(), 1);
     }
 }

@@ -173,6 +173,22 @@ in place. A legacy top-level
 absent, but the nested value wins when both are set, so a stale top-level
 `mode` cannot override the TUI's choice.
 
+All canonical request options live under `config.provider_configs.ollama.options`:
+`num_ctx`, `num_predict`, `keep_alive`, `temperature`, `top_p`, `top_k`, `seed`,
+`stop`, `repeat_penalty`, `repeat_last_n`, `num_keep`, `presence_penalty`,
+`frequency_penalty`, `min_p`, `typical_p`, `tfs_z`, `mirostat`, `mirostat_tau`,
+and `mirostat_eta`. `/ollama` shows every option with its effective value and
+source (a Clawde override, or the model/server default reported by
+`/api/show`); `Enter` edits a custom value and `←/→` cycles presets. The
+same data is available headless with `/ollama options`, `/ollama set <option>
+<value>`, and `/ollama unset <option>`. An explicit `num_ctx` is authoritative
+for Clawde's context accounting: the query loop's request trimming,
+auto-compaction thresholds, footer context display, token warnings, `/context`,
+`/ctx-viz`, and `/diagnostics` all use it instead of the model registry or the
+fallback window. Writes mirror the canonical option map to a top-level
+`providers.ollama.options` block when present and clear removed keys from both
+locations.
+
 While Ollama is the active provider the footer shows a `VRAM: n/N GB` pill.
 `N` — the card total — is the one thing Ollama's API never reports, so it comes
 from the optional settings under the same
@@ -268,6 +284,14 @@ lint after each batch. Disable end-of-turn verification with `"enabled": false`.
 | `verify.skip_when_no_writes` | boolean | true | Skip verification on turns that only read/searched and wrote no files. |
 | `verify.timeout_secs` | integer | 180 | Per-command timeout in seconds. A hung command is killed and reported as a failure. |
 | `verify.container_image` | string | unset | Image used by the `container` sandbox. When set it wins over the `CLAWDE_VERIFY_IMAGE` env var and the per-language default, so a project can pin its own toolchain image (e.g. `node:20-slim`) in settings. |
+| `verify.semantic_model` | string | `free/auto` | Model route for the opt-in read-only semantic verifier and semantic fixer. Accepts `free/<model>` routes under Free Mode. When the active provider is `ollama`, accepts `ollama/<tag>` or a bare tag such as `ornith:tuned-32k`; leaving the default uses the session's configured Ollama model. Foreign-provider routes are rejected and fall back to the supported model for the active provider. |
+| `verify.semantic_retry_model` | string | unset | Retry route for the semantic verifier when the first response has no parseable verdict. Uses the same `free/...` or Ollama rules as `semantic_model`; empty reuses the primary route. |
+| `verify.semantic_max_turns` | integer | 3 | Maximum read-only AgentTool turns for one semantic review (bounded to 10). |
+| `verify.semantic_fix_max_turns` | integer | 5 | Maximum AgentTool turns for one patch-author semantic fix attempt (bounded to 10). |
+| `verify.semantic_max_attempts` | integer | 3 | Maximum semantic fix-and-reverify rounds (bounded to 5). |
+| `verify.semantic_fix_max_attempts` | integer | 3 | Maximum fresh patch-author attempts for one `fixable` verdict (bounded to 5). |
+
+When the selected provider is `ollama`, both `ollama/<model>` and a bare Ollama tag are valid for `verify.semantic_model`. A bare tag is normalized to `ollama/<tag>`, including namespaced tags such as `brnpistone/qwen3:latest`.
 
 Example:
 
@@ -479,7 +503,8 @@ following order (earlier = higher priority, later content is appended below):
 Files from all four locations are concatenated (separated by blank lines) into
 a single system-prompt fragment. If the same instruction appears at multiple
 levels, the narrower scope (Project/Local) effectively wins because it appears
-later in the prompt.
+later in the prompt. A top-level memory file larger than 64 KB is skipped with
+a warning.
 
 ### CLAUDE.md compatibility
 
@@ -523,7 +548,7 @@ AGENTS.md files support `@include` to pull in content from other files:
 ```
 
 Paths may be relative to the including file, absolute, or tilde-expanded.
-Circular includes are detected and skipped. Files larger than 40 KB are
+Circular includes are detected and skipped. Files larger than 64 KB are
 skipped with a warning comment.
 
 ### Disabling AGENTS.md loading
@@ -658,8 +683,8 @@ User-defined slash commands can be added to the `commands` map:
 |-------|-------------|
 | `template` | Template string. `$ARGUMENTS` is replaced with whatever the user types after the command name. |
 | `description` | Short description shown in `/help`. |
-| `agent` | Optional named agent to use (e.g. `"plan"`, `"build"`, `"explore"`). |
-| `model` | Optional model override for this command. |
+| `agent` | Optional named agent for this command's turn (e.g. `"plan"`, `"build"`, `"explore"`). Applies to that turn only, in interactive and headless runs. |
+| `model` | Optional model override for this command's turn. Overrides the agent's model when `agent` is set. |
 
 Use the command with `/review path/to/file.rs`.
 
@@ -705,6 +730,8 @@ You can define custom agents in `settings.json`:
 | `visible` | boolean | Whether to show in autocomplete. Default: true. |
 | `max_turns` | integer \| null | Maximum agentic turns. |
 | `color` | string \| null | ANSI display color: `"cyan"`, `"magenta"`, `"green"`, `"yellow"`, etc. |
+| `tools` | string array | Tool allowlist applied after the access filter. Names are case-insensitive; empty means all tools the access tier allows. |
+| `memory_scope` | string \| null | `"none"` stops project-memory injection for the agent. Other values keep the current project store and have no separate effect yet. |
 
 Invoke an agent with `@agentname` in the TUI or `--agent agentname` on the CLI.
 
@@ -720,10 +747,10 @@ The `managed_agents` key stores the managed-agents architecture configuration se
   "manager_model": "anthropic/claude-opus-4-6",
   "executor_model": "anthropic/claude-sonnet-4-6",
   "executor_max_turns": 20,
-  "max_concurrent": 3,
+  "max_concurrent_executors": 3,
   "executor_isolation": true,
   "budget_split": {
-    "type": "Percentage",
+    "type": "percentage",
     "manager_pct": 20
   },
   "total_budget_usd": 5.00
@@ -734,11 +761,11 @@ The `managed_agents` key stores the managed-agents architecture configuration se
 
 | Type | JSON | Description |
 |------|------|-------------|
-| `SharedPool` | `{ "type": "SharedPool" }` | All agents draw from a single pool |
-| `Percentage` | `{ "type": "Percentage", "manager_pct": 20 }` | Manager gets N% of total budget |
-| `FixedCaps` | `{ "type": "FixedCaps", "manager_usd": 0.50, "executor_usd": 2.00 }` | Hard USD caps per role |
+| `shared_pool` | `{ "type": "shared_pool" }` | All agents draw from a single pool |
+| `percentage` | `{ "type": "percentage", "manager_pct": 20 }` | Manager gets N% of total budget |
+| `fixed_caps` | `{ "type": "fixed_caps", "manager_usd": 0.50, "executor_usd": 2.00 }` | Per-role USD caps |
 
-Configure via `/managed-agents configure` or `/managed-agents preset <name>`. Set `enabled: false` to disable without removing the configuration.
+Configure via `/managed-agents configure` or `/managed-agents preset <name>`. Set `enabled: false` to disable without removing the configuration. Configured caps are validated before saving and enforced before provider dispatch. Budgets are per top-level run, priced by the actual provider/model that serves each request, and shared by the manager and executors. Free models cost `$0.00`; their token use is still recorded in the run ledger and the lifetime `free-usage.json` ledger. Token-only caps are not configured yet.
 
 ---
 

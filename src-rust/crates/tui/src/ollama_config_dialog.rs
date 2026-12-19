@@ -127,17 +127,19 @@ pub struct OllamaConfigDialogState {
     /// Connectivity mode for the session: Online (network tools allowed) or
     /// Isolated (network tools blocked). Applied immediately on change.
     pub mode_isolated: bool,
-    /// Canonical Ollama request options, preset-label keyed (see
-    /// `clawde_api::providers::ollama_options`). Empty string = unset
+    /// Canonical Ollama request options, display-label keyed (see
+    /// `clawde_api::providers::ollama_options`). Missing key = unset
     /// ("Ollama/model default").
-    pub num_ctx_label: String,
-    pub num_predict_label: String,
-    pub keep_alive_label: String,
-    pub temperature_label: String,
-    pub top_p_label: String,
-    /// Which common-option row is focused while the Options field is active
-    /// (index into `OPTION_KEYS_ORDER`).
+    pub option_labels: std::collections::HashMap<String, String>,
+    /// Which option row is focused while the Options field is active
+    /// (index into `OLLAMA_OPTION_SPECS`).
     pub option_key_idx: usize,
+    /// First visible option row in the scrollable options viewport.
+    pub option_scroll_offset: usize,
+    /// Text being edited for the focused option (Enter on Options).
+    pub option_edit_input: String,
+    /// Validation error for the current option edit, shown in the dialog.
+    pub option_edit_error: Option<String>,
     /// Cursor position within the active field (byte index).
     pub cursor_pos: usize,
     pub active_field: OllamaConfigField,
@@ -197,12 +199,11 @@ impl OllamaConfigDialogState {
             host_url_input: String::new(),
             model_input: String::new(),
             mode_isolated: false,
-            num_ctx_label: String::new(),
-            num_predict_label: String::new(),
-            keep_alive_label: String::new(),
-            temperature_label: String::new(),
-            top_p_label: String::new(),
+            option_labels: std::collections::HashMap::new(),
             option_key_idx: 0,
+            option_scroll_offset: 0,
+            option_edit_input: String::new(),
+            option_edit_error: None,
             cursor_pos: 0,
             active_field: OllamaConfigField::Host,
             phase: OllamaConfigPhase::Default,
@@ -347,87 +348,88 @@ impl OllamaConfigDialogState {
     ) {
         use clawde_api::providers::ollama_options as oo;
         self.mode_isolated = mode_isolated;
-        let seed = |key: &str| -> String {
-            options
-                .get(key)
-                .and_then(|v| oo::normalize_common_option(key, v))
-                .map(|v| oo::common_option_label(key, &v))
-                .unwrap_or_default()
-        };
-        self.num_ctx_label = seed("num_ctx");
-        self.num_predict_label = seed("num_predict");
-        self.keep_alive_label = seed("keep_alive");
-        self.temperature_label = seed("temperature");
-        self.top_p_label = seed("top_p");
+        self.option_labels.clear();
+        for spec in oo::OLLAMA_OPTION_SPECS {
+            if let Some(value) = options
+                .get(spec.key)
+                .and_then(|v| oo::normalize_option_value(spec.key, v))
+            {
+                self.option_labels.insert(
+                    spec.key.to_string(),
+                    oo::format_option_value(spec.key, &value),
+                );
+            }
+        }
+        self.option_scroll_offset = 0;
+        self.option_edit_error = None;
     }
 
-    /// The common-option rows in display order (key, current label). The
-    /// value `""` means unset — "Ollama/model default" in the UI.
-    pub const OPTION_KEYS_ORDER: [&str; 5] = [
-        "num_ctx",
-        "num_predict",
-        "keep_alive",
-        "temperature",
-        "top_p",
-    ];
+    /// Rows visible at once in the scrollable request-options viewport.
+    pub const OPTION_VIEWPORT_ROWS: usize = 8;
 
-    fn option_label(&self, key: &str) -> &str {
-        match key {
-            "num_ctx" => &self.num_ctx_label,
-            "num_predict" => &self.num_predict_label,
-            "keep_alive" => &self.keep_alive_label,
-            "temperature" => &self.temperature_label,
-            "top_p" => &self.top_p_label,
-            _ => "",
+    /// The canonical option keys in display order.
+    pub fn option_keys() -> Vec<&'static str> {
+        clawde_api::providers::ollama_options::OLLAMA_OPTION_SPECS
+            .iter()
+            .map(|spec| spec.key)
+            .collect()
+    }
+
+    /// Current display label for an option; empty means unset.
+    pub fn option_label(&self, key: &str) -> &str {
+        self.option_labels
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Set (or clear, for an empty label) an option's display label.
+    pub fn set_option_label_text(&mut self, key: &str, label: &str) {
+        if label.is_empty() {
+            self.option_labels.remove(key);
+        } else {
+            self.option_labels
+                .insert(key.to_string(), label.to_string());
         }
     }
 
-    fn set_option_label(&mut self, key: &str, label: String) {
-        match key {
-            "num_ctx" => self.num_ctx_label = label,
-            "num_predict" => self.num_predict_label = label,
-            "keep_alive" => self.keep_alive_label = label,
-            "temperature" => self.temperature_label = label,
-            "top_p" => self.top_p_label = label,
-            _ => {}
+    /// Key of the currently focused option row.
+    pub fn focused_option_key(&self) -> &'static str {
+        let keys = Self::option_keys();
+        keys.get(self.option_key_idx).copied().unwrap_or(keys[0])
+    }
+
+    fn ensure_option_visible(&mut self) {
+        if self.option_key_idx < self.option_scroll_offset {
+            self.option_scroll_offset = self.option_key_idx;
+        } else if self.option_key_idx >= self.option_scroll_offset + Self::OPTION_VIEWPORT_ROWS {
+            self.option_scroll_offset = self
+                .option_key_idx
+                .saturating_sub(Self::OPTION_VIEWPORT_ROWS - 1);
         }
     }
 
     /// Move the option sub-cursor (j/k while the Options field is active).
     pub fn move_option_key(&mut self, delta: i32) {
-        let len = Self::OPTION_KEYS_ORDER.len() as i32;
+        let len = Self::option_keys().len() as i32;
         let next = (self.option_key_idx as i32 + delta).rem_euclid(len);
         self.option_key_idx = next as usize;
+        self.ensure_option_visible();
     }
 
     /// Cycle the focused option's value through its preset list, wrapping
-    /// through unset. Left/Right while the Options field is active.
+    /// through unset. Left/Right while the Options field is active. Options
+    /// without presets (seed, stop) are edited with Enter instead.
     pub fn cycle_option_value(&mut self, direction: i32) {
         use clawde_api::providers::ollama_options as oo;
-        let key = Self::OPTION_KEYS_ORDER[self.option_key_idx];
-        let presets: Vec<String> = match key {
-            "num_ctx" => oo::OLLAMA_CTX_PRESETS
-                .iter()
-                .map(|(l, _)| l.to_string())
-                .collect(),
-            "num_predict" => oo::OLLAMA_PREDICT_PRESETS
-                .iter()
-                .map(|(l, _)| l.to_string())
-                .collect(),
-            "keep_alive" => oo::OLLAMA_KEEP_ALIVE_PRESETS
-                .iter()
-                .map(|(l, _)| l.to_string())
-                .collect(),
-            "temperature" => oo::OLLAMA_TEMPERATURE_PRESETS
-                .iter()
-                .map(|(l, _)| l.to_string())
-                .collect(),
-            "top_p" => oo::OLLAMA_TOP_P_PRESETS
-                .iter()
-                .map(|(l, _)| l.to_string())
-                .collect(),
-            _ => return,
-        };
+        let key = self.focused_option_key();
+        let presets: Vec<String> = oo::option_presets(key)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        if presets.is_empty() {
+            return;
+        }
         // "" (unset) first, then presets, wrapping both directions. A custom
         // value (raw set, label not a preset) occupies its own slot right
         // after unset so cycling away is explicit: forward lands on the first
@@ -445,7 +447,81 @@ impl OllamaConfigDialogState {
         } else {
             (idx + all.len() - 1) % all.len()
         };
-        self.set_option_label(key, all[next].clone());
+        self.set_option_label_text(key, &all[next]);
+    }
+
+    /// Server/modelfile-reported default for an option, if the last probe
+    /// returned one. `num_ctx` falls back to the architecture context limit.
+    pub fn server_value(&self, key: &str) -> Option<String> {
+        let info = self.server_info.as_ref()?;
+        if let Some((_, value)) = info
+            .params
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            return Some(value.clone());
+        }
+        if key == "num_ctx" {
+            return info.context_length.map(|ctx| ctx.to_string());
+        }
+        None
+    }
+
+    /// Raw editable text for the focused option (Enter on Options).
+    fn option_edit_seed(&self, key: &str) -> String {
+        use clawde_api::providers::ollama_options as oo;
+        let label = self.option_label(key);
+        if label.is_empty() {
+            return String::new();
+        }
+        match oo::parse_option_input(key, label) {
+            Ok(Some(value)) => {
+                if key == "stop" {
+                    return match oo::normalize_stop(&value) {
+                        Ok(serde_json::Value::Array(items)) => items
+                            .iter()
+                            .filter_map(|item| item.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        _ => label.to_string(),
+                    };
+                }
+                match value.as_f64() {
+                    Some(number) => number.to_string(),
+                    None => value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string()),
+                }
+            }
+            _ => label.to_string(),
+        }
+    }
+
+    /// Validate and commit the focused option's edit buffer. Empty input
+    /// clears the override. On error the buffer and error message stay so
+    /// the user can correct the value without retyping.
+    pub fn commit_option_edit(&mut self) -> Result<(), String> {
+        use clawde_api::providers::ollama_options as oo;
+        let key = self.focused_option_key();
+        let input = self.option_edit_input.clone();
+        match oo::parse_option_input(key, &input) {
+            Ok(Some(value)) => {
+                let label = oo::format_option_value(key, &value);
+                self.option_labels.insert(key.to_string(), label);
+                self.option_edit_error = None;
+                Ok(())
+            }
+            Ok(None) => {
+                self.option_labels.remove(key);
+                self.option_edit_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.option_edit_error = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     /// Toggle the connectivity mode row (Online ↔ Isolated). The caller
@@ -454,37 +530,36 @@ impl OllamaConfigDialogState {
         self.mode_isolated = !self.mode_isolated;
     }
 
-    /// The canonical raw option map for the five common rows: the display
-    /// labels parsed back through the centralized parsers. Empty string
-    /// labels mean unset and are omitted, matching the omit-unless-set
-    /// persistence rule. This is the single conversion point the preview and
-    /// the settings writer both consume, so they can never disagree.
-    pub fn common_options_map(&self) -> serde_json::Map<String, serde_json::Value> {
+    /// The canonical raw option map for every edited row: the display
+    /// labels parsed back through the centralized parsers. Missing keys mean
+    /// unset and are omitted, matching the omit-unless-set persistence rule.
+    /// This is the single conversion point the preview and the settings
+    /// writer both consume, so they can never disagree.
+    pub fn options_map(&self) -> serde_json::Map<String, serde_json::Value> {
         use clawde_api::providers::ollama_options as oo;
         let mut raw = serde_json::Map::new();
-        if let Some(n) = oo::label_to_num_ctx(&self.num_ctx_label) {
-            raw.insert("num_ctx".to_string(), serde_json::json!(n));
-        }
-        if let Some(n) = oo::label_to_num_predict(&self.num_predict_label) {
-            raw.insert("num_predict".to_string(), serde_json::json!(n));
-        }
-        if let Some(n) = oo::label_to_keep_alive(&self.keep_alive_label) {
-            raw.insert("keep_alive".to_string(), serde_json::json!(n));
-        }
-        if let Some(t) = oo::label_to_temperature(&self.temperature_label) {
-            raw.insert("temperature".to_string(), serde_json::json!(t));
-        }
-        if let Some(t) = oo::label_to_top_p(&self.top_p_label) {
-            raw.insert("top_p".to_string(), serde_json::json!(t));
+        for spec in oo::OLLAMA_OPTION_SPECS {
+            let label = self.option_label(spec.key);
+            if label.is_empty() {
+                continue;
+            }
+            if let Ok(Some(value)) = oo::parse_option_input(spec.key, label) {
+                raw.insert(spec.key.to_string(), value);
+            }
         }
         raw
+    }
+
+    /// Compatibility alias for the pre-expansion common-options accessor.
+    pub fn common_options_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.options_map()
     }
 
     /// The effective-options preview rows (label, applied status) from
     /// the centralized helper — spec §Option defaults and UI priorities.
     pub fn effective_preview_rows(&self) -> Vec<(String, String)> {
         use clawde_api::providers::ollama_options as oo;
-        oo::effective_preview(&self.common_options_map())
+        oo::effective_preview(&self.options_map())
     }
 
     /// The loaded entry matching `name`. Ollama treats a bare tag as
@@ -522,6 +597,9 @@ impl OllamaConfigDialogState {
         self.model_input = current_model.unwrap_or_default();
         self.cursor_pos = 0;
         self.option_key_idx = 0;
+        self.option_scroll_offset = 0;
+        self.option_edit_input.clear();
+        self.option_edit_error = None;
         self.active_field = OllamaConfigField::Host;
         self.phase = OllamaConfigPhase::Default;
         self.models.clear();
@@ -555,32 +633,40 @@ impl OllamaConfigDialogState {
         self.discovery_checked = false;
         self.auto_host_prompted = false;
         self.health = HealthStatus::Untested;
+        self.option_edit_input.clear();
+        self.option_edit_error = None;
         self.vim_search.reset();
     }
 
-    /// Enter edit mode for the active field.
+    /// Enter edit mode for the active field. Mode and Servers are value rows;
+    /// Options enters a text editor for the focused option value.
     pub fn start_edit(&mut self) {
-        // Only free-text fields get a cursor; Mode/Options/Servers are
-        // value rows.
         match self.active_field {
-            OllamaConfigField::Host | OllamaConfigField::Model => {}
-            OllamaConfigField::Mode | OllamaConfigField::Options | OllamaConfigField::Servers => {
-                return
-            }
+            OllamaConfigField::Mode | OllamaConfigField::Servers => return,
+            OllamaConfigField::Host | OllamaConfigField::Model | OllamaConfigField::Options => {}
+        }
+        if self.active_field == OllamaConfigField::Options {
+            let key = self.focused_option_key();
+            self.option_edit_input = self.option_edit_seed(key);
+            self.option_edit_error = None;
+            self.cursor_pos = self.option_edit_input.len();
+        } else {
+            self.cursor_pos = match self.active_field {
+                OllamaConfigField::Host => self.host_url_input.len(),
+                OllamaConfigField::Model => self.model_input.len(),
+                OllamaConfigField::Mode
+                | OllamaConfigField::Options
+                | OllamaConfigField::Servers => 0,
+            };
         }
         self.phase = OllamaConfigPhase::EditField(self.active_field);
-        // Set cursor to end of current text
-        self.cursor_pos = match self.active_field {
-            OllamaConfigField::Host => self.host_url_input.len(),
-            OllamaConfigField::Model => self.model_input.len(),
-            OllamaConfigField::Mode | OllamaConfigField::Options | OllamaConfigField::Servers => 0,
-        };
         self.vim_search.enter_insert();
     }
 
     /// Return to default view from edit mode.
     pub fn cancel_edit(&mut self) {
         self.phase = OllamaConfigPhase::Default;
+        self.option_edit_error = None;
         self.vim_search.reset();
     }
 
@@ -648,10 +734,13 @@ impl OllamaConfigDialogState {
                     self.model_input.insert(self.cursor_pos, c);
                     self.cursor_pos += c.len_utf8();
                 }
-                // Mode/Options/Servers rows have no text cursor.
-                OllamaConfigField::Mode
-                | OllamaConfigField::Options
-                | OllamaConfigField::Servers => {}
+                OllamaConfigField::Options => {
+                    self.option_edit_input.insert(self.cursor_pos, c);
+                    self.cursor_pos += c.len_utf8();
+                    self.option_edit_error = None;
+                }
+                // Mode/Servers rows have no text cursor.
+                OllamaConfigField::Mode | OllamaConfigField::Servers => {}
             }
         }
     }
@@ -684,10 +773,19 @@ impl OllamaConfigDialogState {
                     self.model_input.drain(prev_char_start..self.cursor_pos);
                     self.cursor_pos = prev_char_start;
                 }
-                // Mode/Options/Servers rows have no text cursor.
-                OllamaConfigField::Mode
-                | OllamaConfigField::Options
-                | OllamaConfigField::Servers => {}
+                OllamaConfigField::Options => {
+                    let prev_char_start = self.option_edit_input[..self.cursor_pos]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    self.option_edit_input
+                        .drain(prev_char_start..self.cursor_pos);
+                    self.cursor_pos = prev_char_start;
+                    self.option_edit_error = None;
+                }
+                // Mode/Servers rows have no text cursor.
+                OllamaConfigField::Mode | OllamaConfigField::Servers => {}
             }
         }
     }
@@ -700,6 +798,7 @@ impl OllamaConfigDialogState {
         let text = match self.phase {
             OllamaConfigPhase::EditField(OllamaConfigField::Host) => &self.host_url_input,
             OllamaConfigPhase::EditField(OllamaConfigField::Model) => &self.model_input,
+            OllamaConfigPhase::EditField(OllamaConfigField::Options) => &self.option_edit_input,
             _ => return,
         };
         let prev_char_start = text[..self.cursor_pos]
@@ -715,6 +814,7 @@ impl OllamaConfigDialogState {
         let text = match self.phase {
             OllamaConfigPhase::EditField(OllamaConfigField::Host) => &self.host_url_input,
             OllamaConfigPhase::EditField(OllamaConfigField::Model) => &self.model_input,
+            OllamaConfigPhase::EditField(OllamaConfigField::Options) => &self.option_edit_input,
             _ => return,
         };
         if self.cursor_pos >= text.len() {
@@ -994,10 +1094,10 @@ fn render_default_view(
 
     render_dark_overlay(frame, area);
 
-    let width = 62u16.min(area.width.saturating_sub(4));
-    // Room for the Servers row, the server-reported block (version + up to 3
-    // params), and the VRAM-probe line.
-    let height = 27u16;
+    let width = 64u16.min(area.width.saturating_sub(4));
+    // Fits a 24-row terminal: title, connection rows, 8-row option viewport,
+    // detail line, loaded/VRAM lines, and the hint row.
+    let height = 24u16.min(area.height.saturating_sub(2)).max(10);
     let dialog_area = centered_rect(width, height, area);
     state.last_rect.set(dialog_area);
     render_dialog_bg(frame, dialog_area);
@@ -1108,9 +1208,9 @@ fn render_default_view(
     // Mode row (spec §TUI layout: run mode with tool-access explanation)
     let mode_indicator = if is_mode_selected { "▸" } else { " " };
     let (mode_label, mode_detail) = if state.mode_isolated {
-        ("Isolated", "— network tools blocked")
+        ("Isolated", " — network tools blocked")
     } else {
-        ("Online", "— network tools allowed")
+        ("Online", " — network tools allowed")
     };
     lines.push(Line::from(vec![
         Span::styled(
@@ -1121,80 +1221,116 @@ fn render_default_view(
         Span::styled(mode_detail, Style::default().fg(dim)),
     ]));
 
-    // Common options rows (spec §Common controls: expanded by default,
-    // frequency-ordered). j/k over rows, ←/→ cycles the value.
-    let options_indicator = if is_options_selected { "▸" } else { " " };
-    for (row_idx, key) in OllamaConfigDialogState::OPTION_KEYS_ORDER
-        .iter()
-        .enumerate()
-    {
+    // Scrollable request-options viewport. Every canonical Ollama option is
+    // listed with its effective value and source: a Clawde override wins,
+    // otherwise the last server/modelfile value is shown as default. j/k
+    // moves between rows, ←/→ cycles presets, Enter edits a custom value.
+    let specs = clawde_api::providers::ollama_options::OLLAMA_OPTION_SPECS;
+    let total_options = specs.len();
+    let viewport = OllamaConfigDialogState::OPTION_VIEWPORT_ROWS;
+    let start = state
+        .option_scroll_offset
+        .min(total_options.saturating_sub(viewport));
+    let end = (start + viewport).min(total_options);
+    let mut heading_left = format!(" Request options {}-{}/{}", start + 1, end, total_options);
+    if state.option_edit_error.is_some() {
+        heading_left.push_str(" !");
+    }
+    let mut heading_right = String::new();
+    if let Some(info) = state.server_info.as_ref() {
+        let version = info.version.as_deref().unwrap_or("unknown");
+        heading_right = format!("server {version}");
+        if let Some(ctx) = info.context_length {
+            heading_right.push_str(&format!(" · ctx max {ctx}"));
+        }
+    }
+    lines.push(Line::from(vec![
+        Span::styled(
+            heading_left,
+            Style::default().fg(pink).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "{:>width$}",
+                heading_right,
+                width = inner.width.saturating_sub(24) as usize
+            ),
+            Style::default().fg(dim),
+        ),
+    ]));
+    for (row_idx, spec) in specs.iter().enumerate().skip(start).take(end - start) {
+        let key = spec.key;
         let label = state.option_label(key);
-        let display = if label.is_empty() {
-            "Ollama/model default".to_string()
+        let configured = !label.is_empty();
+        let server_default = state.server_value(key);
+        let (display_raw, source) = if configured {
+            (label.to_string(), "Clawde")
+        } else if let Some(value) = server_default.as_deref() {
+            (value.to_string(), "model default")
         } else {
-            label.to_string()
+            ("Ollama default".to_string(), "model default")
         };
+        let display: String = display_raw.chars().take(19).collect();
         let focused = is_options_selected && row_idx == state.option_key_idx;
         let prefix = if focused { "›" } else { " " };
+        let key_style = if focused {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(muted)
+        };
         let value_style = if focused {
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD)
-        } else if label.is_empty() {
-            Style::default().fg(dim)
+        } else if configured {
+            Style::default().fg(Color::Rgb(200, 200, 200))
         } else {
-            Style::default().fg(muted)
+            Style::default().fg(dim)
+        };
+        let source_style = if configured {
+            Style::default().fg(Color::Rgb(76, 175, 80))
+        } else {
+            Style::default().fg(dim)
         };
         lines.push(Line::from(vec![
             Span::styled(
                 format!("   {} ", prefix),
                 selected_row_style(is_options_selected),
             ),
-            Span::styled(
-                format!("{:<12}", format!("{}:", key)),
-                selected_row_style(is_options_selected),
-            ),
-            Span::styled(display, value_style),
+            Span::styled(format!("{:<18}", key), key_style),
+            Span::styled(format!(" {:<19}", display), value_style),
+            Span::styled(format!(" {}", source), source_style),
         ]));
     }
-    let _ = options_indicator;
 
-    lines.push(Line::from(""));
-
-    // Effective-options preview (spec §Option defaults and UI priorities:
-    // overrides vs remote defaults; the native transport applies every
-    // request-shaping option).
-    let preview = state.effective_preview_rows();
-    if preview.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "   All options at Ollama/model default",
-            Style::default().fg(dim),
-        )));
-    } else {
-        for (label, status) in preview.iter().take(2) {
-            let color = if status == "applied" {
-                Color::Rgb(76, 175, 80)
-            } else {
-                dim
-            };
-            lines.push(Line::from(vec![
-                Span::styled("   ● ".to_string(), Style::default().fg(color)),
-                Span::styled(label.clone(), Style::default().fg(muted)),
-                Span::styled(format!(" ({status})"), Style::default().fg(dim)),
-            ]));
-        }
-        if preview.len() > 2 {
-            lines.push(Line::from(Span::styled(
-                format!("   +{} more option(s)", preview.len() - 2),
-                Style::default().fg(dim),
-            )));
+    // Focused-option explanation (plus the server default when overridden),
+    // so every row is understandable without a separate help screen.
+    let focused_spec = specs.get(state.option_key_idx).unwrap_or(&specs[0]);
+    let mut detail = focused_spec.description.to_string();
+    let focused_label = state.option_label(focused_spec.key);
+    if !focused_label.is_empty() {
+        if let Some(server_value) = state.server_value(focused_spec.key) {
+            detail.push_str(&format!(" · model default: {server_value}"));
         }
     }
+    let detail: String = detail
+        .chars()
+        .take((inner.width as usize).saturating_sub(4))
+        .collect();
+    lines.push(Line::from(Span::styled(
+        format!("   {detail}"),
+        Style::default().fg(if state.option_edit_error.is_some() {
+            Color::Rgb(220, 50, 50)
+        } else {
+            dim
+        }),
+    )));
 
-    lines.push(Line::from(""));
-    // Loaded-models summary (spec §Model/server behavior: use /api/ps to
-    // mark loaded models). Surfaced even in the fast-path view so the user
-    // sees what the server is holding before connecting.
+    // Loaded-models summary and footer VRAM provenance. Always rendered so
+    // the screen explains what the server holds and where the footer pill
+    // number comes from.
     let loaded_count = state.loaded_models.len();
     let loaded_line = if loaded_count == 0 {
         Line::from(Span::styled(
@@ -1224,61 +1360,33 @@ fn render_default_view(
         ])
     };
     lines.push(loaded_line);
-
-    // Footer-pill provenance: what the VRAM number means, and whether the
-    // optional probe answered. Rendered unconditionally — it is the only
-    // surface that names the knobs.
     lines.push(state.vram_probe_line());
 
-    // Server-reported block (spec §Model/server behavior): version and the
-    // effective request parameters Ollama reports for the selected model
-    // (`/api/show` modelfile parameters). Only drawn once a ping has
-    // succeeded — before that there is nothing to show.
-    if let Some(info) = state.server_info.as_ref() {
-        let version_text = info.version.as_deref().unwrap_or("unknown");
-        lines.push(Line::from(vec![
-            Span::styled("   ", Style::default()),
-            Span::styled(format!("server {version_text}"), Style::default().fg(dim)),
-        ]));
-        let param_rows = state.server_param_rows();
-        if param_rows.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "   Server model defaults in effect (no modelfile overrides)",
-                Style::default().fg(dim),
-            )));
-        } else {
-            for (name, value) in param_rows.iter().take(3) {
-                lines.push(Line::from(vec![
-                    Span::styled("   · ", Style::default().fg(dim)),
-                    Span::styled(
-                        format!("{:<14}", format!("{name}:")),
-                        Style::default().fg(muted),
-                    ),
-                    Span::styled(value.clone(), Style::default().fg(muted)),
-                ]));
-            }
-            let more = param_rows.len().saturating_sub(3);
-            if more > 0 {
-                lines.push(Line::from(Span::styled(
-                    format!("   +{more} more server parameter(s)"),
-                    Style::default().fg(dim),
-                )));
-            }
-        }
-    }
-
-    let mut hint_spans = vec![
-        Span::styled("enter", Style::default().fg(dim)),
-        Span::styled(" open row  ", Style::default().fg(dim)),
-        Span::styled("j/k", Style::default().fg(dim)),
-        Span::styled(" navigate  ", Style::default().fg(dim)),
-        Span::styled("e", Style::default().fg(dim)),
-        Span::styled(" edit  ", Style::default().fg(dim)),
-        Span::styled("t", Style::default().fg(dim)),
-        Span::styled(" test  ", Style::default().fg(dim)),
-        Span::styled("r", Style::default().fg(dim)),
-        Span::styled(" refresh", Style::default().fg(dim)),
-    ];
+    let mut hint_spans = if is_options_selected {
+        vec![
+            Span::styled("←/→", Style::default().fg(dim)),
+            Span::styled(" preset  ", Style::default().fg(dim)),
+            Span::styled("enter", Style::default().fg(dim)),
+            Span::styled(" edit value  ", Style::default().fg(dim)),
+            Span::styled("j/k", Style::default().fg(dim)),
+            Span::styled(" option  ", Style::default().fg(dim)),
+            Span::styled("esc", Style::default().fg(dim)),
+            Span::styled(" close", Style::default().fg(dim)),
+        ]
+    } else {
+        vec![
+            Span::styled("enter", Style::default().fg(dim)),
+            Span::styled(" open row  ", Style::default().fg(dim)),
+            Span::styled("j/k", Style::default().fg(dim)),
+            Span::styled(" navigate  ", Style::default().fg(dim)),
+            Span::styled("e", Style::default().fg(dim)),
+            Span::styled(" edit  ", Style::default().fg(dim)),
+            Span::styled("t", Style::default().fg(dim)),
+            Span::styled(" test  ", Style::default().fg(dim)),
+            Span::styled("r", Style::default().fg(dim)),
+            Span::styled(" refresh", Style::default().fg(dim)),
+        ]
+    };
     if _vim_enabled {
         hint_spans.push(Span::styled("   -- NORMAL --", Style::default().fg(dim)));
     }
@@ -1295,6 +1403,10 @@ fn render_edit_mode(
     _vim_enabled: bool,
     area: Rect,
 ) {
+    if field == OllamaConfigField::Options {
+        render_option_edit(frame, state, _vim_enabled, area);
+        return;
+    }
     let pink = CLAWDE_ACCENT;
     let dim = Color::Rgb(90, 90, 90);
     let muted = Color::Rgb(180, 180, 180);
@@ -1415,6 +1527,119 @@ fn render_edit_mode(
         Span::styled(" ping", Style::default().fg(dim)),
     ];
     if _vim_enabled && state.vim_search.insert {
+        hint_spans.push(Span::styled(
+            "   -- INSERT --",
+            Style::default().fg(dim).add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(Line::from(hint_spans));
+
+    let para = Paragraph::new(lines).bg(dialog_bg);
+    frame.render_widget(para, inner);
+}
+
+fn render_option_edit(
+    frame: &mut Frame,
+    state: &OllamaConfigDialogState,
+    vim_enabled: bool,
+    area: Rect,
+) {
+    let pink = CLAWDE_ACCENT;
+    let dim = Color::Rgb(90, 90, 90);
+    let muted = Color::Rgb(180, 180, 180);
+    let error_color = Color::Rgb(220, 50, 50);
+    let dialog_bg = CLAWDE_PANEL_BG;
+
+    render_dark_overlay(frame, area);
+
+    let width = 64u16.min(area.width.saturating_sub(4));
+    let height = 14u16;
+    let dialog_area = centered_rect(width, height, area);
+    state.last_rect.set(dialog_area);
+    render_dialog_bg(frame, dialog_area);
+
+    let inner = Rect {
+        x: dialog_area.x + 1,
+        y: dialog_area.y + 1,
+        width: dialog_area.width.saturating_sub(2),
+        height: dialog_area.height.saturating_sub(2),
+    };
+
+    let key = state.focused_option_key();
+    let spec = clawde_api::providers::ollama_options::option_spec(key);
+    let description = spec.map(|spec| spec.description).unwrap_or("");
+    let input = &state.option_edit_input;
+    let cursor = state.cursor_pos.min(input.len());
+    let cursor_char = if vim_enabled && state.vim_search.insert {
+        '_'
+    } else {
+        '|'
+    };
+    let before = &input[..cursor];
+    let after = &input[cursor..];
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" Edit Ollama option · {key}"),
+                Style::default().fg(pink).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "{:>width$}",
+                    "esc ",
+                    width = inner.width.saturating_sub(28) as usize
+                ),
+                Style::default().fg(dim),
+            ),
+        ]),
+        Line::from(" "),
+        Line::from(Span::styled(
+            format!(" {description}"),
+            Style::default().fg(muted),
+        )),
+    ];
+    if let Some(server_value) = state.server_value(key) {
+        lines.push(Line::from(Span::styled(
+            format!(" Current model/server default: {server_value}"),
+            Style::default().fg(dim),
+        )));
+    } else {
+        lines.push(Line::from(" "));
+    }
+    lines.push(Line::from(" "));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {key}: "),
+            Style::default().fg(muted).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(before.to_string(), Style::default().fg(Color::White)),
+        Span::styled(
+            cursor_char.to_string(),
+            Style::default().fg(pink).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(after.to_string(), Style::default().fg(Color::White)),
+    ]));
+    lines.push(Line::from(" "));
+    if let Some(error) = state.option_edit_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!(" {error}"),
+            Style::default().fg(error_color),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            " Empty input unsets the override (Ollama/model default).",
+            Style::default().fg(dim),
+        )));
+    }
+    lines.push(Line::from(" "));
+    let mut hint_spans = vec![
+        Span::styled("enter", Style::default().fg(dim)),
+        Span::styled(" apply  ", Style::default().fg(dim)),
+        Span::styled("esc", Style::default().fg(dim)),
+        Span::styled(" cancel", Style::default().fg(dim)),
+    ];
+    if vim_enabled && state.vim_search.insert {
         hint_spans.push(Span::styled(
             "   -- INSERT --",
             Style::default().fg(dim).add_modifier(Modifier::BOLD),
@@ -2288,12 +2513,12 @@ mod tests {
             "version should render. Output: {out:?}"
         );
         assert!(
-            out.contains("temperature:") && out.contains("0.7"),
+            out.contains("temperature") && out.contains("0.7"),
             "temperature row should render. Output: {out:?}"
         );
         assert!(
-            out.contains("context_length:") && out.contains("131072"),
-            "context_length row should render. Output: {out:?}"
+            out.contains("ctx max 131072"),
+            "model context limit should render. Output: {out:?}"
         );
     }
 
@@ -2540,20 +2765,20 @@ mod tests {
         // Focus the first option row (num_ctx) and cycle forward from unset:
         // unset -> first preset.
         state.cycle_option_value(1);
-        assert_eq!(state.num_ctx_label, "2K");
+        assert_eq!(state.option_label("num_ctx"), "2K");
         // Cycle backward twice: 2K -> unset -> last preset (128K).
         state.cycle_option_value(-1);
-        assert_eq!(state.num_ctx_label, "");
+        assert_eq!(state.option_label("num_ctx"), "");
         state.cycle_option_value(-1);
-        assert_eq!(state.num_ctx_label, "128K");
+        assert_eq!(state.option_label("num_ctx"), "128K");
 
         // Move the sub-cursor to keep_alive (index 2) and cycle.
         state.move_option_key(1); // num_predict
         state.move_option_key(1); // keep_alive
         state.cycle_option_value(1);
-        assert_eq!(state.keep_alive_label, "unload after request");
+        assert_eq!(state.option_label("keep_alive"), "unload after request");
         state.cycle_option_value(-1);
-        assert_eq!(state.keep_alive_label, "");
+        assert_eq!(state.option_label("keep_alive"), "");
     }
 
     #[test]
@@ -2671,8 +2896,8 @@ mod tests {
         state.open(None, None);
         // All unset -> empty preview.
         assert!(state.effective_preview_rows().is_empty());
-        state.num_ctx_label = "16K".to_string();
-        state.temperature_label = "0.2 (precise)".to_string();
+        state.set_option_label_text("num_ctx", "16K");
+        state.set_option_label_text("temperature", "0.2 (precise)");
         let rows = state.effective_preview_rows();
         assert_eq!(rows.len(), 2);
         assert!(rows
@@ -2694,10 +2919,10 @@ mod tests {
         });
         state.set_mode_and_options(true, options.as_object().unwrap());
         assert!(state.mode_isolated);
-        assert_eq!(state.num_ctx_label, "16K");
-        assert_eq!(state.temperature_label, "0.2 (precise)");
-        assert_eq!(state.keep_alive_label, "10 min");
-        assert_eq!(state.num_predict_label, "");
+        assert_eq!(state.option_label("num_ctx"), "16K");
+        assert_eq!(state.option_label("temperature"), "0.2 (precise)");
+        assert_eq!(state.option_label("keep_alive"), "10 min");
+        assert_eq!(state.option_label("num_predict"), "");
     }
 
     #[test]
@@ -2716,12 +2941,12 @@ mod tests {
             "top_p": 0.93,
         });
         state.set_mode_and_options(false, options.as_object().unwrap());
-        assert_eq!(state.num_ctx_label, "49152 (custom)");
-        assert_eq!(state.num_predict_label, "3000 (custom)");
-        assert_eq!(state.keep_alive_label, "90 (custom)");
-        assert_eq!(state.temperature_label, "0.15 (custom)");
-        assert_eq!(state.top_p_label, "0.93 (custom)");
-        assert_eq!(state.common_options_map(), *options.as_object().unwrap());
+        assert_eq!(state.option_label("num_ctx"), "49152 (custom)");
+        assert_eq!(state.option_label("num_predict"), "3000 (custom)");
+        assert_eq!(state.option_label("keep_alive"), "90 (custom)");
+        assert_eq!(state.option_label("temperature"), "0.15 (custom)");
+        assert_eq!(state.option_label("top_p"), "0.93 (custom)");
+        assert_eq!(state.options_map(), *options.as_object().unwrap());
     }
 
     #[test]
@@ -2737,10 +2962,10 @@ mod tests {
             "temperature": "0.15",
         });
         state.set_mode_and_options(false, options.as_object().unwrap());
-        assert_eq!(state.num_ctx_label, "64K");
-        assert_eq!(state.keep_alive_label, "5 min");
-        assert_eq!(state.temperature_label, "0.15 (custom)");
-        let map = state.common_options_map();
+        assert_eq!(state.option_label("num_ctx"), "64K");
+        assert_eq!(state.option_label("keep_alive"), "5 min");
+        assert_eq!(state.option_label("temperature"), "0.15 (custom)");
+        let map = state.options_map();
         assert_eq!(map.get("num_ctx"), Some(&serde_json::json!(65_536)));
         assert_eq!(map.get("keep_alive"), Some(&serde_json::json!(300)));
         assert_eq!(map.get("temperature"), Some(&serde_json::json!(0.15)));
@@ -2751,15 +2976,15 @@ mod tests {
         let mut state = OllamaConfigDialogState::new();
         state.open(None, None);
         state.active_field = OllamaConfigField::Options;
-        state.num_ctx_label = "49152 (custom)".to_string();
+        state.set_option_label_text("num_ctx", "49152 (custom)");
 
         // Custom slot sits between unset and the first preset: forward
         // reaches 2K, backward reaches unset.
         state.cycle_option_value(1);
-        assert_eq!(state.num_ctx_label, "2K");
-        state.num_ctx_label = "49152 (custom)".to_string();
+        assert_eq!(state.option_label("num_ctx"), "2K");
+        state.set_option_label_text("num_ctx", "49152 (custom)");
         state.cycle_option_value(-1);
-        assert_eq!(state.num_ctx_label, "");
+        assert_eq!(state.option_label("num_ctx"), "");
 
         // Leaving the custom slot is explicit: the custom slot only exists
         // while it is the current value. After cycling away, the list is
@@ -2768,7 +2993,55 @@ mod tests {
         for _ in 0..(clawde_api::providers::ollama_options::OLLAMA_CTX_PRESETS.len() + 1) {
             state.cycle_option_value(1);
         }
-        assert_eq!(state.num_ctx_label, "2K");
+        assert_eq!(state.option_label("num_ctx"), "2K");
+    }
+
+    #[test]
+    fn all_options_are_listed_scrollable_and_editable() {
+        let mut state = OllamaConfigDialogState::new();
+        state.open(Some("http://gpu.example.test:11434".to_string()), None);
+        state.active_field = OllamaConfigField::Options;
+        let keys = OllamaConfigDialogState::option_keys();
+        assert_eq!(
+            keys.len(),
+            clawde_api::providers::ollama_options::OLLAMA_OPTION_SPECS.len()
+        );
+        assert!(keys.contains(&"top_k"));
+        assert!(keys.contains(&"presence_penalty"));
+        // j/k wraps and scrolls the viewport to keep the focused row visible.
+        for _ in 0..OllamaConfigDialogState::OPTION_VIEWPORT_ROWS {
+            state.move_option_key(1);
+        }
+        assert!(state.option_scroll_offset > 0);
+        state.set_server_info(clawde_query::OllamaServerInfo {
+            version: Some("0.40.21".to_string()),
+            params: vec![("top_k".to_string(), "20".to_string())],
+            context_length: Some(131_072),
+        });
+        // The focused row shows the server default when no override exists.
+        state.option_key_idx = 5; // top_k
+        state.option_scroll_offset = 0;
+        let out = render_screen_for_test(&state);
+        assert!(out.contains("top_k"), "output: {out}");
+        assert!(out.contains("20"), "output: {out}");
+        assert!(out.contains("model default"), "output: {out}");
+
+        // Enter seeds raw text; invalid input reports an error and keeps the
+        // editor open; valid input updates the label.
+        state.set_option_label_text("top_k", "20");
+        state.start_edit();
+        assert_eq!(state.option_edit_input, "20");
+        state.option_edit_input = "99".to_string();
+        assert!(state.commit_option_edit().is_ok());
+        assert_eq!(state.option_label("top_k"), "99");
+        state.option_key_idx = 4; // top_p
+        state.start_edit();
+        state.option_edit_input = "1.5".to_string();
+        assert!(state.commit_option_edit().is_err());
+        assert!(state.option_edit_error.is_some());
+        state.option_edit_input.clear();
+        assert!(state.commit_option_edit().is_ok());
+        assert_eq!(state.option_label("top_p"), "");
     }
 
     #[test]

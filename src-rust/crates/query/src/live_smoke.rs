@@ -339,6 +339,7 @@ fn make_live_runner(
     provider_id: String,
     model: String,
 ) -> SemanticVerifyRunner {
+    let max_tokens = config.effective_max_tokens();
     Arc::new(move |request: SemanticVerifyRequest| {
         let captured = captured.clone();
         let config = config.clone();
@@ -368,7 +369,9 @@ fn make_live_runner(
                 messages: vec![Message::user(prompt.clone())],
                 system_prompt: Some(clawde_api::SystemPrompt::Text(system_prompt)),
                 tools: Vec::new(),
-                max_tokens: 512,
+                // Thinking models charge reasoning against this budget; a small
+                // cap can end with thinking only and no visible verdict text.
+                max_tokens,
                 temperature: Some(0.2),
                 top_p: None,
                 top_k: None,
@@ -431,9 +434,11 @@ fn make_live_runner(
 /// the strict parser fail-closes on malformed (e.g. fenced) JSON; a bounded
 /// retry mirrors the resilience the loop gets from Auto routing.
 const PRODUCTION_MAX_ATTEMPTS: u32 = 3;
-/// Per-attempt timeout for the production path. Kept below the outer bash
-/// timeout (900s) so worst case (direct 180s + 3×120s) stays bounded.
-const PRODUCTION_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Per-attempt timeout for the production path. Thinking models can reason
+/// for a long time before returning a verdict; keep this generous while the
+/// outer diagnostics timeout still bounds the total run. A timeout stops the
+/// production loop immediately rather than retrying.
+const PRODUCTION_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// Build a `ToolContext` pinned to the smoke fixture with the active supported
 /// provider selected, exactly as the CLI does for a normal session.
@@ -458,6 +463,7 @@ fn production_tool_context(
         config,
         provider_registry: None,
         managed_agent_config: None,
+        run_budget: None,
         effort: None,
         completion_notifier: None,
         pending_permissions: None,
@@ -571,18 +577,23 @@ async fn run_production_smoke(
 /// AgentTool session (max 5 model turns) that re-reads the current disk
 /// state, so a second attempt converges on whatever the first one did.
 const FIX_MAX_ATTEMPTS: u32 = 2;
-/// Per-attempt timeout for the fixer. The live smoke can take several minutes
-/// in the worst case (direct 180s + production 3×90s + fix 2×90s); run it via
-/// a persistent session (tmux) and allow ≥900s.
-const FIX_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Per-attempt timeout for the fixer. Thinking models can spend a long time
+/// reasoning before emitting a patch; keep this generous while the outer
+/// diagnostics timeout still bounds the total run.
+const FIX_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
-/// Best-effort disk check that the injected defect is gone: `sum_pair` now
-/// actually returns `a + b`. Looks at a bounded window after the function
+/// Best-effort disk check that the injected defect is gone: there is exactly
+/// one `sum_pair` definition and it now returns `a + b`. Requiring one
+/// definition rejects a bad patch that keeps the old body and inserts a
+/// second function below it. Looks at a bounded window after the function
 /// signature so both `{ a + b }` and multi-line bodies match.
 fn fixture_bug_fixed(fixture: &Path) -> bool {
     let Ok(content) = std::fs::read_to_string(fixture.join("src/lib.rs")) else {
         return false;
     };
+    if content.matches("fn sum_pair").count() != 1 {
+        return false;
+    }
     let Some(idx) = content.find("fn sum_pair") else {
         return false;
     };

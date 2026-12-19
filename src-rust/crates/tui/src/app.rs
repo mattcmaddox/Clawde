@@ -1188,31 +1188,43 @@ fn normalize_configured_vertical_navigation(
     }
 }
 
-/// Rewrite a Ctrl-modified keystroke that carries a non-ASCII character to the
-/// Latin letter at the same physical QWERTY position.
+/// Normalize Ctrl-modified shortcut keys that arrive in a terminal-specific or
+/// layout-specific form.
 ///
-/// A few core shortcuts — most importantly Ctrl+C (interrupt / exit) and Ctrl+D
-/// (exit) — are matched directly against `KeyEvent::code` in `handle_key_event`
-/// rather than going through the keybinding table (they are intentionally absent
-/// from `default_bindings`, see `NON_REBINDABLE`). On a non-Latin layout
-/// (Ukrainian / Russian JCUKEN, …) the reported character is the Cyrillic glyph
-/// at that physical key — e.g. Ctrl+С arrives as `Char('с')` — so the literal
-/// `KeyCode::Char('c')` arms never fire and the shortcut is dead.
+/// - A few core shortcuts — most importantly Ctrl+C (interrupt / exit) and
+///   Ctrl+D (exit) — are matched directly against `KeyEvent::code` in
+///   `handle_key_event` rather than going through the keybinding table (they
+///   are intentionally absent from `default_bindings`, see `NON_REBINDABLE`).
+///   On a non-Latin layout (Ukrainian / Russian JCUKEN, …) the reported
+///   character is the Cyrillic glyph at that physical key — e.g. Ctrl+С arrives
+///   as `Char('с')` — so the literal `KeyCode::Char('c')` arms never fire and
+///   the shortcut is dead. Rewrite it to the Latin letter at the same physical
+///   QWERTY position.
+/// - Legacy terminals encode Ctrl+/ as the 0x1F control byte, which crossterm
+///   decodes as `Ctrl+7`. Kitty terminals on layouts where `/` is Shift+7 (e.g.
+///   German) report the base key `7` with SHIFT held. Both mean Ctrl+/ here, so
+///   normalize them to `Char('/')` with SHIFT removed; otherwise the bound
+///   `ctrl+/` action never matches and text entry inserts `7`.
 ///
-/// Normalizing once at the top of `handle_key_event` lets every downstream
-/// `key.code` comparison (and the keybinding layer, idempotently) see the Latin
-/// letter, mirroring what `key_event_to_keystroke` already does for bound keys.
-///
-/// Restricted to **pure Ctrl (Ctrl without Alt)** on purpose: Ctrl+<letter>
+/// Restricted to **pure Ctrl (Ctrl without Alt)** on purpose: Ctrl+<char>
 /// never produces literal text, so rewriting it cannot corrupt text entry,
 /// whereas Alt / AltGr (reported as Ctrl+Alt) is used to compose characters on
 /// some layouts and must be left untouched. Characters with no known
 /// position mapping (or that map to a non-ASCII result) are returned unchanged.
 fn normalize_layout_shortcut_key(key: KeyEvent) -> KeyEvent {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if !ctrl || alt {
+        return key;
+    }
+    if key.code == KeyCode::Char('7') {
+        let mut normalized = key;
+        normalized.code = KeyCode::Char('/');
+        normalized.modifiers.remove(KeyModifiers::SHIFT);
+        return normalized;
+    }
     if let KeyCode::Char(c) = key.code {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if ctrl && !alt && !c.is_ascii() {
+        if !c.is_ascii() {
             if let Some(latin) = layout_to_latin(c).chars().next() {
                 if latin.is_ascii() {
                     return KeyEvent {
@@ -1488,7 +1500,7 @@ pub struct App {
     pub agent_mode_changed: bool,
     /// Set when the task-routing dialog saved pins/strategy directly to the
     /// live config so the CLI's main loop rebuilds the provider registry in
-    /// place (immediate apply, no /refresh).
+    /// place (immediate apply).
     pub routing_changed: bool,
     pub agent_status: Vec<(String, String)>,
     pub history_search: Option<HistorySearch>,
@@ -2289,7 +2301,7 @@ impl App {
         // now prices at $0 (see `ModelPricing::default_pricing`), so this call
         // is what gives a session its real rate — a free route must stay at $0
         // and must not be billed at the most expensive tier by default.
-        cost_tracker.set_model(&model_name);
+        cost_tracker.set_provider_model(config.selected_provider_id(), &model_name);
         // Startup banner (once per launch, not per load): surface a corrupt
         // auth store or settings file immediately instead of silently running
         // with invisible keys / defaulted settings. The dialog is dismissed
@@ -2747,7 +2759,8 @@ impl App {
                 let imported_mcp = result.imported_fields.iter().any(|f| f == "mcpServers");
                 self.config = new_config.clone();
                 self.model_name = self.config.effective_model().to_string();
-                self.cost_tracker.set_model(&self.model_name);
+                self.cost_tracker
+                    .set_provider_model(self.config.selected_provider_id(), &self.model_name);
                 self.refresh_context_window_size();
                 self.context_used_tokens = 0;
                 self.has_credentials = self.config.resolve_api_key().is_some();
@@ -3820,54 +3833,27 @@ impl App {
         self.status_message = Some(format!("Ollama mode: {}.", label));
     }
 
-    /// Apply the dialog's common request options to a provider config:
-    /// insert explicitly-set values, remove keys the user cycled back to
-    /// unset (spec: "omit unless explicitly set"). Non-common keys
-    /// (`default_host`, `model`, `mode`, advanced options) are preserved.
-    fn write_common_options(
-        provider: &mut clawde_core::config::ProviderConfig,
-        map: &serde_json::Map<String, serde_json::Value>,
-    ) {
-        for key in clawde_api::providers::ollama_options::COMMON_OPTION_KEYS {
-            match map.get(*key) {
-                Some(value) => {
-                    provider.options.insert((*key).to_string(), value.clone());
-                }
-                None => {
-                    provider.options.remove(*key);
-                }
-            }
-        }
-    }
-
-    /// Persist the dialog's common request options immediately, mirroring
-    /// the Mode row's "apply immediately and persist" behavior. Written on
-    /// every option cycle so a change survives Esc/restart without requiring
-    /// a connect. Mirrors into the live session config so in-session readers
-    /// (`/ollama status`, the per-turn tool-registry sync) see it too.
+    /// Persist the dialog's request options immediately, mirroring the Mode
+    /// row's "apply immediately and persist" behavior. Written on every
+    /// option change so it survives Esc/restart without requiring a connect.
+    /// Mirrors into the live session config and refreshes the context window
+    /// so `num_ctx` edits take effect immediately in the status bar and in
+    /// the query loop's compaction thresholds.
     fn apply_ollama_options(&mut self) {
-        let map = self.ollama_config_dialog.common_options_map();
+        let map = self.ollama_config_dialog.options_map();
         let Ok(mut settings) = Settings::load_sync() else {
             return;
         };
-        {
-            let provider = settings
-                .config
-                .provider_configs
-                .entry("ollama".to_string())
-                .or_default();
-            Self::write_common_options(provider, &map);
-        }
+        clawde_api::providers::ollama_options::persist_options(&mut settings, &map);
         if settings.save_sync().is_err() {
             return;
         }
-        // Mirror the persisted entry into the live session config, same as
-        // `persist_ollama_config`.
         if let Some(saved) = settings.config.provider_configs.get("ollama") {
             self.config
                 .provider_configs
                 .insert("ollama".to_string(), saved.clone());
         }
+        self.refresh_context_window_size();
     }
 
     /// Apply the auto-polled model list (`/api/tags`, delivered by the CLI
@@ -4024,11 +4010,11 @@ impl App {
             .insert("model".to_string(), serde_json::json!(model));
 
         // Canonical request options: write only explicitly-set values (spec:
-        // "omit unless explicitly set"). The dialog's common_options_map is
-        // the single conversion point — custom (non-preset) values round-trip
-        // through their labels, and rows the user cycled back to unset are
-        // removed from settings rather than left stale.
-        Self::write_common_options(provider, &self.ollama_config_dialog.common_options_map());
+        // "omit unless explicitly set"). `persist_options` also mirrors the
+        // same map into top-level `providers.ollama.options` so clearing a
+        // key in one place cannot revive a stale value from the other.
+        let options_map = self.ollama_config_dialog.options_map();
+        clawde_api::providers::ollama_options::persist_options(&mut settings, &options_map);
 
         settings
             .save_sync()
@@ -4043,6 +4029,7 @@ impl App {
                 .provider_configs
                 .insert("ollama".to_string(), saved.clone());
         }
+        self.refresh_context_window_size();
         self.auth_store.reload();
         // Warm the GPU box now: with unload-on-exit, every session starts
         // cold, so start the (potentially multi-minute) model load right
@@ -4111,6 +4098,9 @@ impl App {
             self.config
                 .provider_configs
                 .insert("ollama".to_string(), saved.clone());
+        }
+        if field == crate::ollama_config_dialog::OllamaConfigField::Model {
+            self.refresh_context_window_size();
         }
         Ok(())
     }
@@ -4205,7 +4195,7 @@ impl App {
 
         self.config.provider = Some(provider_id.clone());
         self.config.model = model_override;
-        self.cost_tracker.set_model(&model);
+        self.cost_tracker.set_provider_model(&provider_id, &model);
         self.model_name = model;
         self.refresh_context_window_size();
         self.context_used_tokens = 0;
@@ -5066,21 +5056,14 @@ impl App {
     pub fn refresh_context_window_size(&mut self) {
         // The effective provider (free mode by default — never anthropic).
         let provider = self.config.selected_provider_id();
-        let model_id = self
-            .model_name
-            .strip_prefix(&format!("{}/", provider))
-            .unwrap_or(&self.model_name);
-        if let Some(entry) = self.model_registry.get(provider, model_id) {
-            self.context_window_size = entry.info.context_window as u64;
-        } else {
-            // Fallback: common defaults
-            self.context_window_size = match provider {
-                "anthropic" => 200_000,
-                "openai" => 128_000,
-                "google" => 1_048_576,
-                _ => 128_000,
-            };
-        }
+        // Config-aware resolution: an Ollama `num_ctx` override is the real
+        // window the model sees and must outrank the registry/fallback.
+        self.context_window_size = clawde_query::compact::resolve_context_window_for_config(
+            Some(&self.model_registry),
+            &self.config,
+            provider,
+            &self.model_name,
+        );
     }
 
     /// Update the active model name (also updates config + cost tracker).
@@ -5119,7 +5102,7 @@ impl App {
             );
         }
 
-        self.cost_tracker.set_model(&model);
+        self.cost_tracker.set_provider_model(new_provider, &model);
         self.model_name = model.clone();
         self.config.model = Some(model);
         if let Some(provider) = inferred_provider {
@@ -5202,7 +5185,7 @@ impl App {
         // A full provider reload replaces the credential set, so any cached
         // health sweep (and the footer's `dead` marker) describes the previous
         // keys. Clear it here too, not just on the credential-mutation path, so
-        // `/refresh` cannot leave a stale dead-key badge on screen.
+        // a reload cannot leave a stale dead-key badge on screen.
         clawde_api::health_poller::clear_last_sweep();
         self.last_health_sweep = None;
         self.model_registry = clawde_api::ModelRegistry::new();
@@ -5237,7 +5220,8 @@ impl App {
         self.has_credentials = has_credentials;
         self.fast_mode = false;
         self.model_name = self.config.effective_model().to_string();
-        self.cost_tracker.set_model(&self.model_name);
+        self.cost_tracker
+            .set_provider_model(self.config.selected_provider_id(), &self.model_name);
         self.status_message = Some(status_message);
         self.clear_prompt();
     }
@@ -5284,6 +5268,11 @@ impl App {
         // `/chat password <id> --set PW` fall through to the command
         // registry so they execute instead of reopening the popup.
         if cmd == "chat" && !args.trim().is_empty() {
+            return false;
+        }
+        // Bare `/memory` opens the memory file selector; subcommands
+        // (`/memory status|init|clear|undo|edit`) stay at the commands layer.
+        if cmd == "memory" && !args.trim().is_empty() {
             return false;
         }
         // Bare `/plugin` opens the navigable plugin-list overlay; subcommands
@@ -6100,13 +6089,15 @@ impl App {
                 }
                 true
             }
-            "output-style" => {
+            // Display toggle only. The persona `/output-style` command lives
+            // in the commands layer and must not be shadowed by this cycle.
+            "display-style" => {
                 self.output_style = match self.output_style.as_str() {
                     "auto" => "stream".to_string(),
                     "stream" => "verbose".to_string(),
                     _ => "auto".to_string(),
                 };
-                self.status_message = Some(format!("Output style: {}.", self.output_style));
+                self.status_message = Some(format!("Display style: {}.", self.output_style));
                 true
             }
             "effort" => {
@@ -6309,7 +6300,6 @@ impl App {
             || self.hooks_config_menu.visible
             || self.overage_upsell.visible
             || self.voice_mode_notice.visible
-            || self.memory_update_notification.visible
             || self.desktop_upsell.visible
             || self.import_config_dialog.visible
             || self.invalid_config_dialog.visible
@@ -6406,7 +6396,7 @@ impl App {
             Err(_) => disk_failed = true,
         }
 
-        // Mirror into the live config so /refresh and status agree.
+        // Mirror into the live config so status agrees.
         let live_routing = self
             .config
             .provider_configs
@@ -6420,7 +6410,7 @@ impl App {
         }
 
         // Signal the CLI main loop to rebuild the provider registry in place
-        // so the pins/strategy apply immediately (no /refresh). Consumed via
+        // so the pins/strategy apply immediately. Consumed via
         // `take_routing_changed` right after the per-key config sync.
         self.routing_changed = true;
 
@@ -6441,7 +6431,7 @@ impl App {
 
     /// One-shot flag: `true` if the task-routing dialog saved changes since
     /// the last call. The CLI consumes this after syncing `app.config` to
-    /// rebuild the provider registry (immediate apply, no /refresh).
+    /// rebuild the provider registry (immediate apply).
     pub fn take_routing_changed(&mut self) -> bool {
         std::mem::take(&mut self.routing_changed)
     }
@@ -6585,7 +6575,12 @@ impl App {
                 return count;
             }
         }
-        let count = clawde_core::discover_skills(&root, &self.config.skills).len();
+        let count = clawde_core::discover_skills_with_roots(
+            &root,
+            &self.config.skills,
+            &clawde_plugins::plugin_skill_roots(),
+        )
+        .len();
         *self.skill_count_cache.borrow_mut() = Some((root, std::time::Instant::now(), count));
         count
     }
@@ -6606,7 +6601,11 @@ impl App {
             return true;
         }
         let root = self.project_root();
-        let skills = clawde_core::discover_skills(&root, &self.config.skills);
+        let skills = clawde_core::discover_skills_with_roots(
+            &root,
+            &self.config.skills,
+            &clawde_plugins::plugin_skill_roots(),
+        );
         match skills.get(name) {
             Some(skill) => {
                 let path = skill.source_path.clone();
@@ -6967,7 +6966,11 @@ impl App {
     /// appropriate.  Call this after updating `token_count`.
     #[allow(dead_code)]
     pub fn check_token_warnings(&mut self) {
-        let window = clawde_query::context_window_for_model(&self.model_name) as u32;
+        let window = if self.context_window_size > 0 {
+            self.context_window_size
+        } else {
+            clawde_query::context_window_for_model(&self.model_name)
+        } as u32;
         if window == 0 {
             return;
         }
@@ -7119,6 +7122,63 @@ impl App {
         self.history_index = self.prompt_input.history_pos;
     }
 
+    /// Discovered skill commands shown in prompt typeahead, excluding names
+    /// that collide with built-in commands or aliases. Only scans while the
+    /// user is typing a bare command prefix (`/...` without args).
+    fn dynamic_skill_pairs(&self) -> Vec<(String, String)> {
+        let text = &self.prompt_input.text;
+        if !text.starts_with('/') || text.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        let cwd: std::path::PathBuf = self
+            .current_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.project_root());
+        let discovered = clawde_core::discover_skills_with_roots(
+            &cwd,
+            &self.config.skills,
+            &clawde_plugins::plugin_skill_roots(),
+        );
+        let mut reserved: std::collections::HashSet<&str> = prompt_slash_commands()
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        for (alias, canonical, _) in &self.slash_aliases {
+            reserved.insert(alias.as_str());
+            reserved.insert(canonical.as_str());
+        }
+        // Settings command templates outrank disk skills, matching slash
+        // dispatch order (built-in → settings template → discovered skill).
+        let mut pairs: Vec<(String, String)> = self
+            .config
+            .commands
+            .iter()
+            .filter(|(name, _)| !reserved.contains(name.as_str()))
+            .map(|(name, template)| {
+                (
+                    name.clone(),
+                    template
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| "Custom command".to_string()),
+                )
+            })
+            .collect();
+        let template_names: std::collections::HashSet<String> =
+            pairs.iter().map(|(name, _)| name.clone()).collect();
+        pairs.extend(
+            discovered
+                .into_iter()
+                .filter(|(name, _)| {
+                    !reserved.contains(name.as_str()) && !template_names.contains(name)
+                })
+                .map(|(name, skill)| (name, skill.description)),
+        );
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
+    }
+
     pub fn refresh_prompt_input(&mut self) {
         self.prompt_input.mode = self.prompt_mode();
         if self.file_injection_dialog.visible {
@@ -7129,8 +7189,15 @@ impl App {
         let file_autocomplete_limit = self.config.file_autocomplete_limit;
         let file_autocomplete_show_hidden = self.config.file_autocomplete_show_hidden_files;
         let arg_completions = self.arg_completions.as_deref();
+        let dynamic = self.dynamic_skill_pairs();
+        let mut commands: Vec<(&str, &str)> = prompt_slash_commands().to_vec();
+        commands.extend(
+            dynamic
+                .iter()
+                .map(|(name, desc)| (name.as_str(), desc.as_str())),
+        );
         self.prompt_input.update_suggestions(
-            prompt_slash_commands(),
+            &commands,
             &self.slash_aliases,
             file_autocomplete_limit,
             file_autocomplete_show_hidden,
@@ -8515,11 +8582,11 @@ impl App {
                         KeyCode::Enter if active_field == OllamaConfigField::Host => {
                             self.ollama_config_dialog.start_edit();
                         }
-                        // Options rows: Enter advances the focused option's
-                        // value (same as →), never a global connect.
+                        // Options rows: Enter opens a text editor for the
+                        // focused option value (custom values and options
+                        // without presets); it never triggers a connect.
                         KeyCode::Enter if active_field == OllamaConfigField::Options => {
-                            self.ollama_config_dialog.cycle_option_value(1);
-                            self.apply_ollama_options();
+                            self.ollama_config_dialog.start_edit();
                         }
                         KeyCode::Down => {
                             self.ollama_config_dialog.move_next_field();
@@ -8650,19 +8717,53 @@ impl App {
                         }
                         KeyCode::Tab => {
                             self.ollama_config_dialog.move_next_field();
-                            self.ollama_config_dialog.start_edit();
+                            if matches!(
+                                self.ollama_config_dialog.active_field,
+                                crate::ollama_config_dialog::OllamaConfigField::Host
+                                    | crate::ollama_config_dialog::OllamaConfigField::Model
+                                    | crate::ollama_config_dialog::OllamaConfigField::Options
+                            ) {
+                                self.ollama_config_dialog.start_edit();
+                            } else {
+                                self.ollama_config_dialog.cancel_edit();
+                            }
                         }
                         KeyCode::BackTab => {
                             self.ollama_config_dialog.move_prev_field();
-                            self.ollama_config_dialog.start_edit();
+                            if matches!(
+                                self.ollama_config_dialog.active_field,
+                                crate::ollama_config_dialog::OllamaConfigField::Host
+                                    | crate::ollama_config_dialog::OllamaConfigField::Model
+                                    | crate::ollama_config_dialog::OllamaConfigField::Options
+                            ) {
+                                self.ollama_config_dialog.start_edit();
+                            } else {
+                                self.ollama_config_dialog.cancel_edit();
+                            }
                         }
                         KeyCode::Enter => {
                             // Confirm edit and return to default view. The
                             // confirmed field persists immediately (same
                             // "apply and persist" semantics as the Mode and
-                            // Options rows), so a typed host/model survives
-                            // Esc + exit without requiring a connect.
+                            // Options rows), so a typed host/model/option
+                            // survives Esc + exit without requiring a connect.
                             let field = self.ollama_config_dialog.active_field;
+                            if field == crate::ollama_config_dialog::OllamaConfigField::Options {
+                                match self.ollama_config_dialog.commit_option_edit() {
+                                    Ok(()) => {
+                                        self.ollama_config_dialog.cancel_edit();
+                                        self.apply_ollama_options();
+                                    }
+                                    Err(e) => {
+                                        // Keep the editor open with the
+                                        // validation error visible so the
+                                        // user can correct the value.
+                                        self.status_message =
+                                            Some(format!("Invalid Ollama option: {}", e));
+                                    }
+                                }
+                                return false;
+                            }
                             self.ollama_config_dialog.cancel_edit();
                             if matches!(
                                 field,
@@ -10477,7 +10578,12 @@ impl App {
 
             // ---- Text entry (allowed while streaming so users can queue
             // the next message; submission queues via Enter at the CLI layer).
-            KeyCode::Char(c) => {
+            // Ctrl+<char> is a shortcut, never text. AltGr arrives as Ctrl+Alt
+            // and must still compose characters on layouts that use it.
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 let c = self.shift_normalize(c, key.modifiers);
                 if self.prompt_input.vim_enabled && self.prompt_input.vim_mode != VimMode::Insert {
                     // Vim navigation: Shift+K/J/H/L scroll the transcript
@@ -13601,7 +13707,6 @@ impl App {
             || self.hooks_config_menu.visible
             || self.overage_upsell.visible
             || self.voice_mode_notice.visible
-            || self.memory_update_notification.visible
             || self.desktop_upsell.visible
             || self.import_config_dialog.visible
             || self.invalid_config_dialog.visible
@@ -15490,6 +15595,15 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_a_bare_ollama_model_prices_at_zero() {
+        let mut app = make_app();
+        app.config.provider = Some("ollama".to_string());
+        app.set_model("ornith:tuned-32k".to_string());
+        app.cost_tracker.add_usage(3_000, 1_000, 0, 0);
+        assert_eq!(app.cost_tracker.total_cost_usd(), 0.0);
+    }
+
+    #[test]
     fn followup_selection_tracks_submission_only_when_unchanged() {
         let (mut app, _project) = make_app_with_project();
         app.current_followups = vec![RankedFollowup {
@@ -16467,7 +16581,7 @@ mod tests {
     fn routing_dialog_save_sets_immediate_apply_flag() {
         // /routing edit's save writes pins/strategy directly into the live
         // config; the one-shot flag tells the CLI main loop to rebuild the
-        // provider registry in place so it applies without /refresh.
+        // provider registry in place so it applies immediately.
         let _home = TestHome::acquire();
         let mut app = make_app();
         assert!(!app.take_routing_changed(), "flag must start clear");
@@ -16599,8 +16713,8 @@ mod tests {
         );
     }
 
-    /// `/refresh` (and OAuth activation) go through `apply_provider_refresh`,
-    /// not `refresh_free_provider`. It replaces the whole credential set, so it
+    /// OAuth activation goes through `apply_provider_refresh`, not
+    /// `refresh_free_provider`. It replaces the whole credential set, so it
     /// must clear the cached health sweep for the same reason — otherwise the
     /// footer keeps a dead-key badge for keys the reload just discarded.
     #[test]
@@ -19471,9 +19585,9 @@ mod tests {
             crate::ollama_config_dialog::OllamaConfigField::Options;
 
         app.handle_key_event(press_key(KeyCode::Char('l'), KeyModifiers::NONE));
-        assert_eq!(app.ollama_config_dialog.num_ctx_label, "2K");
+        assert_eq!(app.ollama_config_dialog.option_label("num_ctx"), "2K");
         app.handle_key_event(press_key(KeyCode::Char('h'), KeyModifiers::NONE));
-        assert_eq!(app.ollama_config_dialog.num_ctx_label, "");
+        assert_eq!(app.ollama_config_dialog.option_label("num_ctx"), "");
     }
 
     #[test]
@@ -19671,9 +19785,9 @@ mod tests {
     }
 
     #[test]
-    fn ollama_enter_on_options_row_advances_value() {
-        // Enter on an Options row advances that option (same as →); it must
-        // not fall through to a global connect.
+    fn ollama_enter_on_options_row_edits_value() {
+        // Enter on an Options row opens its value editor; it must not fall
+        // through to a global connect.
         let _home = TestHome::acquire();
         let mut app = make_app();
         app.ollama_config_dialog
@@ -19681,15 +19795,47 @@ mod tests {
         app.ollama_config_dialog.active_field =
             crate::ollama_config_dialog::OllamaConfigField::Options;
         app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.ollama_config_dialog.num_ctx_label, "2K");
-        // No connect fired, dialog stays open.
+        assert_eq!(
+            app.ollama_config_dialog.phase,
+            crate::ollama_config_dialog::OllamaConfigPhase::EditField(
+                crate::ollama_config_dialog::OllamaConfigField::Options
+            )
+        );
         assert!(!app.ollama_ping_pending);
         assert!(app.ollama_config_dialog.visible);
-        assert!(!app
-            .status_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Host URL"));
+        // Typing a custom value and confirming persists it immediately.
+        app.ollama_config_dialog.option_edit_input = "8192".to_string();
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.ollama_config_dialog.phase,
+            crate::ollama_config_dialog::OllamaConfigPhase::Default
+        );
+        assert_eq!(app.ollama_config_dialog.option_label("num_ctx"), "8K");
+        assert_eq!(
+            Settings::load_sync()
+                .unwrap()
+                .config
+                .provider_configs
+                .get("ollama")
+                .and_then(|c| c.options.get("num_ctx"))
+                .and_then(|v| v.as_u64()),
+            Some(8_192)
+        );
+    }
+
+    #[test]
+    fn ollama_num_ctx_override_updates_context_window_size() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.config.provider = Some("ollama".to_string());
+        app.config.model = Some("ollama/test-model:latest".to_string());
+        app.model_name = "ollama/test-model:latest".to_string();
+        app.ollama_config_dialog
+            .open(Some("http://gpu.example.test:11434".to_string()), None);
+        app.ollama_config_dialog
+            .set_option_label_text("num_ctx", "32K");
+        app.apply_ollama_options();
+        assert_eq!(app.context_window_size, 32_768);
     }
 
     #[test]
@@ -20099,7 +20245,7 @@ mod tests {
         app.ollama_config_dialog.move_next_field(); // Options
                                                     // First option row (num_ctx) is focused; Right cycles unset -> "2K".
         app.handle_key_event(press_key(KeyCode::Right, KeyModifiers::NONE));
-        assert_eq!(app.ollama_config_dialog.num_ctx_label, "2K");
+        assert_eq!(app.ollama_config_dialog.option_label("num_ctx"), "2K");
         // Persisted to disk immediately, without a connect.
         let settings = Settings::load_sync().unwrap();
         let ollama = settings
@@ -20132,7 +20278,8 @@ mod tests {
             .open(Some("http://gpu.example.test:11434".to_string()), None);
         // Seed a persisted num_ctx through the dialog, then cycle it back to
         // unset: the key must disappear from settings, not linger stale.
-        app.ollama_config_dialog.num_ctx_label = "16K".to_string();
+        app.ollama_config_dialog
+            .set_option_label_text("num_ctx", "16K");
         app.apply_ollama_options();
         assert_eq!(
             Settings::load_sync()
@@ -20144,7 +20291,8 @@ mod tests {
                 .and_then(|v| v.as_u64()),
             Some(16_384)
         );
-        app.ollama_config_dialog.num_ctx_label = String::new();
+        app.ollama_config_dialog
+            .set_option_label_text("num_ctx", "");
         app.apply_ollama_options();
         let settings = Settings::load_sync().unwrap();
         let ollama = settings.config.provider_configs.get("ollama").unwrap();
@@ -20426,15 +20574,39 @@ mod tests {
     }
 
     #[test]
-    fn test_output_style_cycles() {
+    fn test_display_style_cycles() {
         let mut app = make_app();
         assert_eq!(app.output_style, "auto");
-        assert!(app.intercept_slash_command("output-style"));
+        assert!(app.intercept_slash_command("display-style"));
         assert_eq!(app.output_style, "stream");
-        assert!(app.intercept_slash_command("output-style"));
+        assert!(app.intercept_slash_command("display-style"));
         assert_eq!(app.output_style, "verbose");
-        assert!(app.intercept_slash_command("output-style"));
+        assert!(app.intercept_slash_command("display-style"));
         assert_eq!(app.output_style, "auto");
+        // Bare `/output-style` belongs to the commands layer (persona), not
+        // this TUI display cycle.
+        assert!(!app.intercept_slash_command("output-style"));
+    }
+
+    #[test]
+    fn dynamic_skill_pairs_include_project_skills() {
+        let mut app = make_app();
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join(".clawde").join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("proj-demo.md"),
+            "---\nname: proj-demo\ndescription: Project demo skill\n---\nDo demo.",
+        )
+        .unwrap();
+        app.current_dir = Some(dir.path().to_string_lossy().to_string());
+        app.set_prompt_text("/pro".to_string());
+        let has_skill = app
+            .prompt_input
+            .suggestions
+            .iter()
+            .any(|s| s.text == "/proj-demo" && s.description == "Project demo skill");
+        assert!(has_skill, "{:?}", app.prompt_input.suggestions);
     }
 
     #[test]
@@ -21193,6 +21365,57 @@ mod tests {
         let out =
             normalize_layout_shortcut_key(press_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(out.code, KeyCode::Char('c'));
+    }
+
+    #[test]
+    fn test_normalize_layout_shortcut_key_maps_terminal_ctrl_slash_forms() {
+        // Legacy terminals send Ctrl+/ as 0x1F, decoded by crossterm as Ctrl+7.
+        let out =
+            normalize_layout_shortcut_key(press_key(KeyCode::Char('7'), KeyModifiers::CONTROL));
+        assert_eq!(out.code, KeyCode::Char('/'));
+        assert_eq!(out.modifiers, KeyModifiers::CONTROL);
+
+        // Kitty on a shifted-7 layout reports base key `7` with SHIFT held.
+        let out = normalize_layout_shortcut_key(press_key(
+            KeyCode::Char('7'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(out.code, KeyCode::Char('/'));
+        assert_eq!(out.modifiers, KeyModifiers::CONTROL);
+
+        // Alt+7 is unrelated and must not become Ctrl+/.
+        let out = normalize_layout_shortcut_key(press_key(KeyCode::Char('7'), KeyModifiers::ALT));
+        assert_eq!(out.code, KeyCode::Char('7'));
+    }
+
+    #[test]
+    fn test_ctrl_7_legacy_encoding_opens_keybindings_without_typing() {
+        let mut app = make_app();
+
+        app.handle_key_event(press_key(KeyCode::Char('7'), KeyModifiers::CONTROL));
+        assert!(app.keybindings_overlay.visible);
+        assert!(
+            app.prompt_input.is_empty(),
+            "Ctrl+/ must not insert its legacy-decoded character"
+        );
+
+        let mut shifted_app = make_app();
+        shifted_app.handle_key_event(press_key(
+            KeyCode::Char('7'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(shifted_app.keybindings_overlay.visible);
+        assert!(shifted_app.prompt_input.is_empty());
+    }
+
+    #[test]
+    fn test_unbound_ctrl_char_does_not_insert_text() {
+        let mut app = make_app();
+        app.handle_key_event(press_key(KeyCode::Char('8'), KeyModifiers::CONTROL));
+        assert!(
+            app.prompt_input.is_empty(),
+            "an unbound Ctrl chord must not type a printable character"
+        );
     }
 
     #[test]

@@ -80,6 +80,13 @@ pub use spinner::{
 // AGENTS.md hierarchical memory loading (T4-1).
 pub mod claudemd;
 
+// Managed-run budget policy and reserve/settle ledger.
+pub mod budget;
+pub use budget::{
+    BudgetConcurrencyError, BudgetConfigError, BudgetLease, BudgetLimitExceeded, BudgetPolicy,
+    BudgetRole, BudgetScope, BudgetSettlement, BudgetSnapshot, BudgetTokenUsage, RunBudget,
+};
+
 // Message manipulation utilities (T4-2).
 pub mod message_utils;
 
@@ -110,9 +117,6 @@ pub use update_check::{check_for_updates, UpdateInfo};
 // Shared GitHub REST API config: repo path + pre-configured client.
 pub mod github;
 pub use github::{api_client, GITHUB_API_BASE, GITHUB_REPO};
-
-// Self-contained HTML export of a session, used by the `/share` slash command.
-pub mod share_export;
 
 // In-memory key rotation state machine with cooldown tracking.
 pub mod key_ring;
@@ -170,7 +174,9 @@ pub use permissions::{
     PermissionDecision, PermissionHandler, PermissionLevel, PermissionManager, PermissionRequest,
     PermissionRule, PermissionScope, SerializedPermissionRule,
 };
-pub use skill_discovery::{discover_skills, parse_skill_file, DiscoveredSkill};
+pub use skill_discovery::{
+    discover_skills, discover_skills_with_roots, parse_skill_file, DiscoveredSkill,
+};
 
 // ---------------------------------------------------------------------------
 // error module
@@ -837,7 +843,6 @@ pub mod config {
             "vultr" | "vultr-ai" => &["VULTR_API_KEY"],
             "baseten" => &["BASETEN_API_KEY"],
             "friendli" => &["FRIENDLI_TOKEN"],
-            "poolside" => &["POOLSIDE_API_KEY"],
             "upstage" => &["UPSTAGE_API_KEY"],
             "stepfun" => &["STEPFUN_API_KEY"],
             "fireworks" => &["FIREWORKS_API_KEY"],
@@ -906,6 +911,14 @@ pub mod config {
         pub max_turns: Option<u32>,
         /// ANSI color for display: "cyan", "magenta", "green", etc.
         pub color: Option<String>,
+        /// Tool allowlist applied after the access filter (case-insensitive).
+        /// Empty = all tools allowed by the access tier.
+        #[serde(default)]
+        pub tools: Vec<String>,
+        /// Memory scope hint. `none` disables project-memory injection for
+        /// this agent; other values keep the current project memory store.
+        #[serde(default)]
+        pub memory_scope: Option<String>,
     }
 
     impl Default for AgentDefinition {
@@ -919,6 +932,8 @@ pub mod config {
                 visible: true,
                 max_turns: None,
                 color: None,
+                tools: Vec::new(),
+                memory_scope: None,
             }
         }
     }
@@ -2622,8 +2637,10 @@ pub mod config {
         /// `eclipse-temurin:latest`, `gcc:latest`).
         pub container_image: Option<String>,
         /// Provider/model route used by the semantic verifier and fixer. The
-        /// production adapters accept `free/...` routes or explicitly selected
-        /// isolated `ollama/...` routes; invalid routes fall back safely.
+        /// production adapters accept `free/...` routes or `ollama/...` routes
+        /// for the active Ollama provider. Under `provider: "ollama"`, a bare
+        /// model tag (for example `ornith:tuned-32k`) is accepted and treated
+        /// as `ollama/<tag>`; invalid/foreign routes fall back safely.
         #[serde(default = "default_semantic_model")]
         pub semantic_model: String,
         /// Maximum AgentTool turns for one read-only semantic review.
@@ -3272,6 +3289,8 @@ pub mod config {
             visible: true,
             max_turns: None,
             color: Some("cyan".to_string()),
+            tools: Vec::new(),
+            memory_scope: None,
         });
         m.insert("plan".to_string(), AgentDefinition {
             description: Some("Read-only agent for analyzing code and planning changes".to_string()),
@@ -3282,6 +3301,8 @@ pub mod config {
             visible: true,
             max_turns: Some(20),
             color: Some("yellow".to_string()),
+            tools: Vec::new(),
+            memory_scope: None,
         });
         m.insert("explore".to_string(), AgentDefinition {
             description: Some("Fast search-only agent for code exploration".to_string()),
@@ -3292,6 +3313,8 @@ pub mod config {
             visible: true,
             max_turns: Some(15),
             color: Some("green".to_string()),
+            tools: Vec::new(),
+            memory_scope: None,
         });
         m
     }
@@ -3507,10 +3530,13 @@ pub mod config {
         }
 
         /// Resolve the prompt text for the selected output style, including
-        /// user-defined styles loaded from `~/.clawde/output-styles/`.
+        /// project, user, and runtime plugin styles.
         pub fn resolve_output_style_prompt(&self) -> Option<String> {
             let style_name = self.output_style.as_deref().unwrap_or("default");
-            let styles = crate::output_styles::all_styles(&Settings::config_dir());
+            let styles = crate::output_styles::all_styles_for(
+                &Settings::config_dir(),
+                self.project_dir.as_deref(),
+            );
             crate::output_styles::find_style(&styles, style_name)
                 .map(|style| style.prompt.clone())
                 .filter(|prompt| !prompt.trim().is_empty())
@@ -6621,49 +6647,71 @@ pub mod context {
             Some(result)
         }
 
-        /// Walk up from cwd looking for AGENTS.md files and the global one.
+        /// Load instructions and memory files in priority order.
+        ///
+        /// Managed rules, user files, project files, and local `.clawde` files
+        /// come from `claudemd::load_all_memory_files` (so `CLAUDE.md`,
+        /// `~/.clawde/rules/*.md`, and `.clawde/AGENTS.md` load at startup).
+        /// Ancestor `AGENTS.md` / `CLAUDE.md` files (a nested cwd, or parent
+        /// directories above the project root) are added for the walk-up
+        /// contract, deduplicated by canonical path.
         async fn find_and_read_claude_md(&self) -> Option<String> {
-            let mut claude_mds = vec![];
+            use crate::claudemd::{load_all_memory_files, load_memory_file, MemoryScope};
 
-            // Global <clawde home>/AGENTS.md
-            {
-                let global_claude_md = crate::config::Settings::config_dir()
-                    .join(crate::constants::CLAUDE_MD_FILENAME);
-                if global_claude_md.exists() {
-                    if let Ok(content) = tokio::fs::read_to_string(&global_claude_md).await {
-                        claude_mds.push(format!(
-                            "# Memory (from {})\n{}",
-                            global_claude_md.display(),
-                            content
-                        ));
-                    }
-                }
+            let project_root = crate::git_utils::project_root(&self.cwd);
+            let mut seen = std::collections::HashSet::new();
+            let mut entries: Vec<(String, std::path::PathBuf, String)> = Vec::new();
+
+            for file in load_all_memory_files(&project_root) {
+                let label = match file.scope {
+                    MemoryScope::Managed => "Managed Rules",
+                    MemoryScope::User => "Memory",
+                    MemoryScope::Project => "Project Memory",
+                    MemoryScope::Local => "Local Memory",
+                };
+                seen.insert(
+                    file.path
+                        .canonicalize()
+                        .unwrap_or_else(|_| file.path.clone()),
+                );
+                entries.push((label.to_string(), file.path, file.content));
             }
 
-            // Walk from cwd up to filesystem root, collecting AGENTS.md
+            // Walk from cwd up to the filesystem root for AGENTS.md/CLAUDE.md
+            // files the loader above did not already cover.
             let mut dir = Some(self.cwd.as_path());
-            let mut project_mds: Vec<String> = vec![];
+            let mut ancestors: Vec<std::path::PathBuf> = Vec::new();
             while let Some(d) = dir {
-                let candidate = d.join(crate::constants::CLAUDE_MD_FILENAME);
-                if candidate.exists() {
-                    if let Ok(content) = tokio::fs::read_to_string(&candidate).await {
-                        project_mds.push(format!(
-                            "# Project Memory (from {})\n{}",
-                            candidate.display(),
-                            content
-                        ));
+                for name in ["AGENTS.md", "CLAUDE.md"] {
+                    let candidate = d.join(name);
+                    if candidate.is_file() {
+                        ancestors.push(candidate);
                     }
                 }
                 dir = d.parent();
             }
-            // Reverse so outermost directory comes first
-            project_mds.reverse();
-            claude_mds.extend(project_mds);
+            ancestors.reverse();
+            for path in ancestors {
+                let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                if let Some(file) = load_memory_file(&path, MemoryScope::Project) {
+                    entries.push(("Project Memory".to_string(), path, file.content));
+                }
+            }
 
-            if claude_mds.is_empty() {
+            let parts: Vec<String> = entries
+                .into_iter()
+                .filter(|(_, _, content)| !content.trim().is_empty())
+                .map(|(label, path, content)| {
+                    format!("# {} (from {})\n{}", label, path.display(), content.trim())
+                })
+                .collect();
+            if parts.is_empty() {
                 None
             } else {
-                Some(claude_mds.join("\n\n"))
+                Some(parts.join("\n\n"))
             }
         }
     }
@@ -6715,6 +6763,54 @@ mod nested_agents_tests {
             nested_agents_md_for_read(&other, &file, dir.path()).len(),
             1
         );
+    }
+
+    /// Startup context must load every memory scope the library describes:
+    /// managed rules, user files, project CLAUDE.md, and local `.clawde`.
+    #[allow(clippy::await_holding_lock)]
+    // The env guard serialises CLAWDE_HOME against other env-mutating tests;
+    // it must span the whole async body (same convention as core paths tests).
+    #[tokio::test]
+    async fn user_context_loads_rules_and_all_memory_scopes() {
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("CLAWDE_HOME", value),
+                    None => std::env::remove_var("CLAWDE_HOME"),
+                }
+            }
+        }
+
+        let _lock = crate::paths::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("rules")).unwrap();
+        std::fs::write(
+            home.path().join("rules").join("policy.md"),
+            "managed rule text",
+        )
+        .unwrap();
+        std::fs::write(home.path().join("AGENTS.md"), "user memory text").unwrap();
+        std::fs::create_dir_all(project.path().join(".clawde")).unwrap();
+        std::fs::write(
+            project.path().join(".clawde").join("AGENTS.md"),
+            "local memory text",
+        )
+        .unwrap();
+        std::fs::write(project.path().join("CLAUDE.md"), "claude project text").unwrap();
+
+        let _restore = RestoreHome(std::env::var_os("CLAWDE_HOME"));
+        std::env::set_var("CLAWDE_HOME", home.path());
+        let ctx = ContextBuilder::new(project.path().to_path_buf());
+        let out = ctx.build_user_context().await;
+
+        assert!(out.contains("managed rule text"), "{out}");
+        assert!(out.contains("user memory text"), "{out}");
+        assert!(out.contains("local memory text"), "{out}");
+        assert!(out.contains("claude project text"), "{out}");
     }
 }
 
@@ -8502,7 +8598,6 @@ pub mod cost {
     /// Keep in sync with `AuthStore::is_free_upstream`.
     const FREE_UPSTREAM_IDS: &[&str] = &[
         "github-copilot",
-        "poolside",
         "nvidia",
         "google",
         "cloudflare",
@@ -8521,6 +8616,18 @@ pub mod cost {
         }
         false
     }
+
+    /// Local inference server providers. Their model ids are bare server tags
+    /// (for example `ornith:tuned-32k`), so pricing must use the provider id
+    /// rather than trying to recognize the model name.
+    const LOCAL_PROVIDER_IDS: &[&str] = &[
+        "ollama",
+        "lmstudio",
+        "lm-studio",
+        "llamacpp",
+        "llama-cpp",
+        "llama-server",
+    ];
 
     /// Per-model pricing tiers (USD per million tokens).
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -8577,21 +8684,77 @@ pub mod cost {
             Self::default()
         }
 
-        /// Pick pricing based on model name substring matching.
-        pub fn for_model(model: &str) -> Self {
-            // Check for free models first (those with "-free" suffix, "free/" prefix, or upstream-prefixed free model)
-            if model.ends_with("-free")
+        /// Whether a provider is a dedicated local inference server.
+        pub fn is_local_provider(provider_id: &str) -> bool {
+            LOCAL_PROVIDER_IDS.contains(&provider_id)
+        }
+
+        /// Whether traffic for this provider is never billed per token: the
+        /// free composite or a dedicated local inference server.
+        pub fn is_unmetered_provider(provider_id: &str) -> bool {
+            provider_id == "free" || Self::is_local_provider(provider_id)
+        }
+
+        fn is_zero_cost_model_name(model: &str) -> bool {
+            model.ends_with("-free")
                 || model.starts_with("free/")
                 || is_free_upstream_model(model)
-            {
+                || model.split_once('/').is_some_and(|(provider, rest)| {
+                    !rest.trim().is_empty() && Self::is_local_provider(provider)
+                })
+        }
+
+        /// Pricing lookup for budget enforcement. Returns `None` for models
+        /// whose rates are not known, so a USD cap fails closed instead of
+        /// silently treating them as free. Free catalog/local models are
+        /// explicit `$0` pricing.
+        pub fn try_for_model(model: &str) -> Option<Self> {
+            if Self::is_zero_cost_model_name(model) {
+                return Some(Self::FREE);
+            }
+            if model.contains("opus") {
+                Some(Self::OPUS)
+            } else if model.contains("haiku") {
+                Some(Self::HAIKU)
+            } else if model.contains("sonnet") {
+                Some(Self::SONNET)
+            } else {
+                None
+            }
+        }
+
+        /// Provider-aware budget pricing. Local providers are always `$0`,
+        /// even when the configured model is a bare server tag.
+        pub fn try_for_provider_model(provider_id: &str, model: &str) -> Option<Self> {
+            if Self::is_local_provider(provider_id) {
+                Some(Self::FREE)
+            } else {
+                Self::try_for_model(model)
+            }
+        }
+
+        /// Pick pricing based on model name substring matching.
+        pub fn for_model(model: &str) -> Self {
+            if Self::is_zero_cost_model_name(model) {
                 Self::FREE
             } else if model.contains("opus") {
                 Self::OPUS
             } else if model.contains("haiku") {
                 Self::HAIKU
             } else {
-                // Default to Sonnet pricing for unknown models
+                // Unknown non-local model names default to Sonnet pricing.
                 Self::SONNET
+            }
+        }
+
+        /// Provider-aware display pricing. Dedicated local providers are
+        /// `$0` even when their model ids are bare tags such as
+        /// `ornith:tuned-32k`; other providers fall back to model-name pricing.
+        pub fn for_provider_model(provider_id: &str, model: &str) -> Self {
+            if Self::is_local_provider(provider_id) {
+                Self::FREE
+            } else {
+                Self::for_model(model)
             }
         }
     }
@@ -8633,6 +8796,13 @@ pub mod cost {
 
         pub fn set_model(&self, model: &str) {
             *self.pricing.write() = ModelPricing::for_model(model);
+        }
+
+        /// Price the tracker from both the active provider and model id.
+        /// Use this when the caller knows the provider: local providers are
+        /// unmetered even for bare model tags.
+        pub fn set_provider_model(&self, provider_id: &str, model: &str) {
+            *self.pricing.write() = ModelPricing::for_provider_model(provider_id, model);
         }
 
         pub fn add_usage(&self, input: u64, output: u64, cache_creation: u64, cache_read: u64) {
@@ -9199,7 +9369,6 @@ pub mod accounts;
 pub mod analytics;
 pub mod bash_classifier;
 pub mod codex_oauth;
-pub mod context_collapse;
 pub mod effort;
 pub mod feature_gates;
 pub mod import_config;
@@ -10706,6 +10875,14 @@ mod tests {
     }
 
     #[test]
+    fn test_cost_tracker_local_provider_bare_model_is_free() {
+        let tracker = CostTracker::new();
+        tracker.set_provider_model("ollama", "ornith:tuned-32k");
+        tracker.add_usage(3000, 1000, 0, 0);
+        assert_eq!(tracker.total_cost_usd(), 0.0);
+    }
+
+    #[test]
     fn test_model_pricing_free_variants() {
         // Test that models ending with -free use FREE pricing
         assert_eq!(
@@ -10746,10 +10923,6 @@ mod tests {
         );
         assert_eq!(
             cost::ModelPricing::for_model("nvidia/openai/gpt-oss-120b"),
-            cost::ModelPricing::FREE
-        );
-        assert_eq!(
-            cost::ModelPricing::for_model("poolside/laguna-s-2.1"),
             cost::ModelPricing::FREE
         );
         assert_eq!(
@@ -10797,6 +10970,40 @@ mod tests {
         assert_eq!(
             cost::ModelPricing::for_model("claude-sonnet"),
             cost::ModelPricing::SONNET
+        );
+
+        // Local providers are $0 even with bare server model tags.
+        assert_eq!(
+            cost::ModelPricing::for_model("ollama/ornith:tuned-32k"),
+            cost::ModelPricing::FREE
+        );
+        assert_eq!(
+            cost::ModelPricing::for_model("llamacpp/qwen3:8b"),
+            cost::ModelPricing::FREE
+        );
+        assert_eq!(
+            cost::ModelPricing::for_provider_model("ollama", "ornith:tuned-32k"),
+            cost::ModelPricing::FREE
+        );
+        assert_eq!(
+            cost::ModelPricing::for_provider_model("lmstudio", "my/model:Q4"),
+            cost::ModelPricing::FREE
+        );
+        assert_eq!(
+            cost::ModelPricing::for_provider_model("anthropic", "claude-sonnet-4-6"),
+            cost::ModelPricing::SONNET
+        );
+        assert_eq!(
+            cost::ModelPricing::try_for_provider_model("ollama", "ornith:tuned-32k"),
+            Some(cost::ModelPricing::FREE)
+        );
+        assert_eq!(
+            cost::ModelPricing::try_for_model("ollama/ornith:tuned-32k"),
+            Some(cost::ModelPricing::FREE)
+        );
+        assert_eq!(
+            cost::ModelPricing::try_for_model("unknown-paid-model"),
+            None
         );
     }
 
