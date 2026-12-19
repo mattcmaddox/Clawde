@@ -114,7 +114,10 @@ default. Check the loaded runner's real window with
 
 `/api/show` also reports capabilities (`completion`, `tools`, `thinking`,
 `vision`). Clawde caches them with the defaults and uses them in `/context`,
-`/ollama`, image mode, and per-model tool/image gating. For thinking models,
+`/ollama`, image mode, and per-model tool/image gating. A model that does not
+report `vision` is treated as text-only; set a `modelOverrides` entry with
+`"vision": true` only for an unprobed tag or an older server that does not send
+capabilities. For thinking models,
 `/ollama set think false` disables reasoning for requests (unset uses the
 model default). If a thinking-only reply hits `max_tokens`/`length`, Clawde
 retries once with a larger output budget and `think: false` for that retry

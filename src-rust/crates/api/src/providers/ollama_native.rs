@@ -85,26 +85,15 @@ impl OllamaNativeProvider {
             &request.messages,
             request.system_prompt.as_ref(),
         );
-        // Map every historical tool-call id back to its function name. The
+        // Map historical tool-call ids back to their function names. The
         // native API keys tool results by `tool_name`, not the OpenAI call id,
         // so forwarding the id there sends a name Ollama does not know.
+        // Build the map in message order: Ollama omits tool-call ids, so
+        // Clawde's fallback ids restart at `ollama_tool_0` each response. A
+        // pre-scan of the whole history let a later turn overwrite the name
+        // for an earlier result with the same fallback id.
         let mut tool_names: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        for msg in &messages {
-            let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) else {
-                continue;
-            };
-            for call in calls {
-                let id = call.get("id").and_then(Value::as_str);
-                let name = call
-                    .get("function")
-                    .and_then(|function| function.get("name"))
-                    .and_then(Value::as_str);
-                if let (Some(id), Some(name)) = (id, name) {
-                    tool_names.insert(id.to_string(), name.to_string());
-                }
-            }
-        }
         // Native `/api/chat` adjustments applied to the OpenAI-shaped
         // messages:
         // 1. Tool results are keyed by tool NAME, not the OpenAI call id.
@@ -134,6 +123,15 @@ impl OllamaNativeProvider {
                 Some("assistant") => {
                     if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
                         for call in calls {
+                            let id = call.get("id").and_then(Value::as_str).map(str::to_string);
+                            let name = call
+                                .get("function")
+                                .and_then(|function| function.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            if let (Some(id), Some(name)) = (id, name) {
+                                tool_names.insert(id, name);
+                            }
                             if let Some(args) = call
                                 .get_mut("function")
                                 .and_then(|f| f.get_mut("arguments"))
@@ -752,8 +750,12 @@ impl LlmProvider for OllamaNativeProvider {
     }
 
     fn image_input_for(&self, model: &str) -> Option<bool> {
-        clawde_core::config::cached_ollama_model_defaults(&self.native_base, model)
-            .filter(|defaults| !defaults.capabilities.is_empty())
-            .map(|defaults| defaults.supports("vision"))
+        // `/api/show` is the only per-tag authority for Ollama images. A tag
+        // with no reported capabilities (unprobed or older server) is
+        // text-only unless a modelOverrides entry opts in explicitly.
+        Some(
+            clawde_core::config::cached_ollama_model_defaults(&self.native_base, model)
+                .is_some_and(|defaults| defaults.supports("vision")),
+        )
     }
 }

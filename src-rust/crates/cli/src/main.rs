@@ -3665,25 +3665,20 @@ async fn run_headless(
     let event_tx_clone = event_tx.clone();
     let cancel_clone = cancel.clone();
 
-    // Ollama: resolve the model's real server default context (`num_ctx` from
-    // /api/show) before the query loop sizes its context window. Bounded and
+    // Ollama: resolve the model's `/api/show` defaults before the query loop
+    // sizes its context window and gates tools/images. Probe even when an
+    // explicit num_ctx override pins the window: `/api/show` also carries the
+    // per-model capabilities (`tools`, `vision`, `thinking`). Bounded and
     // best-effort: an unreachable host adds at most ~2.5s and the loop falls
-    // back to the registry/name heuristic, while an explicit num_ctx override
-    // skips the probe entirely.
+    // back to cached/registry values.
     if config.selected_provider_id() == "ollama" {
-        let explicit_num_ctx = config
-            .provider_configs
-            .get("ollama")
-            .and_then(|provider| clawde_core::config::ollama_num_ctx_value(&provider.options));
-        if explicit_num_ctx.is_none() {
-            let model = config.effective_model().to_string();
-            let probe_config = config.clone();
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(2_500),
-                clawde_core::config::ensure_ollama_model_defaults(&probe_config, &model, 60),
-            )
-            .await;
-        }
+        let model = config.effective_model().to_string();
+        let probe_config = config.clone();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(2_500),
+            clawde_core::config::ensure_ollama_model_defaults(&probe_config, &model, 60),
+        )
+        .await;
     }
 
     let query_handle = tokio::spawn(async move {

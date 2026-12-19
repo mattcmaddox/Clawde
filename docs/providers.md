@@ -846,7 +846,9 @@ mode (`vision` per tag), and per-model tool/image gating. A model that reports
 `thinking` shows `enabled` with `provider default (model reports thinking)`;
 setting `think` true or false overrides it and is shown as `think: true` or
 `think: false`. A model that does not report `thinking` shows `n/a`, and a
-model that does not report `vision` is treated as text-only.
+model that does not report `vision` is treated as text-only. Headless runs
+probe `/api/show` before the first turn even when `num_ctx` is overridden, so
+per-model tool and image gating gets the real capability report.
 
 Tool calls use Ollama's native shape: results are keyed by `tool_name`
 (mapped from the historical call id back to the function name), assistant

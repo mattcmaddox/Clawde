@@ -353,6 +353,70 @@ async fn tool_result_uses_function_name_from_prior_assistant_call() {
 }
 
 #[tokio::test]
+async fn repeated_fallback_tool_ids_keep_their_own_turn_names() {
+    let server = MockServer::new(vec![ScriptedResponse::Json {
+        status: 200,
+        reason: "OK",
+        body: chat_response_json(),
+    }]);
+    let mut request = sample_request(serde_json::Value::Null);
+    let assistant_call = |name: &str| clawde_core::types::Message {
+        role: clawde_core::types::Role::Assistant,
+        content: clawde_core::types::MessageContent::Blocks(vec![
+            clawde_core::types::ContentBlock::ToolUse {
+                id: "ollama_tool_0".to_string(),
+                name: name.to_string(),
+                input: serde_json::json!({"path": "."}),
+                thought_signature: None,
+            },
+        ]),
+        uuid: None,
+        cost: None,
+        snapshot_patch: None,
+        turn_meta: None,
+    };
+    let tool_result = |text: &str| clawde_core::types::Message {
+        role: clawde_core::types::Role::User,
+        content: clawde_core::types::MessageContent::Blocks(vec![
+            clawde_core::types::ContentBlock::ToolResult {
+                tool_use_id: "ollama_tool_0".to_string(),
+                content: clawde_core::types::ToolResultContent::Text(text.to_string()),
+                is_error: None,
+            },
+        ]),
+        uuid: None,
+        cost: None,
+        snapshot_patch: None,
+        turn_meta: None,
+    };
+    request.messages.extend([
+        assistant_call("first_tool"),
+        tool_result("first result"),
+        assistant_call("second_tool"),
+        tool_result("second result"),
+    ]);
+
+    let _ = provider_for(&server.base_url)
+        .create_message(request)
+        .await
+        .expect("dispatch");
+
+    let body: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+    let names: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["tool_name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["first_tool", "second_tool"],
+        "each tool result must use the name from its own assistant turn"
+    );
+}
+
+#[tokio::test]
 async fn image_blocks_become_native_images_base64() {
     let server = MockServer::new(vec![ScriptedResponse::Json {
         status: 200,
@@ -693,4 +757,42 @@ async fn mid_stream_error_carries_partial_output() {
         }
         other => panic!("expected StreamError, got {other:?}"),
     }
+}
+
+#[test]
+fn capability_lookup_uses_cached_show_report() {
+    let host = "http://ollama-caps-test.example:11434";
+    let model = "native-caps-test:7b";
+    let provider = provider_for(host);
+
+    // No `/api/show` report yet: images are refused conservatively, and tool
+    // capability stays undecided so the provider-level default applies.
+    assert_eq!(provider.image_input_for(model), Some(false));
+    assert_eq!(provider.tool_calling_for(model), None);
+
+    clawde_core::config::record_ollama_model_defaults(
+        host,
+        model,
+        clawde_core::config::OllamaModelDefaults {
+            params: vec![],
+            context_length: None,
+            capabilities: vec!["completion".to_string(), "tools".to_string()],
+            fetched_at: 0,
+        },
+    );
+    assert_eq!(provider.image_input_for(model), Some(false));
+    assert_eq!(provider.tool_calling_for(model), Some(true));
+
+    clawde_core::config::record_ollama_model_defaults(
+        host,
+        model,
+        clawde_core::config::OllamaModelDefaults {
+            params: vec![],
+            context_length: None,
+            capabilities: vec!["completion".to_string(), "vision".to_string()],
+            fetched_at: 0,
+        },
+    );
+    assert_eq!(provider.image_input_for(model), Some(true));
+    assert_eq!(provider.tool_calling_for(model), Some(false));
 }

@@ -20,21 +20,16 @@ use std::time::Duration;
 // ---------------------------------------------------------------------------
 
 /// Refresh the active Ollama model's `/api/show` defaults before a command
-/// reports a context window, unless an explicit `num_ctx` override pins it.
-/// Bounded and best-effort: a failure falls back to cached/registry values.
+/// reports a context window or capability info. Runs even when an explicit
+/// `num_ctx` override pins the window, because `/api/show` is also the source
+/// for per-model capabilities (`tools`, `thinking`, `vision`). Bounded and
+/// best-effort: a failure falls back to cached/registry values.
 pub(crate) async fn refresh_ollama_defaults_for_display(
     config: &Config,
     provider: &str,
     model: &str,
 ) {
     if provider != "ollama" {
-        return;
-    }
-    let explicit_num_ctx = config
-        .provider_configs
-        .get("ollama")
-        .and_then(|provider| clawde_core::config::ollama_num_ctx_value(&provider.options));
-    if explicit_num_ctx.is_some() {
         return;
     }
     let _ = tokio::time::timeout(

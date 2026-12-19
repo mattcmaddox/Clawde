@@ -5025,6 +5025,12 @@ impl App {
                 return seen.vision;
             }
         }
+        if provider == "ollama" {
+            // `/api/show` is the per-tag vision authority; an unprobed tag
+            // stays text-only unless an override, registry row, or discovery
+            // result above says otherwise.
+            return false;
+        }
         self.provider_registry
             .as_deref()
             .and_then(|registry| registry.get(&clawde_core::ProviderId::new(&provider)))
@@ -16165,6 +16171,30 @@ mod tests {
             clawde_api::providers::effort_shaping::ThinkingMode::Disabled
         );
         assert_eq!(insp.wire_param.as_deref(), Some("think: false"));
+    }
+
+    #[test]
+    fn ollama_unprobed_model_is_text_only_for_image_mode() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        let model = "unprobed-vision-test:7b";
+        app.config.provider = Some("ollama".to_string());
+        app.config.model = Some(model.to_string());
+        app.model_name = format!("ollama/{model}");
+        app.config
+            .provider_configs
+            .entry("ollama".to_string())
+            .or_default()
+            .api_base = Some("http://ollama-unprobed-test.example:11434/v1".to_string());
+
+        assert!(
+            !app.model_supports_images(),
+            "an Ollama tag with no /api/show vision report must stay text-only"
+        );
+        assert!(
+            app.image_mode_model().is_none(),
+            "image mode must not switch to an unprobed Ollama model"
+        );
     }
 
     /// A minimal `PastedImage` for the image-mode tests. The file is never
