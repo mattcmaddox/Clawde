@@ -877,8 +877,13 @@ pub fn resolve_context_window_with_options(
     resolve_context_window(registry, provider, model)
 }
 
-/// Config-aware context window resolution: uses `provider_configs["ollama"].options.num_ctx`
-/// for the Ollama provider, otherwise delegates to [`resolve_context_window`].
+/// Config-aware context window resolution: for the Ollama provider, an
+/// explicit `provider_configs["ollama"].options.num_ctx` wins, then the
+/// model's server-reported default `num_ctx` from `/api/show` (cached after a
+/// probe), then the registry/fallback. The server default matters: a model
+/// can advertise a 262144 architecture ceiling while Ollama actually runs it
+/// at `num_ctx 32768`, and sizing context against the ceiling lets Ollama
+/// silently truncate prompts.
 pub fn resolve_context_window_for_config(
     registry: Option<&clawde_api::ModelRegistry>,
     config: &clawde_core::config::Config,
@@ -893,6 +898,15 @@ pub fn resolve_context_window_for_config(
                 .map(|provider| &provider.options)
         })
         .flatten();
+    if provider == "ollama"
+        && ollama_options
+            .and_then(clawde_core::config::ollama_num_ctx_value)
+            .is_none()
+    {
+        if let Some(window) = clawde_core::config::cached_ollama_num_ctx_for(config, model) {
+            return window;
+        }
+    }
     resolve_context_window_with_options(registry, provider, model, ollama_options)
 }
 
@@ -2425,6 +2439,52 @@ mod tests {
             .remove("num_ctx");
         assert_eq!(
             resolve_context_window_for_config(Some(&reg), &config, "ollama", "tiny-model"),
+            100_000
+        );
+    }
+
+    #[test]
+    fn ollama_server_default_num_ctx_outranks_registry_and_yields_to_config_override() {
+        let reg = registry_from_json(TEST_SNAPSHOT);
+        let host = "http://ollama-context-test.example:11434";
+        let model = "context-test:model";
+        clawde_core::config::record_ollama_model_defaults(
+            host,
+            model,
+            clawde_core::config::OllamaModelDefaults {
+                params: vec![("num_ctx".to_string(), "32768".to_string())],
+                context_length: Some(262_144),
+                capabilities: vec![],
+                fetched_at: 0,
+            },
+        );
+        let mut config = clawde_core::config::Config::default();
+        let provider = config
+            .provider_configs
+            .entry("ollama".to_string())
+            .or_default();
+        provider.api_base = Some(format!("{host}/v1"));
+        assert_eq!(
+            resolve_context_window_for_config(Some(&reg), &config, "ollama", model),
+            32_768,
+            "server-reported modelfile num_ctx wins over the 262144 architecture ceiling"
+        );
+
+        config
+            .provider_configs
+            .get_mut("ollama")
+            .unwrap()
+            .options
+            .insert("num_ctx".to_string(), serde_json::json!(16_384));
+        assert_eq!(
+            resolve_context_window_for_config(Some(&reg), &config, "ollama", model),
+            16_384,
+            "an explicit Clawde num_ctx override still wins"
+        );
+
+        // Other providers must never read the Ollama defaults cache.
+        assert_eq!(
+            resolve_context_window_for_config(Some(&reg), &config, "testprov", model),
             100_000
         );
     }

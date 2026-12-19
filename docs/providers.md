@@ -391,7 +391,9 @@ upstream answered (or that a fallback happened).
 **Exhaustion errors:** when every upstream in the chain fails, the error names
 the **original** failures rather than only the last upstream's raw error — e.g.
 `all free-mode upstreams exhausted: groq: [groq] Rate limited, …,
-... and 9 more, ollama: [ollama] Model not found: unknown`. Consecutive
+... and 9 more, ollama: [ollama] Model not found: llama3.2`. A 404 names the
+model that was requested (for Ollama, the `/api/chat` tag) rather than
+`unknown`. Consecutive
 duplicates are collapsed first (a pinned upstream retrying its fallback models
 against the same provider repeats the same failure), then the list is capped
 for readability: the first 5 errors are shown, `… and N more` counts the
@@ -755,8 +757,9 @@ clawde --provider ollama --model llama3.2 "explain this code"
   loaded-in-VRAM markers and per-model VRAM sizes, connectivity mode, and
   every canonical request option (see below).
 - `/ollama options` prints every Ollama option with its current Clawde
-  override or `Ollama/model default`, plus host, model, mode, and the
-  effective context window.
+  override or the server-reported `model default` from `/api/show`, plus
+  host, model, mode, the effective context window with its source, and the
+  model capabilities reported by `/api/show` when available.
 - `/ollama set <option> <value>` sets one option and persists it
   immediately; `/ollama unset <option>` clears the override. Both work in
   the TUI and headless (`clawde --print` / REPL), for example
@@ -791,6 +794,8 @@ cycles presets (wrapping through unset), and `Enter` opens a text editor for
 a custom value (`32K`, `0.15`, `5m`, `END, STOP`, etc.). An empty value
 clears the override. Invalid input keeps the editor open with the reason;
 valid changes persist immediately and update the live context window.
+Confirming a model in the picker returns to this screen with the newly
+selected model's server defaults loaded.
 
 **Request options and the native transport:**
 
@@ -816,15 +821,51 @@ normalizes all of them onto the wire (numeric strings become numbers,
 | presence_penalty / frequency_penalty | `options.*` | applied |
 | min_p / typical_p / tfs_z | `options.*` | applied |
 | mirostat / mirostat_tau / mirostat_eta | `options.*` | applied |
+| think | `options.think` | top-level `think: true`/`false` on `/api/chat` for thinking-capable models; unset keeps the model default |
 
 Request options live under `config.provider_configs.ollama.options` (the
 `/ollama` and `/settings` write target); edits are mirrored to a top-level
 `providers.ollama.options` copy when that object exists, and clearing an
 override removes it from both so stale values cannot reappear after restart.
 Unset options are omitted entirely — the Ollama/model default remains
-authoritative. Tool calls use Ollama's native shape (results keyed by
-`tool_name`, history arguments as JSON objects); Clawde converts
-automatically.
+authoritative.
+
+When `num_ctx` is not overridden, Clawde resolves the context window from the
+model's `/api/show` defaults: the modelfile `num_ctx` (what Ollama actually
+runs with) wins over the larger `model_info.*.context_length` architecture
+ceiling. The result is cached as `ollama-model-defaults.json` under the Clawde
+state directory and refreshed in the background, so `/context`, `/ctx-viz`,
+and auto-compaction thresholds use the real server window instead of the
+architecture cap.
+
+`/api/show` also reports per-model `capabilities` (`completion`, `tools`,
+`thinking`, `vision`). Clawde caches them with the defaults and uses them in
+`/context` and `/ctx-viz` (thinking mode, tools/vision capability line, context
+window), the `/ollama` server-info block and `/ollama options` report, image
+mode (`vision` per tag), and per-model tool/image gating. A model that reports
+`thinking` shows `enabled` with `provider default (model reports thinking)`;
+setting `think` true or false overrides it and is shown as `think: true` or
+`think: false`. A model that does not report `thinking` shows `n/a`, and a
+model that does not report `vision` is treated as text-only.
+
+Tool calls use Ollama's native shape: results are keyed by `tool_name`
+(mapped from the historical call id back to the function name), assistant
+history arguments are JSON objects, and user images move from OpenAI
+`image_url` parts into native base64 `images` entries. Clawde converts
+automatically. `/api/tags` and `/api/show` probes use a 10s timeout; a chat
+404 for a model `/api/tags` still advertises is retried once after 250ms, and
+a missing model 404 reports `[ollama] Model not found: <tag>`. Connect or
+timeout failures name the configured host.
+
+Ollama counts thinking in `eval_count` and reports no separate reasoning
+count. When a turn has thinking and no visible text or tool calls, Clawde
+records the output as reasoning tokens for the thinking-failure classifier and
+last-response diagnostics. A thinking-only turn that stopped at `max_tokens`
+(`done_reason: "length"`) or consumed at least 90% of the output budget is
+classified as budget-eaten: the retry raises `num_predict` by 4096 tokens and,
+for Ollama only, sends top-level `think: false` for that retry so the model
+answers instead of reasoning again. The `think` option itself is unchanged.
+A plain thinking-only turn gets the normal retry nudge.
 
 **VRAM controls:**
 
@@ -1292,9 +1333,11 @@ so the corrected values flow everywhere the metadata is read: the `/model`
 picker, the token-usage warnings, and the auto-compact thresholds.
 
 `vision` is how a local runtime gets IMAGE mode. Ollama publishes
-`capabilities: ["vision"]` per tag and Clawde reads it during model discovery,
-but a tag that has never been discovered — or a `custom-openai` endpoint, which
-publishes no capability data at all — needs the override:
+`capabilities: ["vision"]` per tag and Clawde caches it from `/api/show` during
+the active-model poll and model discovery, so image mode and the attach-time
+warning use the reported capability for the active tag too. A tag that has
+never been probed — or a `custom-openai` endpoint, which publishes no
+capability data at all — needs the override:
 
 ```json
 {

@@ -12,7 +12,9 @@
 // OpenAI-compat provider (`inner`): native model discovery (`/api/tags`
 // + `/api/show` with coder-first sort), health (`/api/tags`), error
 // mapping, capabilities, and the transient-404 model-pull recovery
-// semantics. This module owns only the chat wire format.
+// semantics. This module owns the chat wire format plus capability-aware
+// per-model answers (tools/vision from the cached `/api/show` report) and
+// top-level `think` request control.
 //
 // Remote-only invariant (spec §Never-local rule): the host comes from
 // the same `resolve_ollama_host` path the compat factory uses, which
@@ -83,6 +85,26 @@ impl OllamaNativeProvider {
             &request.messages,
             request.system_prompt.as_ref(),
         );
+        // Map every historical tool-call id back to its function name. The
+        // native API keys tool results by `tool_name`, not the OpenAI call id,
+        // so forwarding the id there sends a name Ollama does not know.
+        let mut tool_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for msg in &messages {
+            let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for call in calls {
+                let id = call.get("id").and_then(Value::as_str);
+                let name = call
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str);
+                if let (Some(id), Some(name)) = (id, name) {
+                    tool_names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
         // Native `/api/chat` adjustments applied to the OpenAI-shaped
         // messages:
         // 1. Tool results are keyed by tool NAME, not the OpenAI call id.
@@ -90,12 +112,22 @@ impl OllamaNativeProvider {
         //    OBJECT, not OpenAI's string-encoded JSON — the string form
         //    makes Ollama reject the whole request with "can't find
         //    closing '}' symbol" (verified live against 0.33).
+        // 3. Image parts move from OpenAI's `image_url` content array into
+        //    the native `images` base64 array on a plain-text content string.
         for msg in messages.iter_mut() {
             match msg.get("role").and_then(Value::as_str) {
                 Some("tool") => {
                     if let Some(obj) = msg.as_object_mut() {
-                        if let Some(id) = obj.remove("tool_call_id") {
-                            obj.entry("tool_name".to_string()).or_insert(id);
+                        let id = obj
+                            .remove("tool_call_id")
+                            .and_then(|value| value.as_str().map(str::to_string));
+                        let tool_name = id
+                            .as_deref()
+                            .and_then(|id| tool_names.get(id))
+                            .cloned()
+                            .or(id);
+                        if let Some(name) = tool_name {
+                            obj.insert("tool_name".to_string(), Value::String(name));
                         }
                     }
                 }
@@ -114,18 +146,19 @@ impl OllamaNativeProvider {
                         }
                     }
                 }
+                Some("user") => normalize_native_user_content(msg),
                 _ => {}
             }
         }
 
-        // Canonical persisted options → native `options` entries. Request
-        // fields win over persisted options so effort-derived caps are
-        // never silently overridden, except `num_predict` which is an
-        // explicit user pin.
+        // Canonical persisted options → native `options` entries. Explicit
+        // persisted options win over request defaults (the user's sampling
+        // and num_predict settings must reach the model unchanged); request
+        // fields fill in only when the matching option is not persisted.
         let mut options = serde_json::Map::new();
         if let Some(opts) = request.provider_options.as_object() {
             for (key, value) in opts {
-                if key == "keep_alive" {
+                if key == "keep_alive" || key == "think" {
                     continue; // top-level, applied below
                 }
                 options.insert(key.clone(), value.clone());
@@ -167,10 +200,118 @@ impl OllamaNativeProvider {
         {
             body["keep_alive"] = keep_alive.clone();
         }
+        if let Some(think) = request
+            .provider_options
+            .get("think")
+            .filter(|v| !v.is_null())
+        {
+            body["think"] = think.clone();
+        }
         if !request.tools.is_empty() {
             body["tools"] = json!(OpenAiProvider::to_openai_tools_pub(&request.tools));
         }
         body
+    }
+
+    async fn post_chat(&self, body: &Value) -> Result<reqwest::Response, ProviderError> {
+        self.http_client
+            .post(self.chat_url())
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| {
+                let message = if error.is_connect() {
+                    format!(
+                        "Cannot connect to Ollama at {}: {error}. Check that Ollama is running on the GPU host and that the host in /ollama is correct.",
+                        self.native_base
+                    )
+                } else if error.is_timeout() {
+                    format!(
+                        "Ollama at {} did not answer in time: {error}. The model may still be loading; retry when it is ready.",
+                        self.native_base
+                    )
+                } else {
+                    format!("HTTP request failed: {error}")
+                };
+                ProviderError::Other {
+                    provider: self.id.clone(),
+                    message,
+                    status: None,
+                    body: None,
+                }
+            })
+    }
+
+    /// Whether `/api/tags` currently advertises the requested model.
+    async fn model_advertised(&self, model: &str) -> bool {
+        let url = format!("{}/api/tags", self.native_base);
+        let Ok(response) = self
+            .http_client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let Ok(tags) = response.json::<Value>().await else {
+            return false;
+        };
+        let latest = format!("{model}:latest");
+        tags.get("models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| {
+                models.iter().any(|entry| {
+                    let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    name == model || (!model.contains(':') && name == latest)
+                })
+            })
+    }
+
+    /// Send one `/api/chat` request, retrying once after a short pause when
+    /// Ollama answers 404 for a model its `/api/tags` still advertises (it can
+    /// briefly 404 while a runner is being created or the daemon is settling).
+    async fn send_chat(
+        &self,
+        model: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let response = self.post_chat(body).await?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&(status as usize)) {
+            return Ok(response);
+        }
+        let retryable = status == 404 && self.model_advertised(model).await;
+        let text = response.text().await.unwrap_or_default();
+        if retryable {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let retry = self.post_chat(body).await?;
+            let retry_status = retry.status().as_u16();
+            if (200..300).contains(&(retry_status as usize)) {
+                return Ok(retry);
+            }
+            let retry_text = retry.text().await.unwrap_or_default();
+            return Err(self.map_chat_http_error(retry_status, &retry_text, model));
+        }
+        Err(self.map_chat_http_error(status, &text, model))
+    }
+
+    /// Map a `/api/chat` HTTP error, naming the requested model on a 404.
+    /// The generic parser has no model context and reports "unknown".
+    fn map_chat_http_error(&self, status: u16, body: &str, model: &str) -> ProviderError {
+        if status == 404 {
+            return ProviderError::ModelNotFound {
+                provider: self.id.clone(),
+                model: model.to_string(),
+                suggestions: Vec::new(),
+            };
+        }
+        self.inner.map_http_error(status, body)
     }
 
     async fn dispatch(
@@ -178,31 +319,17 @@ impl OllamaNativeProvider {
         request: &ProviderRequest,
     ) -> Result<reqwest::Response, ProviderError> {
         let body = self.build_body(request, false);
-        let resp = self
-            .http_client
-            .post(self.chat_url())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::Other {
-                provider: self.id.clone(),
-                message: format!("HTTP request failed: {}", e),
-                status: None,
-                body: None,
-            })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&(status as usize)) {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(self.inner.map_http_error(status, &text));
-        }
-        Ok(resp)
+        self.send_chat(&request.model, &body).await
     }
 
     fn parse_response(&self, body: &Value) -> Result<ProviderResponse, ProviderError> {
         let message = body.get("message").cloned().unwrap_or(Value::Null);
         let mut content: Vec<ContentBlock> = Vec::new();
+        let mut has_thinking = false;
+        let mut has_visible = false;
         if let Some(thinking) = message.get("thinking").and_then(Value::as_str) {
             if !thinking.is_empty() {
+                has_thinking = true;
                 content.push(ContentBlock::Thinking {
                     thinking: thinking.to_string(),
                     signature: String::new(),
@@ -211,6 +338,7 @@ impl OllamaNativeProvider {
         }
         if let Some(text) = message.get("content").and_then(Value::as_str) {
             if !text.is_empty() {
+                has_visible = true;
                 content.push(ContentBlock::Text {
                     text: text.to_string(),
                 });
@@ -218,6 +346,7 @@ impl OllamaNativeProvider {
         }
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
             for (idx, call) in calls.iter().enumerate() {
+                has_visible = true;
                 let function = call.get("function").cloned().unwrap_or(Value::Null);
                 let name = crate::tool_name::sanitize_tool_name(
                     function
@@ -263,15 +392,22 @@ impl OllamaNativeProvider {
             other => StopReason::Other(other.to_string()),
         };
 
-        let usage = body
-            .get("prompt_eval_count")
-            .and_then(Value::as_u64)
-            .map(|prompt| UsageInfo {
-                input_tokens: prompt,
-                output_tokens: body.get("eval_count").and_then(Value::as_u64).unwrap_or(0),
-                ..Default::default()
-            })
-            .unwrap_or_default();
+        let output_tokens = body.get("eval_count").and_then(Value::as_u64).unwrap_or(0);
+        let mut usage = UsageInfo {
+            input_tokens: body
+                .get("prompt_eval_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens,
+            ..Default::default()
+        };
+        // Ollama counts thinking in eval_count and reports no separate
+        // reasoning count. When the turn is thinking-only, the whole output
+        // was reasoning — report it so the thinking-failure classifier and
+        // last-response diagnostics see the real budget use.
+        if has_thinking && !has_visible {
+            usage.reasoning_tokens = output_tokens;
+        }
 
         Ok(ProviderResponse {
             id: String::new(),
@@ -285,6 +421,48 @@ impl OllamaNativeProvider {
                 .to_string(),
             rate_limit: None,
         })
+    }
+}
+
+/// Convert an OpenAI-shaped user content array into Ollama's native message
+/// shape: text joined into `content`, and each `data:...;base64,...` image URL
+/// moved into the `images` array as raw base64. `/api/chat` does not read the
+/// OpenAI `image_url` content parts; it only loads base64 from `images`.
+fn normalize_native_user_content(msg: &mut Value) {
+    let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+        return;
+    };
+    let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    texts.push(text.to_string());
+                }
+            }
+            Some("image_url") => {
+                let url = part
+                    .get("image_url")
+                    .and_then(|image| image.get("url"))
+                    .and_then(Value::as_str);
+                let base64 = url
+                    .and_then(|url| url.strip_prefix("data:"))
+                    .and_then(|rest| rest.split_once(";base64,"))
+                    .map(|(_, data)| data)
+                    .filter(|data| !data.is_empty());
+                if let Some(data) = base64 {
+                    images.push(data.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(obj) = msg.as_object_mut() {
+        obj.insert("content".to_string(), Value::String(texts.join("\n")));
+        if !images.is_empty() {
+            obj.insert("images".to_string(), json!(images));
+        }
     }
 }
 
@@ -327,23 +505,7 @@ impl LlmProvider for OllamaNativeProvider {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>, ProviderError>
     {
         let body = self.build_body(&request, true);
-        let resp = self
-            .http_client
-            .post(self.chat_url())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::Other {
-                provider: self.id.clone(),
-                message: format!("HTTP request failed: {}", e),
-                status: None,
-                body: None,
-            })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&(status as usize)) {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(self.inner.map_http_error(status, &text));
-        }
+        let resp = self.send_chat(&request.model, &body).await?;
 
         let provider_id = self.id.clone();
         let s = stream! {
@@ -359,6 +521,8 @@ impl LlmProvider for OllamaNativeProvider {
             let mut thinking_block_open = false;
             let mut tool_ids: Vec<String> = Vec::new();
             let mut partial = String::new();
+            let mut saw_thinking = false;
+            let mut saw_visible = false;
             let mut stop_reason: Option<StopReason> = None;
             let mut final_usage = UsageInfo::default();
 
@@ -420,6 +584,7 @@ impl LlmProvider for OllamaNativeProvider {
 
                     if let Some(thinking) = message_obj.get("thinking").and_then(Value::as_str) {
                         if !thinking.is_empty() {
+                            saw_thinking = true;
                             if !thinking_block_open {
                                 yield Ok(StreamEvent::ContentBlockStart {
                                     index: block_index,
@@ -439,6 +604,7 @@ impl LlmProvider for OllamaNativeProvider {
 
                     if let Some(text) = message_obj.get("content").and_then(Value::as_str) {
                         if !text.is_empty() {
+                            saw_visible = true;
                             if thinking_block_open {
                                 yield Ok(StreamEvent::ContentBlockStop { index: block_index });
                                 block_index += 1;
@@ -480,6 +646,7 @@ impl LlmProvider for OllamaNativeProvider {
                             text_block_open = false;
                         }
                         for call in calls {
+                            saw_visible = true;
                             let function = call.get("function").cloned().unwrap_or(Value::Null);
                             let name = crate::tool_name::sanitize_tool_name(
                                 function
@@ -525,9 +692,21 @@ impl LlmProvider for OllamaNativeProvider {
                             Some("length") => StopReason::MaxTokens,
                             Some(other) => StopReason::Other(other.to_string()),
                         });
+                        let output_tokens = msg
+                            .get("eval_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
                         final_usage = UsageInfo {
-                            input_tokens: msg.get("prompt_eval_count").and_then(Value::as_u64).unwrap_or(0),
-                            output_tokens: msg.get("eval_count").and_then(Value::as_u64).unwrap_or(0),
+                            input_tokens: msg
+                                .get("prompt_eval_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            output_tokens,
+                            reasoning_tokens: if saw_thinking && !saw_visible {
+                                output_tokens
+                            } else {
+                                0
+                            },
                             ..Default::default()
                         };
                     }
@@ -566,6 +745,15 @@ impl LlmProvider for OllamaNativeProvider {
     }
 
     fn tool_calling_for(&self, model: &str) -> Option<bool> {
-        self.inner.tool_calling_for(model)
+        clawde_core::config::cached_ollama_model_defaults(&self.native_base, model)
+            .filter(|defaults| !defaults.capabilities.is_empty())
+            .map(|defaults| defaults.supports("tools"))
+            .or_else(|| self.inner.tool_calling_for(model))
+    }
+
+    fn image_input_for(&self, model: &str) -> Option<bool> {
+        clawde_core::config::cached_ollama_model_defaults(&self.native_base, model)
+            .filter(|defaults| !defaults.capabilities.is_empty())
+            .map(|defaults| defaults.supports("vision"))
     }
 }

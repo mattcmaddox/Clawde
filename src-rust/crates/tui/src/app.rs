@@ -3895,6 +3895,21 @@ impl App {
         model: String,
         info: Option<clawde_query::OllamaServerInfo>,
     ) {
+        // Active-model refresh: the background poller caches the current
+        // model's `/api/show` defaults and announces them here even when the
+        // `/ollama` screen is closed. Re-resolve the context window so
+        // `/context`, the status bar, and compaction size against the window
+        // Ollama actually runs (e.g. modelfile num_ctx 32768) instead of the
+        // generic fallback.
+        if info.is_some() {
+            let active_model = self
+                .model_name
+                .strip_prefix("ollama/")
+                .unwrap_or(&self.model_name);
+            if self.config.selected_provider_id() == "ollama" && model == active_model {
+                self.refresh_context_window_size();
+            }
+        }
         if !self.ollama_config_dialog.visible {
             return;
         }
@@ -3905,6 +3920,7 @@ impl App {
             Some(info) => {
                 self.ollama_server_info = Some(info.clone());
                 self.ollama_config_dialog.set_server_info(info);
+                self.refresh_context_window_size();
             }
             None => {
                 self.ollama_server_info = None;
@@ -4562,10 +4578,23 @@ impl App {
         model_id: &str,
         effort: clawde_core::effort::EffortLevel,
     ) -> Option<clawde_api::providers::effort_shaping::ThinkingInspection> {
-        use clawde_api::providers::effort_shaping::inspect_thinking;
+        use clawde_api::providers::effort_shaping::{
+            inspect_thinking_with_capabilities, ModelThinkingCapabilities, ThinkingControl,
+            ThinkingMode,
+        };
         let upstream = clawde_api::providers::free::catalog_entry(provider_id);
         let last_route = clawde_api::providers::free::take_free_last_route();
-        Some(inspect_thinking(
+        let ollama_defaults = (provider_id == "ollama")
+            .then(|| clawde_core::config::cached_ollama_model_defaults_for(&self.config, model_id))
+            .flatten();
+        let capabilities = ollama_defaults.as_ref().and_then(|defaults| {
+            (!defaults.capabilities.is_empty()).then(|| ModelThinkingCapabilities {
+                tool_calling: defaults.supports("tools"),
+                vision: defaults.supports("vision"),
+                thinking: defaults.supports("thinking"),
+            })
+        });
+        let mut inspection = inspect_thinking_with_capabilities(
             provider_id,
             model_id,
             Some(effort),
@@ -4573,7 +4602,46 @@ impl App {
             Some(self.config.effective_max_tokens()),
             upstream,
             last_route.as_ref(),
-        ))
+            capabilities,
+        );
+        if provider_id == "ollama" {
+            if let Some(defaults) = ollama_defaults.as_ref() {
+                if inspection.context_window.is_none() {
+                    inspection.context_window = defaults
+                        .effective_num_ctx()
+                        .and_then(|n| u32::try_from(n).ok());
+                }
+            }
+            let think_override = self
+                .config
+                .provider_configs
+                .get("ollama")
+                .and_then(|config| config.options.get("think"))
+                .and_then(|value| {
+                    clawde_api::providers::ollama_options::normalize_option_value("think", value)
+                })
+                .and_then(|value| value.as_bool());
+            if let Some(think) = think_override {
+                let model_supports_thinking = capabilities.is_none_or(|caps| caps.thinking);
+                if model_supports_thinking {
+                    if think {
+                        inspection.mode = ThinkingMode::Enabled;
+                        inspection.control = Some(ThinkingControl::Toggle);
+                        inspection.wire_param = Some("think: true".to_string());
+                    } else {
+                        inspection.mode = ThinkingMode::Disabled;
+                        inspection.control = Some(ThinkingControl::Toggle);
+                        inspection.wire_param = Some("think: false".to_string());
+                    }
+                } else if think {
+                    inspection.warnings.push(
+                        "think override set, but the model does not report thinking capability"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Some(inspection)
     }
 
     /// Compute a read-only thinking inspection for the currently selected
@@ -4846,6 +4914,15 @@ impl App {
             if self.config.vision_override(&provider, &self.model_name) == Some(true) {
                 Self::push_unique_model(&mut candidates, format!("{provider}/{bare}"));
             }
+            if provider == "ollama"
+                && self.config.vision_override(&provider, &self.model_name) != Some(false)
+                && clawde_core::config::cached_ollama_model_defaults_for(&self.config, &bare)
+                    .is_some_and(|defaults| {
+                        !defaults.capabilities.is_empty() && defaults.supports("vision")
+                    })
+            {
+                Self::push_unique_model(&mut candidates, format!("{provider}/{bare}"));
+            }
             for model in self.model_registry.vision_models_for_provider(&provider) {
                 Self::push_unique_model(&mut candidates, format!("{provider}/{model}"));
             }
@@ -4928,6 +5005,14 @@ impl App {
             .strip_prefix(&format!("{provider}/"))
             .unwrap_or(&self.model_name)
             .to_string();
+        if provider == "ollama" {
+            if let Some(defaults) =
+                clawde_core::config::cached_ollama_model_defaults_for(&self.config, &bare)
+                    .filter(|defaults| !defaults.capabilities.is_empty())
+            {
+                return defaults.supports("vision");
+            }
+        }
         if let Some(entry) = self.model_registry.get(&provider, &bare) {
             return entry.vision();
         }
@@ -8713,6 +8798,20 @@ impl App {
                     }
                     match key.code {
                         KeyCode::Esc => {
+                            // A rejected option edit leaves its validation
+                            // error in the footer; canceling clears it so a
+                            // stale "Invalid Ollama option" cannot outlive
+                            // the editor it described.
+                            if matches!(
+                                self.ollama_config_dialog.active_field,
+                                crate::ollama_config_dialog::OllamaConfigField::Options
+                            ) && self
+                                .status_message
+                                .as_deref()
+                                .is_some_and(|message| message.starts_with("Invalid Ollama option"))
+                            {
+                                self.status_message = None;
+                            }
                             self.ollama_config_dialog.cancel_edit();
                         }
                         KeyCode::Tab => {
@@ -8752,6 +8851,11 @@ impl App {
                                 match self.ollama_config_dialog.commit_option_edit() {
                                     Ok(()) => {
                                         self.ollama_config_dialog.cancel_edit();
+                                        if self.status_message.as_deref().is_some_and(|message| {
+                                            message.starts_with("Invalid Ollama option")
+                                        }) {
+                                            self.status_message = None;
+                                        }
                                         self.apply_ollama_options();
                                     }
                                     Err(e) => {
@@ -8859,18 +8963,29 @@ impl App {
                                 let model_name = model.name.clone();
                                 let host_url =
                                     self.ollama_config_dialog.host_url_input.trim().to_string();
-                                self.ollama_config_dialog.close();
                                 if let Err(e) = self.persist_ollama_config(&host_url, &model_name) {
                                     self.status_message =
                                         Some(format!("Failed to save config: {}", e));
                                     return false;
                                 }
+                                // Stay in the /ollama screen on its Default
+                                // view so the newly selected model's server
+                                // defaults and request options can be reviewed
+                                // immediately. Esc closes the screen.
+                                self.ollama_config_dialog.model_input = model_name.clone();
+                                self.ollama_config_dialog.clear_server_info();
+                                self.ollama_server_info = None;
+                                self.ollama_config_dialog.back_to_default();
                                 self.activate_provider_with_model(
                                     "ollama".to_string(),
                                     "Ollama".to_string(),
                                     "Connected to",
                                     Some(model_name),
                                 );
+                                // Probe the newly selected model for its
+                                // `/api/show` defaults right away instead of
+                                // waiting for the next background poll cycle.
+                                self.start_ollama_ping(false);
                             }
                         }
                         _ => {}
@@ -15989,6 +16104,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ollama_inspector_and_image_mode_use_show_capabilities() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        let host = "http://ollama-caps-test.example:11434";
+        let model = "caps-test:7b";
+        clawde_core::config::record_ollama_model_defaults(
+            host,
+            model,
+            clawde_core::config::OllamaModelDefaults {
+                params: vec![("num_ctx".to_string(), "16384".to_string())],
+                context_length: Some(262_144),
+                capabilities: vec![
+                    "completion".to_string(),
+                    "tools".to_string(),
+                    "thinking".to_string(),
+                ],
+                fetched_at: 0,
+            },
+        );
+        app.config.provider = Some("ollama".to_string());
+        app.config.model = Some(model.to_string());
+        app.model_name = format!("ollama/{model}");
+        app.config
+            .provider_configs
+            .entry("ollama".to_string())
+            .or_default()
+            .api_base = Some(format!("{host}/v1"));
+
+        let insp = app.current_inspector().expect("inspector");
+        assert_eq!(
+            insp.mode,
+            clawde_api::providers::effort_shaping::ThinkingMode::Enabled
+        );
+        assert_eq!(
+            insp.control,
+            Some(clawde_api::providers::effort_shaping::ThinkingControl::Toggle)
+        );
+        assert!(insp.tool_calling, "tools came from /api/show");
+        assert!(!insp.vision);
+        assert_eq!(insp.context_window, Some(16_384));
+        assert!(insp
+            .wire_param
+            .as_deref()
+            .unwrap_or("")
+            .contains("thinking"));
+        assert!(!app.model_supports_images());
+        assert!(app.image_mode_model().is_none());
+
+        app.config
+            .provider_configs
+            .get_mut("ollama")
+            .expect("ollama config")
+            .options
+            .insert("think".to_string(), serde_json::json!(false));
+        let insp = app.current_inspector().expect("inspector");
+        assert_eq!(
+            insp.mode,
+            clawde_api::providers::effort_shaping::ThinkingMode::Disabled
+        );
+        assert_eq!(insp.wire_param.as_deref(), Some("think: false"));
+    }
+
     /// A minimal `PastedImage` for the image-mode tests. The file is never
     /// read: these tests exercise the model switch, not base64 encoding.
     fn pasted_image(label: &str) -> crate::image_paste::PastedImage {
@@ -19948,6 +20126,7 @@ mod tests {
             version: Some("0.12.6".to_string()),
             params: vec![("temperature".to_string(), "0.7".to_string())],
             context_length: Some(131_072),
+            capabilities: vec!["completion".to_string(), "tools".to_string()],
         };
         app.apply_ollama_polled_server_info("qwen3:32b".to_string(), Some(info.clone()));
         assert_eq!(app.ollama_server_info.as_ref(), Some(&info));
@@ -20359,6 +20538,81 @@ mod tests {
         assert_eq!(
             app.ollama_config_dialog.phase,
             crate::ollama_config_dialog::OllamaConfigPhase::SelectModel
+        );
+    }
+
+    #[test]
+    fn ollama_model_selection_keeps_screen_open_on_default_view() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.ollama_config_dialog.open(
+            Some("http://gpu.example.test:11434".to_string()),
+            Some("a".to_string()),
+        );
+        let model = |name: &str| crate::ollama_config_dialog::OllamaModel {
+            name: name.to_string(),
+            size: 1,
+            quantization: "Q4".to_string(),
+            parameter_size: "1B".to_string(),
+        };
+        app.ollama_config_dialog
+            .ping_success(vec![model("a"), model("b")]);
+        app.ollama_config_dialog.move_model_down(); // select b
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.ollama_config_dialog.visible,
+            "selecting a model must keep the /ollama screen open"
+        );
+        assert_eq!(
+            app.ollama_config_dialog.phase,
+            crate::ollama_config_dialog::OllamaConfigPhase::Default
+        );
+        assert_eq!(app.ollama_config_dialog.model_input, "b");
+        assert_eq!(app.config.selected_provider_id(), "ollama");
+        assert!(app.config.effective_model().ends_with("b"));
+        assert_eq!(app.status_message.as_deref(), Some("Connected to Ollama."));
+        assert!(
+            app.ollama_ping_pending,
+            "the newly selected model's /api/show defaults are probed right away"
+        );
+    }
+
+    #[test]
+    fn ollama_invalid_option_status_clears_on_escape() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.ollama_config_dialog.open(
+            Some("http://gpu.example.test:11434".to_string()),
+            Some("a".to_string()),
+        );
+        app.ollama_config_dialog.active_field =
+            crate::ollama_config_dialog::OllamaConfigField::Options;
+        app.ollama_config_dialog.option_key_idx =
+            crate::ollama_config_dialog::OllamaConfigDialogState::option_keys()
+                .iter()
+                .position(|key| *key == "top_p")
+                .expect("top_p option");
+        app.ollama_config_dialog.start_edit();
+        app.ollama_config_dialog.option_edit_input = "1.5".to_string();
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("Invalid Ollama option")),
+            "invalid input reports a validation error and keeps the editor open"
+        );
+        assert!(matches!(
+            app.ollama_config_dialog.phase,
+            crate::ollama_config_dialog::OllamaConfigPhase::EditField(_)
+        ));
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            app.status_message.is_none(),
+            "canceling the edit must clear the stale validation error"
+        );
+        assert_eq!(
+            app.ollama_config_dialog.phase,
+            crate::ollama_config_dialog::OllamaConfigPhase::Default
         );
     }
 

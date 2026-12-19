@@ -827,7 +827,13 @@ impl OpenAiCompatProvider {
         // normalized value too, so a configured `/v1` suffix never leaks into
         // the native `/api/tags` route.
         let tags_url = ollama_tags_url(host)?;
-        let tags_response = self.http_client.get(&tags_url).send().await.ok()?;
+        let tags_response = self
+            .http_client
+            .get(&tags_url)
+            .timeout(OLLAMA_METADATA_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
         if !tags_response.status().is_success() {
             return None;
         }
@@ -1028,17 +1034,18 @@ impl OpenAiCompatProvider {
     ) -> Result<Vec<ModelInfo>, ProviderError> {
         let tags_url = format!("{}/api/tags", ollama_host.trim_end_matches('/'));
 
-        let resp =
-            self.http_client
-                .get(&tags_url)
-                .send()
-                .await
-                .map_err(|e| ProviderError::Other {
-                    provider: self.id.clone(),
-                    message: format!("Ollama /api/tags request failed: {}", e),
-                    status: None,
-                    body: None,
-                })?;
+        let resp = self
+            .http_client
+            .get(&tags_url)
+            .timeout(OLLAMA_METADATA_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Other {
+                provider: self.id.clone(),
+                message: format!("Ollama /api/tags request failed: {}", e),
+                status: None,
+                body: None,
+            })?;
 
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(|e| ProviderError::Other {
@@ -1131,7 +1138,14 @@ impl OpenAiCompatProvider {
             || lower.contains("qwen2.5-coder");
 
         let body = serde_json::json!({ "name": model_name });
-        let resp = match self.http_client.post(show_url).json(&body).send().await {
+        let resp = match self
+            .http_client
+            .post(show_url)
+            .timeout(OLLAMA_METADATA_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => r,
             _ => return (default_ctx, default_out, is_coder_by_name, 0, false),
         };
@@ -1141,14 +1155,24 @@ impl OpenAiCompatProvider {
             Err(_) => return (default_ctx, default_out, is_coder_by_name, 0, false),
         };
 
+        // Cache the server-reported defaults so context sizing/commands can
+        // use the model's real Ollama default without a second /api/show.
+        let defaults = clawde_core::config::parse_ollama_show_defaults(&json);
+        let host = show_url.trim_end_matches("/api/show").trim_end_matches('/');
+        clawde_core::config::record_ollama_model_defaults(host, model_name, defaults.clone());
+
         // Extract parameter size from model_info.
         let param_size = json
             .get("model_info")
             .and_then(|mi| mi.get("general.parameter_count").and_then(|v| v.as_u64()))
             .unwrap_or(0);
 
-        // Extract num_ctx from the modelfile parameters or model_info.
-        let num_ctx = Self::extract_num_ctx(&json).unwrap_or(default_ctx);
+        // Modelfile `num_ctx` (the window Ollama actually runs with) wins over
+        // the architecture context length (only the ceiling).
+        let num_ctx = defaults
+            .effective_num_ctx()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(default_ctx);
 
         // Max output is typically a fraction of context window for local
         // models.  Use half the context or 4096, whichever is smaller.
@@ -1174,60 +1198,16 @@ impl OpenAiCompatProvider {
     /// the array is treated as text-only: guessing from the model name would
     /// mark `llava`-alikes correctly but is not a promise the runtime made.
     fn ollama_reports_vision(json: &Value) -> bool {
-        json.get("capabilities")
-            .and_then(|caps| caps.as_array())
-            .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("vision")))
+        clawde_core::config::parse_ollama_show_defaults(json).supports("vision")
     }
 
-    /// Extract `num_ctx` (context window) from the `/api/show` response.
+    /// Extract the effective `num_ctx` from the `/api/show` response.
     ///
-    /// Ollama stores this in the modelfile parameters string (e.g.
-    /// `"num_ctx 32768"`) or in `model_info` under context-length keys.
+    /// The modelfile `parameters` `num_ctx` wins over the architecture
+    /// context length because it is the window the server actually runs.
+    #[cfg(test)]
     fn extract_num_ctx(json: &Value) -> Option<u32> {
-        // 1. Check model_info for context length keys.
-        if let Some(mi) = json.get("model_info") {
-            for key in &[
-                "llama.context_length",
-                "qwen2.context_length",
-                "gemma.context_length",
-                "gemma2.context_length",
-                "phi3.context_length",
-                "mistral.context_length",
-                "starcoder2.context_length",
-                "deepseek2.context_length",
-                "command-r.context_length",
-                "granite.context_length",
-            ] {
-                if let Some(v) = mi.get(*key).and_then(|v| v.as_u64()) {
-                    return Some(v as u32);
-                }
-            }
-
-            // Fallback: scan all keys ending in ".context_length"
-            if let Some(obj) = mi.as_object() {
-                for (k, v) in obj {
-                    if k.ends_with(".context_length") {
-                        if let Some(n) = v.as_u64() {
-                            return Some(n as u32);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Parse from the modelfile parameters string.
-        if let Some(params) = json.get("parameters").and_then(|p| p.as_str()) {
-            for line in params.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("num_ctx") {
-                    if let Ok(n) = rest.trim().parse::<u32>() {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-
-        None
+        clawde_core::config::ollama_show_effective_num_ctx(json).and_then(|n| u32::try_from(n).ok())
     }
 
     /// Produce a human-readable display name from an Ollama model name.
@@ -1276,6 +1256,11 @@ impl OpenAiCompatProvider {
         }
     }
 }
+
+/// Bound metadata probes (`/api/tags`, `/api/show`) so an unreachable GPU
+/// host cannot hang model discovery or health checks for the full chat
+/// request timeout (600s by default).
+const OLLAMA_METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Build Ollama's native tags URL only for a validated remote host.
 fn ollama_tags_url(host: &str) -> Option<String> {
@@ -1574,7 +1559,10 @@ impl LlmProvider for OpenAiCompatProvider {
         } else {
             format!("{}/models", self.base_url.trim_end_matches('/'))
         };
-        let builder = self.http_client.get(&url);
+        let mut builder = self.http_client.get(&url);
+        if self.quirks.ollama_native_host.is_some() {
+            builder = builder.timeout(OLLAMA_METADATA_TIMEOUT);
+        }
         let builder = self.apply_auth(builder);
         let builder = self.apply_extra_headers(builder);
 
@@ -1626,6 +1614,22 @@ mod tests {
         assert!(!OpenAiCompatProvider::ollama_reports_vision(
             &serde_json::json!({ "model_info": {} })
         ));
+    }
+
+    #[test]
+    fn ollama_extract_num_ctx_prefers_modelfile_num_ctx_over_architecture_limit() {
+        let show = json!({
+            "parameters": "num_ctx 32768\ntemperature 0.2",
+            "model_info": { "qwen35.context_length": 262_144 }
+        });
+        assert_eq!(OpenAiCompatProvider::extract_num_ctx(&show), Some(32_768));
+
+        let ceiling_only = json!({ "model_info": { "llama.context_length": 8_192 } });
+        assert_eq!(
+            OpenAiCompatProvider::extract_num_ctx(&ceiling_only),
+            Some(8_192)
+        );
+        assert_eq!(OpenAiCompatProvider::extract_num_ctx(&json!({})), None);
     }
 
     #[test]

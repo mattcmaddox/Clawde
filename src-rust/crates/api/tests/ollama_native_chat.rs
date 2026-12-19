@@ -49,6 +49,24 @@ fn provider_for(base_url: &str) -> OllamaNativeProvider {
 }
 
 /// A complete non-streaming `/api/chat` response body with a tool call.
+/// A thinking-only non-streaming reply that hit the length cap.
+fn thinking_only_response_json() -> String {
+    serde_json::json!({
+        "model": "ornith:tuned-32k",
+        "created_at": "2026-12-19T00:00:00Z",
+        "message": {
+            "role": "assistant",
+            "content": "",
+            "thinking": "worked through the ledger math but never wrote an answer"
+        },
+        "done": true,
+        "done_reason": "length",
+        "prompt_eval_count": 1_500,
+        "eval_count": 15_801
+    })
+    .to_string()
+}
+
 fn chat_response_json() -> String {
     serde_json::json!({
         "model": "qwen2.5-coder:7b",
@@ -190,6 +208,51 @@ async fn request_body_carries_native_options_and_system() {
 }
 
 #[tokio::test]
+async fn request_body_carries_top_level_think_control() {
+    let server = MockServer::new(vec![ScriptedResponse::Json {
+        status: 200,
+        reason: "OK",
+        body: chat_response_json(),
+    }]);
+    let request = sample_request(serde_json::json!({"think": false, "temperature": 0.2}));
+    let _ = provider_for(&server.base_url)
+        .create_message(request)
+        .await
+        .expect("dispatch");
+    let body: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+    assert_eq!(body["think"], false, "think is a top-level /api/chat field");
+    assert!(
+        body["options"].get("think").is_none(),
+        "think must not leak into options"
+    );
+    assert_eq!(body["options"]["temperature"], 0.2);
+}
+
+#[tokio::test]
+async fn missing_model_404_names_the_requested_model() {
+    let server = MockServer::new(vec![ScriptedResponse::Json {
+        status: 404,
+        reason: "Not Found",
+        body: serde_json::json!({
+            "error": "model 'ghost:7b' not found, try pulling it first"
+        })
+        .to_string(),
+    }]);
+    let mut request = sample_request(serde_json::Value::Null);
+    request.model = "ghost:7b".to_string();
+    let error = match provider_for(&server.base_url).create_message(request).await {
+        Ok(_) => panic!("missing model must fail"),
+        Err(error) => error,
+    };
+    match error {
+        clawde_api::provider_error::ProviderError::ModelNotFound { model, .. } => {
+            assert_eq!(model, "ghost:7b");
+        }
+        other => panic!("expected ModelNotFound, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn tool_results_are_keyed_by_tool_name() {
     let server = MockServer::new(vec![ScriptedResponse::Json {
         status: 200,
@@ -232,6 +295,113 @@ async fn tool_results_are_keyed_by_tool_name() {
     assert!(tool_msgs[0].get("tool_call_id").is_none());
 }
 
+#[tokio::test]
+async fn tool_result_uses_function_name_from_prior_assistant_call() {
+    let server = MockServer::new(vec![ScriptedResponse::Json {
+        status: 200,
+        reason: "OK",
+        body: chat_response_json(),
+    }]);
+    let mut request = sample_request(serde_json::Value::Null);
+    request.messages.push(clawde_core::types::Message {
+        role: clawde_core::types::Role::Assistant,
+        content: clawde_core::types::MessageContent::Blocks(vec![
+            clawde_core::types::ContentBlock::ToolUse {
+                id: "call_abc".to_string(),
+                name: "list_files".to_string(),
+                input: serde_json::json!({"path": "."}),
+                thought_signature: None,
+            },
+        ]),
+        uuid: None,
+        cost: None,
+        snapshot_patch: None,
+        turn_meta: None,
+    });
+    request.messages.push(clawde_core::types::Message {
+        role: clawde_core::types::Role::User,
+        content: clawde_core::types::MessageContent::Blocks(vec![
+            clawde_core::types::ContentBlock::ToolResult {
+                tool_use_id: "call_abc".to_string(),
+                content: clawde_core::types::ToolResultContent::Text("a.txt".to_string()),
+                is_error: None,
+            },
+        ]),
+        uuid: None,
+        cost: None,
+        snapshot_patch: None,
+        turn_meta: None,
+    });
+
+    let _ = provider_for(&server.base_url)
+        .create_message(request)
+        .await
+        .expect("dispatch");
+
+    let body: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+    let tool_msg = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("tool result message");
+    assert_eq!(
+        tool_msg["tool_name"], "list_files",
+        "tool results must name the function from the preceding assistant call"
+    );
+    assert!(tool_msg.get("tool_call_id").is_none());
+}
+
+#[tokio::test]
+async fn image_blocks_become_native_images_base64() {
+    let server = MockServer::new(vec![ScriptedResponse::Json {
+        status: 200,
+        reason: "OK",
+        body: chat_response_json(),
+    }]);
+    let mut request = sample_request(serde_json::Value::Null);
+    request.messages = vec![clawde_core::types::Message {
+        role: clawde_core::types::Role::User,
+        content: clawde_core::types::MessageContent::Blocks(vec![
+            clawde_core::types::ContentBlock::Text {
+                text: "describe this image".to_string(),
+            },
+            clawde_core::types::ContentBlock::Image {
+                source: clawde_core::types::ImageSource {
+                    source_type: "base64".to_string(),
+                    media_type: Some("image/png".to_string()),
+                    data: Some("iVBORw0KGgo=".to_string()),
+                    url: None,
+                },
+            },
+        ]),
+        uuid: None,
+        cost: None,
+        snapshot_patch: None,
+        turn_meta: None,
+    }];
+
+    let _ = provider_for(&server.base_url)
+        .create_message(request)
+        .await
+        .expect("dispatch");
+
+    let raw = &server.requests()[0].body;
+    let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let user = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .expect("user message");
+    assert_eq!(user["content"], "describe this image");
+    assert_eq!(user["images"][0], "iVBORw0KGgo=");
+    assert!(
+        !raw.contains("image_url"),
+        "native /api/chat must not receive OpenAI image_url parts"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Response parsing
 // ---------------------------------------------------------------------------
@@ -268,9 +438,82 @@ async fn non_streaming_parses_tool_call_and_usage() {
     assert_eq!(tool.1["path"], ".", "object arguments pass through");
 }
 
+#[tokio::test]
+async fn non_streaming_thinking_only_reports_reasoning_tokens() {
+    let server = MockServer::new(vec![ScriptedResponse::Json {
+        status: 200,
+        reason: "OK",
+        body: thinking_only_response_json(),
+    }]);
+    let response = provider_for(&server.base_url)
+        .create_message(sample_request(serde_json::Value::Null))
+        .await
+        .expect("dispatch");
+    assert_eq!(
+        response.stop_reason,
+        clawde_api::provider_types::StopReason::MaxTokens
+    );
+    assert_eq!(response.usage.output_tokens, 15_801);
+    assert_eq!(
+        response.usage.reasoning_tokens, 15_801,
+        "a thinking-only turn's whole output is reasoning"
+    );
+    assert!(matches!(
+        response.content.as_slice(),
+        [ContentBlock::Thinking { .. }]
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // Streaming
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stream_thinking_only_reports_reasoning_tokens() {
+    let frames = [
+        serde_json::json!({
+            "model": "ornith:tuned-32k",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "thinking": "worked through the ledger math"
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "done": true,
+            "done_reason": "length",
+            "prompt_eval_count": 1_500,
+            "eval_count": 15_801
+        })
+        .to_string(),
+    ];
+    let server = MockServer::new(vec![ScriptedResponse::Json {
+        status: 200,
+        reason: "OK",
+        body: frames.join("\n") + "\n",
+    }]);
+    let mut stream = provider_for(&server.base_url)
+        .create_message_stream(sample_request(serde_json::Value::Null))
+        .await
+        .expect("stream opened");
+
+    let mut final_usage = None;
+    let mut stop = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::MessageDelta { stop_reason, usage } = event.expect("event") {
+            stop = stop_reason;
+            final_usage = usage;
+        }
+    }
+    assert_eq!(
+        stop,
+        Some(clawde_api::provider_types::StopReason::MaxTokens)
+    );
+    let usage = final_usage.expect("final usage");
+    assert_eq!(usage.output_tokens, 15_801);
+    assert_eq!(usage.reasoning_tokens, 15_801);
+}
 
 #[tokio::test]
 async fn stream_decodes_thinking_text_and_tool_call() {

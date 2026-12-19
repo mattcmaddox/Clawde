@@ -1012,6 +1012,9 @@ pub struct OllamaServerInfo {
     /// Context window from `model_info` (`<family>.context_length`), when
     /// the model metadata exposes it.
     pub context_length: Option<u64>,
+    /// Capabilities reported by `/api/show` (`completion`, `tools`, `thinking`,
+    /// `vision`), lowercased.
+    pub capabilities: Vec<String>,
 }
 
 /// Result of a background `/compact` request, delivered via
@@ -3530,6 +3533,10 @@ async fn run_query_loop_inner(
     // answer; both reset once a visible answer is produced.
     let mut degenerate_retries: u32 = 0;
     let mut max_tokens_boost: u32 = 0;
+    // A budget-eaten retry on Ollama asks the model to answer without
+    // thinking, so a thinking-heavy model cannot spend the whole retry
+    // budget inside reasoning again.
+    let mut force_ollama_think_off = false;
     // Active model — may switch to fallback on overloaded errors.
     // Agent model override takes priority over the session model when set.
     let mut effective_model = if let Some(ref agent) = config.agent_definition {
@@ -4296,6 +4303,7 @@ async fn run_query_loop_inner(
                         max_tokens_fallback_used = false;
                         degenerate_retries = 0;
                         max_tokens_boost = 0;
+                        force_ollama_think_off = false;
                         retries_left = 2;
                         request_retries = 0;
                         last_recovery_error = None;
@@ -4332,7 +4340,7 @@ async fn run_query_loop_inner(
         // continuation boundary (see the `continue` arm of `continue_or_end!`),
         // which is the only way a run proceeds past a completed visible turn.
         macro_rules! degenerate_turn_retry {
-            ($assistant_msg:expr, $usage:expr, $provider:expr, $model:expr, $max_tokens:expr) => {{
+            ($assistant_msg:expr, $usage:expr, $provider:expr, $model:expr, $max_tokens:expr, $hit_max_tokens:expr) => {{
                 if !degradation_turn {
                     let (visible, thinking) = thinking_failure::content_shape(&$assistant_msg);
                     if !visible {
@@ -4342,6 +4350,7 @@ async fn run_query_loop_inner(
                             thinking,
                             $usage.reasoning_tokens,
                             $max_tokens,
+                            $hit_max_tokens,
                         ) {
                             let can_retry =
                                 degenerate_retries < thinking_failure::DEGENERATE_RETRY_LIMIT;
@@ -4352,6 +4361,9 @@ async fn run_query_loop_inner(
                                     max_tokens_boost = max_tokens_boost
                                         .saturating_add(thinking_failure::BUDGET_EATEN_BOOST_TOKENS)
                                         .min(thinking_failure::MAX_BUDGET_EATEN_BOOST_TOKENS);
+                                    if $provider == "ollama" {
+                                        force_ollama_think_off = true;
+                                    }
                                 }
                             }
                             if let Some(ref tx) = event_tx {
@@ -5128,6 +5140,9 @@ async fn run_query_loop_inner(
                     if let Some(tc) = provider.tool_calling_for(&model_id_str) {
                         caps.tool_calling = tc;
                     }
+                    if let Some(image_input) = provider.image_input_for(&model_id_str) {
+                        caps.image_input = image_input;
+                    }
                     // Track whether --tool-model triggered an auto-switch so
                     // FreeProvider can use strict routing (Issue 1).
                     let mut tool_model_switched = false;
@@ -5184,6 +5199,9 @@ async fn run_query_loop_inner(
                             }
                             if let Some(tc) = provider.tool_calling_for(&model_id_str) {
                                 caps.tool_calling = tc;
+                            }
+                            if let Some(image_input) = provider.image_input_for(&model_id_str) {
+                                caps.image_input = image_input;
                             }
                             // Re-check unreliability for the CACHED model.
                             model_is_unreliable = config
@@ -5282,6 +5300,9 @@ async fn run_query_loop_inner(
                             }
                             if let Some(tc) = provider.tool_calling_for(&model_id_str) {
                                 caps.tool_calling = tc;
+                            }
+                            if let Some(image_input) = provider.image_input_for(&model_id_str) {
+                                caps.image_input = image_input;
                             }
                             if let Some(ref tx) = event_tx {
                                 let note = if provider_id_str != old_provider {
@@ -5482,6 +5503,26 @@ async fn run_query_loop_inner(
                     let attempt = run_journal
                         .start_attempt(&provider_id_str, &model_id_str)
                         .await;
+                    let mut provider_options = build_provider_options(
+                        &provider_id_str,
+                        &model_id_str,
+                        effective_effort_level,
+                        effective_thinking_budget,
+                        Some(effective_max_tokens),
+                        tool_ctx
+                            .config
+                            .provider_configs
+                            .get(&provider_id_str)
+                            .map(|pc| &pc.options),
+                    );
+                    if provider_id_str == "ollama" && std::mem::take(&mut force_ollama_think_off) {
+                        let mut map = match provider_options {
+                            serde_json::Value::Object(map) => map,
+                            _ => serde_json::Map::new(),
+                        };
+                        map.insert("think".to_string(), serde_json::Value::Bool(false));
+                        provider_options = serde_json::Value::Object(map);
+                    }
                     let provider_request = clawde_api::ProviderRequest {
                         model: provider_request_model(&provider_id_str, &model_id_str),
                         messages: provider_messages,
@@ -5497,18 +5538,7 @@ async fn run_query_loop_inner(
                         } else {
                             None
                         },
-                        provider_options: build_provider_options(
-                            &provider_id_str,
-                            &model_id_str,
-                            effective_effort_level,
-                            effective_thinking_budget,
-                            Some(effective_max_tokens),
-                            tool_ctx
-                                .config
-                                .provider_configs
-                                .get(&provider_id_str)
-                                .map(|pc| &pc.options),
-                        ),
+                        provider_options,
                         // Carried for the composite FreeProvider, which re-shapes
                         // per-upstream thinking parameters at dispatch time.
                         effort_level: effective_effort_level,
@@ -6710,7 +6740,8 @@ async fn run_query_loop_inner(
                         usage,
                         actual_upstream_id.as_deref().unwrap_or(&provider_id_str),
                         actual_model.as_str(),
-                        effective_max_tokens
+                        effective_max_tokens,
+                        stop_str == "max_tokens"
                     );
                     let (has_visible_output, _) = thinking_failure::content_shape(&assistant_msg);
                     if !has_visible_output {
@@ -7256,7 +7287,8 @@ async fn run_query_loop_inner(
             usage,
             "anthropic",
             effective_model.as_str(),
-            config.max_tokens.saturating_add(max_tokens_boost)
+            config.max_tokens.saturating_add(max_tokens_boost),
+            stop == "max_tokens"
         );
         // Retry exhausted (or no failure at all): if the turn still has no
         // visible answer, inject a placeholder so the user sees why it ended
@@ -9101,6 +9133,21 @@ mod tests {
         let err_outcome = QueryOutcome::Error(clawde_core::error::ClaudeError::RateLimit);
         let s2 = format!("{:?}", err_outcome);
         assert!(s2.contains("Error"));
+    }
+
+    #[test]
+    fn test_build_provider_options_for_ollama_keeps_think_only() {
+        let mut settings = std::collections::HashMap::new();
+        settings.insert("think".to_string(), serde_json::json!(false));
+        let options = build_provider_options(
+            "ollama",
+            "qwen3:8b",
+            Some(clawde_core::effort::EffortLevel::High),
+            None,
+            Some(4_096),
+            Some(&settings),
+        );
+        assert_eq!(options, serde_json::json!({"think": false}));
     }
 
     #[test]
@@ -13801,6 +13848,13 @@ mod tests {
     enum ReplyShape {
         /// Thinking blocks, no text, but not budget-eaten.
         ThinkingOnly { reasoning_tokens: u64 },
+        /// Thinking blocks, no text, and the provider stopped at `max_tokens`
+        /// (Ollama reports no separate reasoning count, so the stop reason is
+        /// what proves the output cap was hit).
+        ThinkingOnlyAtMaxTokens {
+            reasoning_tokens: u64,
+            output_tokens: u64,
+        },
         /// Reasoning consumed almost the whole output budget.
         BudgetEaten { reasoning_tokens: u64 },
         /// A normal visible answer.
@@ -13902,6 +13956,26 @@ mod tests {
                         }),
                     }));
                 }
+                ReplyShape::ThinkingOnlyAtMaxTokens {
+                    reasoning_tokens,
+                    output_tokens,
+                } => {
+                    events.push(Ok(StreamEvent::ContentBlockStart {
+                        index: 0,
+                        content_block: ContentBlock::Thinking {
+                            thinking: "deep thoughts".to_string(),
+                            signature: String::new(),
+                        },
+                    }));
+                    events.push(Ok(StreamEvent::MessageDelta {
+                        stop_reason: Some(StopReason::MaxTokens),
+                        usage: Some(UsageInfo {
+                            output_tokens,
+                            reasoning_tokens,
+                            ..UsageInfo::default()
+                        }),
+                    }));
+                }
             }
             events.push(Ok(StreamEvent::MessageStop));
             Ok(Box::pin(futures::stream::iter(events)))
@@ -13960,9 +14034,33 @@ mod tests {
         Vec<String>,
         Vec<QueryEvent>,
     ) {
+        run_sequence_turn_for_provider(
+            "mockprov",
+            shapes,
+            max_tokens,
+            prompt,
+            fallback_model,
+            session,
+        )
+        .await
+    }
+
+    async fn run_sequence_turn_for_provider(
+        provider_id: &str,
+        shapes: Vec<ReplyShape>,
+        max_tokens: u32,
+        prompt: &str,
+        fallback_model: Option<&str>,
+        session: Option<(&str, &std::path::Path)>,
+    ) -> (
+        Vec<clawde_api::ProviderRequest>,
+        QueryOutcome,
+        Vec<String>,
+        Vec<QueryEvent>,
+    ) {
         let requests = Arc::new(StdMutex::new(Vec::new()));
         let provider: Arc<dyn clawde_api::LlmProvider> = Arc::new(SequenceProvider {
-            id: clawde_core::provider_id::ProviderId::new("mockprov"),
+            id: clawde_core::provider_id::ProviderId::new(provider_id),
             requests: requests.clone(),
             shapes,
             calls: std::sync::atomic::AtomicU32::new(0),
@@ -13976,7 +14074,7 @@ mod tests {
         })
         .expect("test client");
         let mut ctx = deny_all_context();
-        ctx.config.provider = Some("mockprov".to_string());
+        ctx.config.provider = Some(provider_id.to_string());
         if let Some((session_id, working_dir)) = session {
             ctx.session_id = session_id.to_string();
             ctx.working_dir = working_dir.to_path_buf();
@@ -14062,6 +14160,55 @@ mod tests {
                 assert_eq!(message.get_all_text(), "the real answer");
             }
             other => panic!("expected EndTurn with the real answer, got {other:?}"),
+        }
+    }
+
+    /// Ollama's 15,801-token thinking-only turn stopped at max_tokens. Even
+    /// without a 9/10 reasoning count it is budget-eaten, so the retry raises
+    /// the output budget and turns thinking off for that retry only.
+    #[tokio::test]
+    async fn ollama_max_tokens_thinking_turn_retries_with_budget_and_think_off() {
+        let _g = ENV_LOCK.lock().await;
+        let (requests, outcome, statuses, _events) = run_sequence_turn_for_provider(
+            "ollama",
+            vec![
+                ReplyShape::ThinkingOnlyAtMaxTokens {
+                    reasoning_tokens: 15_801,
+                    output_tokens: 15_801,
+                },
+                ReplyShape::Text("finished the ledger fix".to_string()),
+            ],
+            32_000,
+            "fix the ledger",
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(requests.len(), 2, "retry exactly once");
+        assert_eq!(requests[0].max_tokens, 32_000);
+        assert_eq!(
+            requests[1].max_tokens,
+            32_000 + thinking_failure::BUDGET_EATEN_BOOST_TOKENS
+        );
+        assert!(
+            requests[0].provider_options.get("think").is_none(),
+            "the first request must not disable thinking"
+        );
+        assert_eq!(
+            requests[1].provider_options.get("think"),
+            Some(&serde_json::Value::Bool(false)),
+            "Ollama's budget-eaten retry runs with think:false"
+        );
+        assert!(
+            statuses.iter().any(|s| s.contains("budget")),
+            "the failure must be surfaced, got: {statuses:?}"
+        );
+        match outcome {
+            QueryOutcome::EndTurn { message, .. } => {
+                assert_eq!(message.get_all_text(), "finished the ledger fix");
+            }
+            other => panic!("expected EndTurn, got {other:?}"),
         }
     }
 

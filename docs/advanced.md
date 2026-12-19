@@ -499,7 +499,7 @@ clawde --print --output-format stream-json "..."
 | `json` | Full message array as JSON. |
 | `stream-json` | Newline-delimited JSON stream of messages as they arrive. |
 
-`stream-json` is the format used by the Agent SDK transport. It emits every message event as it arrives, making it suitable for real-time processing pipelines.
+`stream-json` is the format used by the Agent SDK transport. It emits every message event as it arrives, making it suitable for real-time processing pipelines. When a provider emits reasoning, stream-json includes `{"type":"thinking_delta","thinking":"..."}` progress events; plain-text and `json` output omit thinking and contain only the visible answer.
 
 ### --check-keys
 

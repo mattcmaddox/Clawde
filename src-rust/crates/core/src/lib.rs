@@ -1401,6 +1401,270 @@ pub mod config {
         }
     }
 
+    // ---- Ollama model defaults (/api/show) --------------------------------
+
+    /// Server-reported defaults for one Ollama model, parsed from `/api/show`.
+    ///
+    /// `params` are the modelfile `parameters` lines in server order — the
+    /// values Ollama uses when a request does not override them — and
+    /// `context_length` is the architecture ceiling from `model_info`.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OllamaModelDefaults {
+        #[serde(default)]
+        pub params: Vec<(String, String)>,
+        #[serde(default)]
+        pub context_length: Option<u64>,
+        /// `/api/show` reported capabilities (`completion`, `tools`, `thinking`,
+        /// `vision`), lowercased. Empty when the server did not report them
+        /// (older Ollama or a cache entry written before this field existed).
+        #[serde(default)]
+        pub capabilities: Vec<String>,
+        /// Unix seconds when this entry was fetched; `0` means unknown.
+        #[serde(default)]
+        pub fetched_at: u64,
+    }
+
+    impl OllamaModelDefaults {
+        /// Value of a modelfile parameter by name (case-insensitive).
+        pub fn param(&self, key: &str) -> Option<&str> {
+            self.params
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.as_str())
+        }
+
+        /// Whether `/api/show` advertised a capability (case-insensitive).
+        pub fn supports(&self, capability: &str) -> bool {
+            self.capabilities
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(capability))
+        }
+
+        /// Context window Ollama uses when the request does not set `num_ctx`.
+        ///
+        /// The modelfile `num_ctx` is what the server actually runs with; the
+        /// `model_info` context length is only the architecture ceiling, so it
+        /// is a fallback (a Qwen3.5 model running at 32K reports a 262144 cap).
+        pub fn effective_num_ctx(&self) -> Option<u64> {
+            self.param("num_ctx")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .or_else(|| self.context_length.filter(|n| *n > 0))
+        }
+    }
+
+    /// Parse an Ollama `/api/show` body into the model's server defaults.
+    ///
+    /// `parameters` is a newline-separated `name value` string
+    /// (`num_ctx 32768`). `context_length` is the largest numeric
+    /// `*.context_length` field in `model_info`.
+    pub fn parse_ollama_show_defaults(json: &serde_json::Value) -> OllamaModelDefaults {
+        let mut params = Vec::new();
+        if let Some(parameters) = json.get("parameters").and_then(|v| v.as_str()) {
+            for line in parameters.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some((name, value)) = line.split_once(char::is_whitespace) {
+                    let name = name.trim();
+                    let value = value.trim();
+                    if !name.is_empty() && !value.is_empty() {
+                        params.push((name.to_string(), value.to_string()));
+                    }
+                }
+            }
+        }
+        let context_length = json
+            .get("model_info")
+            .and_then(|mi| mi.as_object())
+            .and_then(|mi| {
+                mi.iter()
+                    .filter(|(key, _)| key.ends_with(".context_length"))
+                    .filter_map(|(_, value)| value.as_u64())
+                    .filter(|n| *n > 0)
+                    .max()
+            });
+        let capabilities = json
+            .get("capabilities")
+            .and_then(|caps| caps.as_array())
+            .map(|caps| {
+                caps.iter()
+                    .filter_map(|entry| entry.as_str())
+                    .map(|entry| entry.trim().to_ascii_lowercase())
+                    .filter(|entry| !entry.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        OllamaModelDefaults {
+            params,
+            context_length,
+            capabilities,
+            fetched_at: 0,
+        }
+    }
+
+    /// Effective context window reported by `/api/show` for one model.
+    pub fn ollama_show_effective_num_ctx(json: &serde_json::Value) -> Option<u64> {
+        parse_ollama_show_defaults(json).effective_num_ctx()
+    }
+
+    /// Process-wide cache of Ollama model defaults, keyed by `host|model`.
+    /// Loaded lazily from `state_dir()/ollama-model-defaults.json` so a fresh
+    /// process can resolve the server default before its first probe finishes.
+    static OLLAMA_MODEL_DEFAULTS: std::sync::Mutex<Option<HashMap<String, OllamaModelDefaults>>> =
+        std::sync::Mutex::new(None);
+
+    fn ollama_defaults_cache_path() -> PathBuf {
+        Settings::state_dir().join("ollama-model-defaults.json")
+    }
+
+    fn ollama_defaults_key(host: &str, model: &str) -> String {
+        let host = normalize_ollama_host(host)
+            .unwrap_or_else(|| host.trim().trim_end_matches('/').to_string());
+        let model = model.trim();
+        let model = model.strip_prefix("ollama/").unwrap_or(model);
+        format!("{host}|{model}")
+    }
+
+    fn with_ollama_defaults_cache<R>(
+        f: impl FnOnce(&mut HashMap<String, OllamaModelDefaults>) -> R,
+    ) -> R {
+        let mut guard = OLLAMA_MODEL_DEFAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = guard.get_or_insert_with(|| {
+            std::fs::read_to_string(ollama_defaults_cache_path())
+                .ok()
+                .and_then(|text| {
+                    serde_json::from_str::<HashMap<String, OllamaModelDefaults>>(&text).ok()
+                })
+                .unwrap_or_default()
+        });
+        f(map)
+    }
+
+    fn save_ollama_defaults_cache(map: &HashMap<String, OllamaModelDefaults>) {
+        let Ok(text) = serde_json::to_string_pretty(map) else {
+            return;
+        };
+        let path = ollama_defaults_cache_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// Record server-reported defaults for `(host, model)` in the runtime
+    /// cache and on disk, so synchronous context-window resolution can use the
+    /// model's real Ollama default without a network round trip.
+    pub fn record_ollama_model_defaults(
+        host: &str,
+        model: &str,
+        mut defaults: OllamaModelDefaults,
+    ) {
+        let model = model.trim();
+        if model.is_empty() {
+            return;
+        }
+        defaults.fetched_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let key = ollama_defaults_key(host, model);
+        with_ollama_defaults_cache(|map| {
+            map.insert(key, defaults);
+            save_ollama_defaults_cache(map);
+        });
+    }
+
+    /// Cached defaults for one `(host, model)` pair, if known.
+    pub fn cached_ollama_model_defaults(host: &str, model: &str) -> Option<OllamaModelDefaults> {
+        let key = ollama_defaults_key(host, model);
+        with_ollama_defaults_cache(|map| map.get(&key).cloned())
+    }
+
+    /// Cached Ollama context window for the host configured in `config`.
+    /// `None` when no host is configured or the model has not been probed.
+    pub fn cached_ollama_num_ctx_for(config: &Config, model: &str) -> Option<u64> {
+        let host = config.resolve_provider_api_base("ollama")?;
+        cached_ollama_model_defaults(&host, model).and_then(|defaults| defaults.effective_num_ctx())
+    }
+
+    /// Cached defaults for the Ollama host configured in `config`.
+    pub fn cached_ollama_model_defaults_for(
+        config: &Config,
+        model: &str,
+    ) -> Option<OllamaModelDefaults> {
+        let host = config.resolve_provider_api_base("ollama")?;
+        cached_ollama_model_defaults(&host, model)
+    }
+
+    /// Fetch `/api/show` for one model at the configured Ollama host, record
+    /// its defaults, and return them. `None` when no host resolves or the
+    /// probe fails or times out; this never blocks longer than `timeout`.
+    pub async fn fetch_ollama_model_defaults_for_config(
+        config: &Config,
+        model: &str,
+        timeout: std::time::Duration,
+    ) -> Option<OllamaModelDefaults> {
+        let host = config.resolve_provider_api_base("ollama")?;
+        let model = model.trim();
+        let model = model.strip_prefix("ollama/").unwrap_or(model);
+        if model.is_empty() {
+            return None;
+        }
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{host}/api/show"))
+            .json(&serde_json::json!({ "name": model }))
+            .timeout(timeout)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let json: serde_json::Value = response.json().await.ok()?;
+        let defaults = parse_ollama_show_defaults(&json);
+        record_ollama_model_defaults(&host, model, defaults.clone());
+        Some(defaults)
+    }
+
+    /// Ensure model defaults are known and fresh: return the cached entry when
+    /// it was fetched within `max_age_secs`, otherwise probe `/api/show`
+    /// (bounded) and fall back to the cached value when the probe fails.
+    pub async fn ensure_ollama_model_defaults(
+        config: &Config,
+        model: &str,
+        max_age_secs: u64,
+    ) -> Option<OllamaModelDefaults> {
+        let host = config.resolve_provider_api_base("ollama")?;
+        let cached = cached_ollama_model_defaults(&host, model);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        if let Some(entry) = cached.as_ref() {
+            if entry.fetched_at > 0 && now.saturating_sub(entry.fetched_at) < max_age_secs {
+                return cached;
+            }
+        }
+        match fetch_ollama_model_defaults_for_config(
+            config,
+            model,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        {
+            Some(fresh) => Some(fresh),
+            None => cached,
+        }
+    }
+
     /// Startup consistency check: warn when Clawde's pinned `num_ctx`
     /// disagrees with the context of a matching runner already loaded on the
     /// Ollama box.
@@ -5745,6 +6009,69 @@ pub mod config {
             assert_eq!(ollama_num_ctx_value(&opts), None);
             opts.insert("num_ctx".to_string(), serde_json::json!(null));
             assert_eq!(ollama_num_ctx_value(&opts), None);
+        }
+
+        #[test]
+        fn ollama_show_defaults_prefer_modelfile_num_ctx_over_architecture_limit() {
+            let show = serde_json::json!({
+                "parameters": "temperature                    0.2\ntop_k                          20\ntop_p                          0.95\nnum_ctx                        32768\nstop                           \"<|im_end|>\"",
+                "model_info": {
+                    "qwen35.context_length": 262144,
+                    "general.architecture": "qwen35"
+                },
+                "capabilities": ["completion", "tools", "thinking"]
+            });
+            let defaults = parse_ollama_show_defaults(&show);
+            assert_eq!(defaults.param("num_ctx"), Some("32768"));
+            assert!(defaults.supports("tools"));
+            assert!(defaults.supports("THINKING"));
+            assert!(!defaults.supports("vision"));
+            assert_eq!(defaults.param("temperature"), Some("0.2"));
+            assert_eq!(defaults.param("top_k"), Some("20"));
+            assert_eq!(defaults.param("top_p"), Some("0.95"));
+            assert_eq!(defaults.context_length, Some(262_144));
+            assert_eq!(
+                defaults.effective_num_ctx(),
+                Some(32_768),
+                "modelfile num_ctx is the window Ollama actually runs"
+            );
+            assert_eq!(ollama_show_effective_num_ctx(&show), Some(32_768));
+
+            let ceiling_only =
+                serde_json::json!({ "model_info": { "llama.context_length": 8192 } });
+            assert_eq!(ollama_show_effective_num_ctx(&ceiling_only), Some(8192));
+        }
+
+        #[test]
+        fn ollama_model_defaults_cache_round_trips_and_resolves_config_context() {
+            let host = "http://ollama-cache-unit.example:11434";
+            let model = "cache-unit:model";
+            record_ollama_model_defaults(
+                host,
+                model,
+                OllamaModelDefaults {
+                    params: vec![("num_ctx".to_string(), "32768".to_string())],
+                    context_length: Some(262_144),
+                    capabilities: vec!["completion".to_string(), "tools".to_string()],
+                    fetched_at: 0,
+                },
+            );
+            let cached = cached_ollama_model_defaults(host, model).expect("cached defaults");
+            assert!(cached.fetched_at > 0, "recording stamps the fetch time");
+            assert_eq!(cached.effective_num_ctx(), Some(32_768));
+            assert!(cached.supports("tools"));
+            assert!(!cached.supports("vision"));
+
+            let mut config = Config::default();
+            config
+                .provider_configs
+                .entry("ollama".to_string())
+                .or_default()
+                .api_base = Some(format!("{host}/v1"));
+            assert_eq!(
+                cached_ollama_num_ctx_for(&config, "ollama/cache-unit:model"),
+                Some(32_768)
+            );
         }
 
         /// One-shot mock Ollama server answering a single GET /api/ps with

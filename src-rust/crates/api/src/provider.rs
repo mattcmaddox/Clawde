@@ -224,6 +224,13 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
+    /// Return whether a specific model accepts image input, when the provider
+    /// publishes per-model capabilities (Ollama `/api/show`). `None` means
+    /// unknown; callers fall back to the provider-level capability claim.
+    fn image_input_for(&self, _model: &str) -> Option<bool> {
+        None
+    }
+
     /// Record that `upstream_id` ended a turn at its own tool-call cap.
     ///
     /// A composite provider (the free chain) uses this to demote that upstream

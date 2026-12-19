@@ -330,6 +330,9 @@ impl OllamaConfigDialogState {
                 rows.push(("context_length".to_string(), ctx.to_string()));
             }
         }
+        if !info.capabilities.is_empty() {
+            rows.push(("capabilities".to_string(), info.capabilities.join(", ")));
+        }
         rows
     }
 
@@ -2476,9 +2479,18 @@ mod tests {
                 ("num_ctx".to_string(), "32768".to_string()),
             ],
             context_length: Some(131_072),
+            capabilities: vec![
+                "completion".to_string(),
+                "tools".to_string(),
+                "thinking".to_string(),
+            ],
         });
         let rows = state.server_param_rows();
         assert!(rows.contains(&("temperature".to_string(), "0.7".to_string())));
+        assert!(rows.contains(&(
+            "capabilities".to_string(),
+            "completion, tools, thinking".to_string()
+        )));
         // num_ctx from the modelfile wins; no synthetic context_length row.
         assert!(rows.contains(&("num_ctx".to_string(), "32768".to_string())));
         assert!(!rows.iter().any(|(name, _)| name == "context_length"));
@@ -2489,6 +2501,7 @@ mod tests {
             version: None,
             params: vec![("temperature".to_string(), "0.8".to_string())],
             context_length: Some(131_072),
+            capabilities: Vec::new(),
         });
         let rows = state.server_param_rows();
         assert!(rows.contains(&("context_length".to_string(), "131072".to_string())));
@@ -2505,6 +2518,7 @@ mod tests {
                 ("top_p".to_string(), "0.9".to_string()),
             ],
             context_length: Some(131_072),
+            capabilities: Vec::new(),
         });
         let out = render_screen_for_test(&state);
         // The Default view should surface the server-reported block.
@@ -3017,6 +3031,7 @@ mod tests {
             version: Some("0.40.21".to_string()),
             params: vec![("top_k".to_string(), "20".to_string())],
             context_length: Some(131_072),
+            capabilities: Vec::new(),
         });
         // The focused row shows the server default when no override exists.
         state.option_key_idx = 5; // top_k

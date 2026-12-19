@@ -196,6 +196,14 @@ pub fn shape_provider_thinking(
     thinking_budget: Option<u32>,
     max_tokens: Option<u32>,
 ) {
+    // Ollama's native `/api/chat` does not take OpenAI's `reasoning_effort`
+    // or `thinking` block: it has a top-level `think` boolean control modeled
+    // through the canonical Ollama options and the inspector's capability
+    // path. Shaping OpenAI-style keys here produced a wire preview that the
+    // native provider then dropped (and misreported the model's capability).
+    if provider_id == "ollama" {
+        return;
+    }
     // Gemini: thinkingConfig lives in generationConfig and is expressed as a
     // budget (2.5 models) or a level (3.x models).
     if provider_id == "google" && model_id.contains("gemini") {
@@ -407,6 +415,17 @@ pub struct ThinkingInspection {
     pub last_response: Option<LastResponseInspection>,
 }
 
+/// Per-model capabilities learned from a live server (Ollama `/api/show`).
+/// Direct providers have no free-catalog `FreeUpstream` row, so the inspector
+/// accepts these separately instead of reporting every unknown model as
+/// "text only" / thinking not supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelThinkingCapabilities {
+    pub tool_calling: bool,
+    pub vision: bool,
+    pub thinking: bool,
+}
+
 /// Usage of the last successful dispatch, plus diagnostic flags.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LastResponseInspection {
@@ -439,6 +458,34 @@ pub fn inspect_thinking(
     max_tokens: Option<u32>,
     upstream: Option<&FreeUpstream>,
     last_route: Option<&FreeLastRoute>,
+) -> ThinkingInspection {
+    inspect_thinking_with_capabilities(
+        provider_id,
+        model_id,
+        effort_level,
+        thinking_budget,
+        max_tokens,
+        upstream,
+        last_route,
+        None,
+    )
+}
+
+/// Like [`inspect_thinking`], with optional per-model capabilities from a
+/// live `/api/show` report (Ollama). The catalog `upstream` capabilities still
+/// apply for free-chain rows; `model_capabilities` overrides them when present.
+// Argument list mirrors `inspect_thinking` plus the optional capability set;
+// a wrapper struct would only relabel the same parameters for its one caller.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_thinking_with_capabilities(
+    provider_id: &str,
+    model_id: &str,
+    effort_level: Option<EffortLevel>,
+    thinking_budget: Option<u32>,
+    max_tokens: Option<u32>,
+    upstream: Option<&FreeUpstream>,
+    last_route: Option<&FreeLastRoute>,
+    model_capabilities: Option<ModelThinkingCapabilities>,
 ) -> ThinkingInspection {
     let model = model_id.to_ascii_lowercase();
     // Dispatch caps before shaping. Use that same budget for both the wire
@@ -596,6 +643,24 @@ pub fn inspect_thinking(
         }
     }
 
+    let mut tool_calling = upstream.map(|u| u.tool_calling).unwrap_or(false);
+    let mut vision = upstream.map(|u| u.vision).unwrap_or(false);
+    if let Some(capabilities) = model_capabilities {
+        tool_calling = capabilities.tool_calling;
+        vision = capabilities.vision;
+        if provider_id == "ollama" {
+            if capabilities.thinking {
+                mode = ThinkingMode::Enabled;
+                control = Some(ThinkingControl::Toggle);
+                wire_param = Some("provider default (model reports thinking)".to_string());
+            } else {
+                mode = ThinkingMode::NotSupported;
+                control = None;
+                wire_param = None;
+            }
+        }
+    }
+
     let last_response = last_route.map(|route| {
         let mut flags = Vec::new();
         if route.usage.reasoning_tokens > 0 {
@@ -637,8 +702,8 @@ pub fn inspect_thinking(
         effective_budget,
         max_tokens_cap: upstream.and_then(|u| u.max_tokens_cap),
         context_window: upstream.map(|u| u.context_window),
-        tool_calling: upstream.map(|u| u.tool_calling).unwrap_or(false),
-        vision: upstream.map(|u| u.vision).unwrap_or(false),
+        tool_calling,
+        vision,
         warnings,
         last_response,
     }
@@ -1298,6 +1363,66 @@ mod tests {
         assert_eq!(last.stop_reason.as_deref(), Some("MaxTokens"));
         assert!(last.flags.iter().any(|f| f.contains("budget eaten")));
         assert!(last.flags.iter().any(|f| f.contains("truncated")));
+    }
+
+    #[test]
+    fn ollama_inspection_uses_reported_capabilities() {
+        let caps = ModelThinkingCapabilities {
+            tool_calling: true,
+            vision: false,
+            thinking: true,
+        };
+        let insp = inspect_thinking_with_capabilities(
+            "ollama",
+            "ornith:tuned-32k",
+            Some(EffortLevel::Medium),
+            None,
+            Some(32_000),
+            None,
+            None,
+            Some(caps),
+        );
+        assert_eq!(insp.mode, ThinkingMode::Enabled);
+        assert_eq!(insp.control, Some(ThinkingControl::Toggle));
+        assert!(insp.tool_calling);
+        assert!(!insp.vision);
+        assert!(insp
+            .wire_param
+            .as_deref()
+            .unwrap_or("")
+            .contains("thinking"));
+
+        let vision_caps = ModelThinkingCapabilities {
+            tool_calling: true,
+            vision: true,
+            thinking: false,
+        };
+        let insp = inspect_thinking_with_capabilities(
+            "ollama",
+            "llava:7b",
+            Some(EffortLevel::Medium),
+            None,
+            None,
+            None,
+            None,
+            Some(vision_caps),
+        );
+        assert_eq!(insp.mode, ThinkingMode::NotSupported);
+        assert!(insp.tool_calling && insp.vision);
+
+        // Without /api/show capabilities Ollama must not borrow OpenAI's
+        // reasoningEffort preview from the generic qwen3 heuristic.
+        let bare = inspect_thinking(
+            "ollama",
+            "qwen3:8b",
+            Some(EffortLevel::High),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(bare.mode, ThinkingMode::NotSupported);
+        assert!(bare.wire_param.is_none());
     }
 
     #[test]

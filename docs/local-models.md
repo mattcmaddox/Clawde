@@ -103,6 +103,23 @@ Use `/ollama` (or `/ollama options`, `/ollama set <option> <value>`) to inspect
 and change the remote host, model, context window, and every other Ollama
 request option from inside Clawde.
 
+When `num_ctx` is not set, Clawde uses the model's `/api/show` default context:
+the modelfile `num_ctx` (what Ollama actually runs the model with) takes
+precedence over the larger architecture ceiling in `model_info` (for example
+`32768` vs `262144`). The value is cached under the Clawde state directory and
+refreshed in the background; `/context`, `/ctx-viz`, and auto-compaction use
+it. `/ollama set num_ctx <N>` overrides it, and unsetting returns to the server
+default. Check the loaded runner's real window with
+`curl http://gpu-host.example:11434/api/ps` (`context_length`).
+
+`/api/show` also reports capabilities (`completion`, `tools`, `thinking`,
+`vision`). Clawde caches them with the defaults and uses them in `/context`,
+`/ollama`, image mode, and per-model tool/image gating. For thinking models,
+`/ollama set think false` disables reasoning for requests (unset uses the
+model default). If a thinking-only reply hits `max_tokens`/`length`, Clawde
+retries once with a larger output budget and `think: false` for that retry
+without changing the saved option.
+
 ### Any other OpenAI-compatible server
 
 LM Studio has a dedicated provider id (`lmstudio`) — see [Providers](providers).
@@ -298,7 +315,9 @@ swap in fine-tunes.
 A few UI details confuse people running local models:
 
 - **The `0k/262k` counter in the status bar is the _context window_ counter, not
-  a cache counter.** It shows `tokens-in-context / model-context-window`. It
+  a cache counter.** It shows `tokens-in-context / model-context-window` (for
+  Ollama, the resolved server `num_ctx` default when no override is set, not
+  the architecture ceiling). It
   advances as the conversation grows and resets/drops when you `/compact`. If it
   is stuck at `0k`, no real turns have completed — commonly because prompts
   aren't reaching the model (for example a separate pasted-text bug, fixed on

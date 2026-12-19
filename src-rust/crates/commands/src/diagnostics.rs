@@ -74,6 +74,7 @@ impl SlashCommand for CtxVizCommand {
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         let model = ctx.config.effective_model().to_string();
         let provider_id = ctx.config.selected_provider_id();
+        crate::refresh_ollama_defaults_for_display(&ctx.config, provider_id, &model).await;
         let registry = clawde_api::ModelRegistry::new();
         let context_window = clawde_query::compact::resolve_context_window_for_config(
             Some(&registry),

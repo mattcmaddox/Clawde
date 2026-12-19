@@ -396,7 +396,10 @@ impl SlashCommand for ColorSetCommand {
 
 /// Show every canonical Ollama option with its current override or default,
 /// plus the connection/mode/context summary that those options feed into.
-fn ollama_options_report(ctx: &CommandContext) -> String {
+fn ollama_options_report(
+    ctx: &CommandContext,
+    defaults: Option<&clawde_core::config::OllamaModelDefaults>,
+) -> String {
     use clawde_api::providers::ollama_options as oo;
 
     let mut options = Settings::load_sync()
@@ -432,9 +435,15 @@ fn ollama_options_report(ctx: &CommandContext) -> String {
         &model,
     );
     let context_source = if oo::options_num_ctx(&options).is_some() {
-        "from Clawde num_ctx override"
+        "from Clawde num_ctx override".to_string()
+    } else if let Some(server_ctx) = defaults.and_then(|d| d.effective_num_ctx()) {
+        if server_ctx == context_window {
+            "from Ollama model default (/api/show)".to_string()
+        } else {
+            "Ollama/model default".to_string()
+        }
     } else {
-        "Ollama/model default"
+        "Ollama/model default (not reported by server)".to_string()
     };
 
     let mut out = String::from("Ollama settings\n");
@@ -446,13 +455,33 @@ fn ollama_options_report(ctx: &CommandContext) -> String {
     out.push_str(&format!("  host: {host}\n"));
     out.push_str(&format!("  mode: {mode}\n"));
     out.push_str(&format!(
-        "  context window: {context_window} tokens ({context_source})\n\n"
+        "  context window: {context_window} tokens ({context_source})\n"
     ));
-    out.push_str("Options (Clawde override wins over Ollama/model default):\n");
+    if let Some(defaults) = defaults {
+        if !defaults.capabilities.is_empty() {
+            out.push_str(&format!(
+                "  capabilities: {}\n",
+                defaults.capabilities.join(", ")
+            ));
+        }
+    }
+    out.push_str("\nOptions (Clawde override wins over Ollama/model default):\n");
     for spec in oo::OLLAMA_OPTION_SPECS {
         let (value, source) = match options.get(spec.key) {
             Some(value) => (oo::format_option_value(spec.key, value), "Clawde override"),
-            None => ("Ollama/model default".to_string(), "default"),
+            None => {
+                let server_value = defaults.and_then(|d| {
+                    d.param(spec.key).map(str::to_string).or_else(|| {
+                        (spec.key == "num_ctx")
+                            .then(|| d.effective_num_ctx().map(|n| n.to_string()))
+                            .flatten()
+                    })
+                });
+                match server_value {
+                    Some(value) => (value, "model default"),
+                    None => ("Ollama default".to_string(), "model default"),
+                }
+            }
         };
         out.push_str(&format!("  {:<18} {:<20} {}\n", spec.key, value, source));
     }
@@ -593,7 +622,15 @@ impl SlashCommand for OllamaModeCommand {
         }
 
         if arg.eq_ignore_ascii_case("options") {
-            return CommandResult::Message(ollama_options_report(ctx));
+            let model = ctx.config.effective_model().to_string();
+            let defaults = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                clawde_core::config::ensure_ollama_model_defaults(&ctx.config, &model, 60),
+            )
+            .await
+            .ok()
+            .flatten();
+            return CommandResult::Message(ollama_options_report(ctx, defaults.as_ref()));
         }
 
         let lower = arg.to_ascii_lowercase();
@@ -843,5 +880,58 @@ mod tests {
         assert!(
             matches!(result, CommandResult::Error(ref e) if e.contains("Unknown Ollama option"))
         );
+    }
+
+    #[test]
+    fn ollama_options_report_uses_server_reported_defaults() {
+        let host = "http://ollama-report-test.example:11434";
+        let model = "report-test:model";
+        clawde_core::config::record_ollama_model_defaults(
+            host,
+            model,
+            clawde_core::config::OllamaModelDefaults {
+                params: vec![
+                    ("temperature".to_string(), "0.2".to_string()),
+                    ("top_k".to_string(), "20".to_string()),
+                    ("top_p".to_string(), "0.95".to_string()),
+                    ("num_ctx".to_string(), "32768".to_string()),
+                ],
+                context_length: Some(262_144),
+                capabilities: vec![
+                    "completion".to_string(),
+                    "tools".to_string(),
+                    "thinking".to_string(),
+                ],
+                fetched_at: 0,
+            },
+        );
+        let mut ctx = test_ctx();
+        ctx.config.provider = Some("ollama".to_string());
+        ctx.config.model = Some(model.to_string());
+        ctx.config
+            .provider_configs
+            .entry("ollama".to_string())
+            .or_default()
+            .api_base = Some(format!("{host}/v1"));
+        let defaults = clawde_core::config::cached_ollama_model_defaults_for(&ctx.config, model);
+        let report = ollama_options_report(&ctx, defaults.as_ref());
+        assert!(
+            report.contains("context window: 32768 tokens (from Ollama model default (/api/show))"),
+            "{report}"
+        );
+        let row = |key: &str| {
+            report
+                .lines()
+                .find(|line| line.trim_start().starts_with(key))
+                .unwrap_or_else(|| panic!("missing row {key} in:\n{report}"))
+                .to_string()
+        };
+        for (key, value) in [("temperature", "0.2"), ("top_k", "20"), ("top_p", "0.95")] {
+            let line = row(key);
+            assert!(
+                line.contains(value) && line.contains("model default"),
+                "{key} row should show the server default: {line}"
+            );
+        }
     }
 }

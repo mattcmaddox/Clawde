@@ -2917,6 +2917,19 @@ fn stream_tool_start_event(tool_name: &str) -> serde_json::Value {
     serde_json::json!({ "type": "tool_start", "tool": tool_name })
 }
 
+/// Serialize a public stream-json thinking progress event.
+///
+/// Headless stream-json used to stay silent during long thinking phases — a
+/// local reasoning model can think for minutes before its first visible text.
+/// Thinking deltas are progress only: plain text and final JSON output still
+/// contain only the visible answer.
+fn stream_thinking_delta_event(thinking: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "thinking_delta",
+        "thinking": thinking,
+    })
+}
+
 /// Classify a tool error into a stable, redacted diagnostic code.
 ///
 /// The raw result remains internal because it may contain source, credentials,
@@ -3004,8 +3017,8 @@ fn stream_provider_attribution_event(
 #[cfg(test)]
 mod stream_event_tests {
     use super::{
-        classify_tool_error, stream_provider_attribution_event, stream_tool_end_event,
-        stream_tool_start_event,
+        classify_tool_error, stream_provider_attribution_event, stream_thinking_delta_event,
+        stream_tool_end_event, stream_tool_start_event,
     };
 
     #[test]
@@ -3047,6 +3060,14 @@ mod stream_event_tests {
         let event = stream_tool_start_event("Bash");
         assert_eq!(event["type"], "tool_start");
         assert_eq!(event["tool"], "Bash");
+        assert_eq!(event.as_object().map(|object| object.len()), Some(2));
+    }
+
+    #[test]
+    fn thinking_delta_is_progress_only() {
+        let event = stream_thinking_delta_event("working through the ledger math");
+        assert_eq!(event["type"], "thinking_delta");
+        assert_eq!(event["thinking"], "working through the ledger math");
         assert_eq!(event.as_object().map(|object| object.len()), Some(2));
     }
 
@@ -3644,6 +3665,27 @@ async fn run_headless(
     let event_tx_clone = event_tx.clone();
     let cancel_clone = cancel.clone();
 
+    // Ollama: resolve the model's real server default context (`num_ctx` from
+    // /api/show) before the query loop sizes its context window. Bounded and
+    // best-effort: an unreachable host adds at most ~2.5s and the loop falls
+    // back to the registry/name heuristic, while an explicit num_ctx override
+    // skips the probe entirely.
+    if config.selected_provider_id() == "ollama" {
+        let explicit_num_ctx = config
+            .provider_configs
+            .get("ollama")
+            .and_then(|provider| clawde_core::config::ollama_num_ctx_value(&provider.options));
+        if explicit_num_ctx.is_none() {
+            let model = config.effective_model().to_string();
+            let probe_config = config.clone();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(2_500),
+                clawde_core::config::ensure_ollama_model_defaults(&probe_config, &model, 60),
+            )
+            .await;
+        }
+    }
+
     let query_handle = tokio::spawn(async move {
         let outcome = clawde_query::run_query_loop(
             client_clone.as_ref(),
@@ -3673,6 +3715,14 @@ async fn run_headless(
 
     while let Some(event) = event_rx.recv().await {
         match &event {
+            QueryEvent::Stream(clawde_api::AnthropicStreamEvent::ContentBlockDelta {
+                delta: clawde_api::streaming::ContentDelta::ThinkingDelta { thinking },
+                ..
+            }) => {
+                if is_stream_json {
+                    println!("{}", stream_thinking_delta_event(thinking));
+                }
+            }
             QueryEvent::Stream(clawde_api::AnthropicStreamEvent::ContentBlockDelta {
                 delta: clawde_api::streaming::ContentDelta::TextDelta { text },
                 ..
@@ -4833,8 +4883,10 @@ async fn run_interactive(
         let ollama_vram_probe = ollama_vram_probe.clone();
         tokio::spawn(async move {
             let poll_interval = std::time::Duration::from_secs(5);
+            // Last active-model `/api/show` refresh: `(model, when)`. Drives
+            // the once-at-start / on-model-change / every-60s defaults probe.
+            let mut last_defaults_refresh: Option<(String, std::time::Instant)> = None;
             loop {
-                tokio::time::sleep(poll_interval).await;
                 let config = Settings::load_sync()
                     .map(|settings| settings.effective_config())
                     .unwrap_or_default();
@@ -4871,6 +4923,38 @@ async fn run_interactive(
                             .ok();
                     let _ = ollama_tags_tx.send(result);
                 }
+                // Active-model defaults refresh: keep the current Ollama
+                // model's real server defaults (`num_ctx` from the modelfile,
+                // sampling values) cached so `/context`, the status bar, and
+                // compaction size against the window Ollama actually runs.
+                // Runs once at startup, on model/host change, then every 60s.
+                let active_model = if config.selected_provider_id() == "ollama" {
+                    let model = config.effective_model();
+                    model.strip_prefix("ollama/").unwrap_or(model).to_string()
+                } else {
+                    String::new()
+                };
+                let refresh_due = !active_model.is_empty()
+                    && last_defaults_refresh.as_ref().is_none_or(|(model, at)| {
+                        model != &active_model || at.elapsed() >= std::time::Duration::from_secs(60)
+                    });
+                if refresh_due {
+                    if let Some(host) = config.resolve_provider_api_base("ollama") {
+                        let client = reqwest::Client::new();
+                        let info = fetch_ollama_server_info(&client, &host, &active_model).await;
+                        if info.version.is_some()
+                            || !info.params.is_empty()
+                            || info.context_length.is_some()
+                        {
+                            let _ = ollama_info_tx.send(clawde_query::OllamaPolledServerInfo {
+                                model: active_model.clone(),
+                                info: Some(info),
+                            });
+                        }
+                        last_defaults_refresh =
+                            Some((active_model.clone(), std::time::Instant::now()));
+                    }
+                }
                 // Server-info probe only while the /ollama screen is open.
                 let (visible, model) = {
                     let wish = ollama_info_wish
@@ -4878,17 +4962,18 @@ async fn run_interactive(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     (wish.visible, wish.model.clone())
                 };
-                if !visible {
-                    continue;
+                if visible {
+                    let info = match config.resolve_provider_api_base("ollama") {
+                        Some(host) => {
+                            let client = reqwest::Client::new();
+                            Some(fetch_ollama_server_info(&client, &host, &model).await)
+                        }
+                        None => None,
+                    };
+                    let _ =
+                        ollama_info_tx.send(clawde_query::OllamaPolledServerInfo { model, info });
                 }
-                let info = match clawde_core::config::resolve_ollama_host() {
-                    Some(host) => {
-                        let client = reqwest::Client::new();
-                        Some(fetch_ollama_server_info(&client, &host, &model).await)
-                    }
-                    None => None,
-                };
-                let _ = ollama_info_tx.send(clawde_query::OllamaPolledServerInfo { model, info });
+                tokio::time::sleep(poll_interval).await;
             }
         });
     }
@@ -8514,13 +8599,9 @@ async fn run_interactive(
             wish.visible = app.ollama_config_dialog.visible;
             wish.model = app.ollama_config_dialog.model_input.clone();
         }
-        // Drain the latest server-info snapshot and let the App decide
-        // whether it still matches what the user is looking at.
-        let mut ollama_info_latest: Option<clawde_query::OllamaPolledServerInfo> = None;
+        // Drain every server-info snapshot in order (active-model defaults +
+        // dialog probe) and let the App decide whether each still matches.
         while let Ok(polled) = ollama_info_rx.try_recv() {
-            ollama_info_latest = Some(polled);
-        }
-        if let Some(polled) = ollama_info_latest {
             app.apply_ollama_polled_server_info(polled.model, polled.info);
         }
         // Drain the latest auto-polled model list (keeps the /ollama model
@@ -10167,6 +10248,7 @@ async fn fetch_ollama_server_info(
         version,
         params: Vec::new(),
         context_length: None,
+        capabilities: Vec::new(),
     };
     if model.trim().is_empty() {
         return info;
@@ -10187,27 +10269,14 @@ async fn fetch_ollama_server_info(
         Err(_) => return info,
     };
     // Modelfile parameters arrive as one newline-separated string:
-    // "temperature 0.7\nnum_ctx 32768".
-    if let Some(parameters) = json.get("parameters").and_then(|v| v.as_str()) {
-        for line in parameters.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some((name, value)) = line.split_once(char::is_whitespace) {
-                info.params
-                    .push((name.trim().to_string(), value.trim().to_string()));
-            }
-        }
-    }
-    info.context_length = json
-        .get("model_info")
-        .and_then(|mi| mi.as_object())
-        .and_then(|mi| {
-            mi.iter()
-                .find(|(key, _)| key.ends_with(".context_length"))
-                .and_then(|(_, v)| v.as_u64())
-        });
+    // "temperature 0.7\nnum_ctx 32768". Parse through the shared core helper
+    // and record the defaults so sync context-window resolution can use the
+    // model's real Ollama default after this probe.
+    let defaults = clawde_core::config::parse_ollama_show_defaults(&json);
+    clawde_core::config::record_ollama_model_defaults(host, model, defaults.clone());
+    info.params = defaults.params;
+    info.context_length = defaults.context_length;
+    info.capabilities = defaults.capabilities;
     info
 }
 
@@ -10490,7 +10559,8 @@ mod ollama_discovery_tests {
             r#"{"version":"0.12.6"}"#,
             r#"{
                 "parameters": "temperature 0.7\nnum_ctx 32768\nstop <|im_start|>",
-                "model_info": { "qwen3.context_length": 131072 }
+                "model_info": { "qwen3.context_length": 131072 },
+                "capabilities": ["completion", "tools", "thinking"]
             }"#,
         )
         .await;
@@ -10503,6 +10573,7 @@ mod ollama_discovery_tests {
             .params
             .contains(&("num_ctx".to_string(), "32768".to_string())));
         assert_eq!(info.context_length, Some(131_072));
+        assert_eq!(info.capabilities, vec!["completion", "tools", "thinking"]);
         task.await.unwrap();
     }
 

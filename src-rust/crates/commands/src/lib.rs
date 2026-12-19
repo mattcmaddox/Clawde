@@ -16,6 +16,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
+// Shared Ollama display helpers
+// ---------------------------------------------------------------------------
+
+/// Refresh the active Ollama model's `/api/show` defaults before a command
+/// reports a context window, unless an explicit `num_ctx` override pins it.
+/// Bounded and best-effort: a failure falls back to cached/registry values.
+pub(crate) async fn refresh_ollama_defaults_for_display(
+    config: &Config,
+    provider: &str,
+    model: &str,
+) {
+    if provider != "ollama" {
+        return;
+    }
+    let explicit_num_ctx = config
+        .provider_configs
+        .get("ollama")
+        .and_then(|provider| clawde_core::config::ollama_num_ctx_value(&provider.options));
+    if explicit_num_ctx.is_some() {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        clawde_core::config::ensure_ollama_model_defaults(config, model, 60),
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
 // Shared provider telemetry formatting
 // ---------------------------------------------------------------------------
 

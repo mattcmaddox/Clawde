@@ -6,10 +6,11 @@
 //! - **Thinking-only completion** — thinking blocks but no visible text and no
 //!   tool calls (the free-tier flake the eval harness scores as unevaluable via
 //!   `is_empty_completion`). It is a degraded result, not an answer.
-//! - **Budget-eaten thinking** — `reasoning_tokens ≥ 0.9 × max_tokens` with
-//!   nothing visible: thinking consumed the entire output budget (spec §2.3's
-//!   `reasoning_tokens: 501, completion_tokens: 0`). Retrying with a larger
-//!   output budget on a cap-adequate upstream can recover it.
+//! - **Budget-eaten thinking** — `reasoning_tokens ≥ 0.9 × max_tokens` or a
+//!   provider `max_tokens`/`length` stop reason with nothing visible: thinking
+//!   consumed the entire output budget (spec §2.3's `reasoning_tokens: 501,
+//!   completion_tokens: 0`). Retrying with a larger output budget on a
+//!   cap-adequate upstream can recover it.
 //!
 //! This module classifies those shapes from *observable turn state* only
 //! (visible content, tool calls, usage) — never from what the model says about
@@ -117,26 +118,30 @@ pub(crate) fn content_shape(message: &clawde_core::types::Message) -> (bool, boo
 /// thinking block in the reply (Anthropic folds reasoning into
 /// `output_tokens`, so `reasoning_tokens` alone cannot see it); `max_tokens` is
 /// the request's output budget as sent (a provider clamp is unknowable here).
+/// `hit_max_tokens` is the provider's `max_tokens`/`length` stop reason: it
+/// proves the output cap was reached even when the reported reasoning count
+/// is missing or below the 9/10 heuristic (Ollama counts thinking in
+/// `eval_count` and can stop at the context cap before `num_predict`).
 pub(crate) fn classify(
     has_visible_output: bool,
     has_tool_calls: bool,
     has_thinking: bool,
     reasoning_tokens: u64,
     max_tokens: u32,
+    hit_max_tokens: bool,
 ) -> Option<ThinkingFailure> {
     if has_visible_output || has_tool_calls {
         return None;
     }
-    if reasoning_tokens > 0 {
-        if max_tokens > 0
-            && reasoning_tokens
-                >= u64::from(max_tokens) * BUDGET_EATEN_NUMERATOR / BUDGET_EATEN_DENOMINATOR
+    let thinking = reasoning_tokens > 0 || has_thinking;
+    if thinking {
+        if hit_max_tokens
+            || (max_tokens > 0
+                && reasoning_tokens
+                    >= u64::from(max_tokens) * BUDGET_EATEN_NUMERATOR / BUDGET_EATEN_DENOMINATOR)
         {
             return Some(ThinkingFailure::BudgetEaten);
         }
-        return Some(ThinkingFailure::ThinkingOnly);
-    }
-    if has_thinking {
         return Some(ThinkingFailure::ThinkingOnly);
     }
     Some(ThinkingFailure::Empty)
@@ -148,14 +153,14 @@ mod tests {
 
     #[test]
     fn visible_text_is_never_a_failure() {
-        assert_eq!(classify(true, false, false, 0, 8_192), None);
-        assert_eq!(classify(false, true, false, 0, 8_192), None);
+        assert_eq!(classify(true, false, false, 0, 8_192, false), None);
+        assert_eq!(classify(false, true, false, 0, 8_192, false), None);
     }
 
     #[test]
     fn thinking_without_text_is_thinking_only() {
         assert_eq!(
-            classify(false, false, false, 10, 8_192),
+            classify(false, false, false, 10, 8_192, false),
             Some(ThinkingFailure::ThinkingOnly)
         );
     }
@@ -165,7 +170,7 @@ mod tests {
         // Anthropic folds reasoning into output_tokens, so `reasoning_tokens`
         // is 0 there; the thinking block itself must still classify.
         assert_eq!(
-            classify(false, false, true, 0, 8_192),
+            classify(false, false, true, 0, 8_192, false),
             Some(ThinkingFailure::ThinkingOnly)
         );
     }
@@ -174,19 +179,39 @@ mod tests {
     fn reasoning_at_the_budget_bar_is_budget_eaten() {
         // 9/10 of 8_192 = 7_372 (integer floor of 7_372.8).
         assert_eq!(
-            classify(false, false, false, 7_372, 8_192),
+            classify(false, false, false, 7_372, 8_192, false),
             Some(ThinkingFailure::BudgetEaten)
         );
         assert_eq!(
-            classify(false, false, false, 7_371, 8_192),
+            classify(false, false, false, 7_371, 8_192, false),
             Some(ThinkingFailure::ThinkingOnly)
+        );
+    }
+
+    #[test]
+    fn thinking_only_turn_hitting_max_tokens_is_budget_eaten() {
+        // The provider said it hit its length cap; Ollama's 15,801-token
+        // thinking-only turn at max_tokens=32,000 lands below the 9/10 bar
+        // but still exhausted the budget, so the retry must raise it.
+        assert_eq!(
+            classify(false, false, true, 15_801, 32_000, true),
+            Some(ThinkingFailure::BudgetEaten)
+        );
+        assert_eq!(
+            classify(false, false, true, 0, 32_000, true),
+            Some(ThinkingFailure::BudgetEaten)
+        );
+        // An empty reply with no thinking is still empty even at the cap.
+        assert_eq!(
+            classify(false, false, false, 0, 32_000, true),
+            Some(ThinkingFailure::Empty)
         );
     }
 
     #[test]
     fn no_output_and_no_thinking_is_empty() {
         assert_eq!(
-            classify(false, false, false, 0, 8_192),
+            classify(false, false, false, 0, 8_192, false),
             Some(ThinkingFailure::Empty)
         );
     }

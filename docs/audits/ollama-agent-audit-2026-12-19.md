@@ -72,9 +72,117 @@ Verification after the fixes:
   and passed `cargo_verified: true` in two attempts.
 - Raw diagnostics result:
   `scripts/eval/results/ollama-agent-audit-ornith-fixes.json` (gitignored).
-- The five-task audit was not fully rerun after these fixes; the model-side
-  findings below (integer quantity edge, routing hallucination, test
-  explanation) remain model limitations.
+- The five-task audit was not fully rerun immediately after these fixes; the
+  second live verification pass below covers the full suite with the later
+  context-default and native-transport fixes.
+
+## Second live verification pass (2026-12-19, `clawde 0.3.9+1229`)
+
+A second pass verified the Ollama context-default and native-transport fixes
+against the same remote host (`ornith:tuned-32k`, Ollama 0.40.21).
+
+### Fixes verified
+
+- **Server default context:** `/api/show` parsing now separates the modelfile
+  `parameters` (including `num_ctx 32768`) from the `model_info` architecture
+  ceiling (`262144`). The modelfile `num_ctx` wins. Defaults are cached as
+  `ollama-model-defaults.json` under the Clawde state directory and refreshed
+  in the background; headless runs wait up to 2.5s for the first probe, and
+  `/context`, `/ctx-viz`, and `/ollama options` refresh boundedly before
+  display. Context resolution precedence is explicit `num_ctx` override, then
+  cached server default, then registry/fallback.
+- **Native chat shaping:** tool results now map the historical tool-call id to
+  the function name for Ollama's `tool_name` field, assistant tool-call history
+  uses JSON-object arguments, and user images convert from OpenAI `image_url`
+  parts to native base64 `images`. `/api/tags` and `/api/show` probes use a 10s
+  timeout; a chat 404 for a model `/api/tags` still advertises is retried once
+  after 250ms; connect/timeout failures name the configured host.
+- **TUI `/ollama`:** selecting a model keeps the screen open on the config view
+  with the new model's server defaults loaded (observed `num_ctx 81920` for the
+  4B coder model). A rejected option edit clears its footer error on Esc; valid
+  option edits persist immediately and refresh the live context window.
+
+### Live checks
+
+`python3 scripts/eval/ollama_integration_probe.py --host http://<ollama-host>:11434 --model ornith:tuned-32k` **passed 9/9** in 40s:
+
+| Check | Result |
+|---|---|
+| Plain completion | `pong`; provider `ollama`, model `ornith:tuned-32k`, `cost_usd 0.0` |
+| Long context | 25,240 input tokens; replied `7391`; runner `context_length 32768` |
+| Local cost | `cost_usd 0.0` |
+| Explicit `num_ctx 16384` | 11,271 input tokens; replied `5824`; runner `context_length 16384` |
+| Clear override | runner reloaded at `context_length 32768` |
+| `keep_alive 600` | runner loaded; `expires_at` +600s |
+| `keep_alive 0` | runner removed from `/api/ps` |
+| Missing model | exit 1 in 1.6s: `Model not found: unknown` |
+| Closed host port | exit 1 in 1.5s: `Cannot connect to Ollama at ...` |
+
+TUI checks in tmux (120x40, scratch home):
+
+- `/ollama` displayed `num_ctx 32768`, `temperature 0.2`, `top_p 0.95`,
+  `top_k 20`, and `stop "<|im_end|>"` as `model default` values.
+- Switching to `brnpistone/Qwen3.5-4B-AgentCoder-q6-k:latest` kept the dialog
+  on the config view and refreshed the context default to `81920`.
+- Invalid `num_ctx` input (`abc`) showed `Invalid Ollama option: num_ctx must be
+  a positive integer...`; Esc cleared it and canceled the edit.
+- Editing `num_ctx` to `16384` persisted it and `/context` showed `0 / 16.4k`;
+  clearing the field unset it and `/context` showed `0 / 32.8k`.
+
+Audit harness re-runs with the new binary:
+
+| Task | Checks | Wall time | Notes |
+|---|---:|---:|---|
+| `diagnose_ledger` | 7/7 | 9m 57s | All six root-cause groups plus README contracts; no file changes |
+| `multi_turn_quotes` | 15/15 | 4m 53s | Retained constraints across resume; hidden tests pass |
+| `repo_locate` | 5/5 | 22s | Correct signature and `free/auto` routing |
+| `diagnostics_live` | 8/8 | 1m 04s | Native, bare route, explicit route, direct and production semantic checks |
+| `fix_ledger` | 7/10 | 13m 27s | Native `Read`/`Write`/`Edit`/`Bash` worked and edits stayed in scope; 2 visible tests still failed, hidden suite failed, final reply empty after thinking-only `max_tokens` |
+
+`diagnose_ledger` is slow on the 9B model: 300s and 420s per-task timeouts cut
+it off before the final reply, while the 900s run passed 7/7.
+
+`fix_ledger` was model-limited this pass. It edited all five allowed ledger
+files and ran the test suite five times, but left
+`test_total_refreshes_after_add` and
+`test_monthly_summary_keys_by_month_and_currency` failing and the hidden suite
+still had rounding and integer-quantity failures. The final model call produced
+only thinking (15,801 output tokens) and ended with `max_tokens` even after
+Clawde's thinking-only retry; the earlier 9/10 run remains the best recorded
+result for that task.
+
+### Follow-up after the second pass
+
+- **Thinking-only retry:** Ollama now reports thinking-only output as
+  reasoning tokens (`eval_count` when there is thinking and no visible text or
+  tool calls). The thinking-failure classifier treats a thinking-only turn
+  stopped at `max_tokens`/`length` as budget-eaten, raises the retry budget,
+  and sends top-level `think: false` on the Ollama retry only. A new `think`
+  option (`/ollama set think false`) persists the control when wanted.
+- **Missing-model error:** `/api/chat` 404 now reports the requested model
+  (`[ollama] Model not found: <tag>`) instead of `unknown`; the live probe
+  asserts the tag appears in the error.
+- **Capabilities:** `/api/show` `capabilities` are parsed and cached with the
+  defaults, shown in `/context`/`/ctx-viz`, `/ollama` server info, and
+  `/ollama options`, and used for per-model tool/image gating and image mode.
+- **Stream-json progress:** headless `--output-format stream-json` emits
+  `{"type":"thinking_delta","thinking":"..."}` events during reasoning
+  deltas; plain-text and `json` output remain unchanged.
+
+Verification after the follow-up (2026-12-19):
+
+- `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D
+  warnings`, and focused tests for the native transport, thinking-failure
+  classifier, Ollama query retry, CLI stream events, and TUI capability
+  inspector passed.
+- `python3 scripts/eval/ollama_integration_probe.py --host <ollama-host>:11434
+  --model ornith:tuned-32k` passed **9/9**, including the missing-model error
+  `[ollama] Model not found: clawde-probe-missing:latest`.
+- Live stream-json check on `ornith:tuned-32k`: a reasoning prompt emitted 213
+  `thinking_delta` events (672 chars, 10.4s) before the answer; setting
+  `think: false` emitted 0 thinking events and answered in 5.4s. TUI `/context`
+  showed `Mode: enabled`, `Wire: provider default (model reports thinking)`,
+  `Context window: 32.8k`, and `Capabilities: tools`.
 
 ## What worked
 

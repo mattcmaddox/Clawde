@@ -119,6 +119,7 @@ pub const OLLAMA_OPTION_KEYS: &[&str] = &[
     "mirostat",
     "mirostat_tau",
     "mirostat_eta",
+    "think",
 ];
 
 /// Value shape for one canonical Ollama option.
@@ -129,6 +130,7 @@ pub enum OllamaOptionKind {
     Float,
     Integer,
     Stop,
+    Toggle,
 }
 
 /// One canonical Ollama option with its human description and value shape.
@@ -234,6 +236,12 @@ pub const OLLAMA_OPTION_SPECS: &[OllamaOptionSpec] = &[
         key: "mirostat_eta",
         description: "Mirostat learning rate.",
         kind: OllamaOptionKind::Float,
+    },
+    OllamaOptionSpec {
+        key: "think",
+        description:
+            "Enable or disable thinking for thinking-capable models (top-level /api/chat think).",
+        kind: OllamaOptionKind::Toggle,
     },
 ];
 
@@ -478,6 +486,10 @@ pub fn option_presets(key: &str) -> Vec<(String, Value)> {
             ("0.1".to_string(), json!(0.1)),
             ("0.2".to_string(), json!(0.2)),
         ],
+        "think" => vec![
+            ("true".to_string(), json!(true)),
+            ("false".to_string(), json!(false)),
+        ],
         _ => Vec::new(),
     }
 }
@@ -498,6 +510,17 @@ pub fn normalize_option_value(key: &str, value: &Value) -> Option<Value> {
     }
     if option_spec(key).is_none() {
         return Some(value.clone());
+    }
+    if key == "think" {
+        return match value {
+            Value::Bool(flag) => Some(Value::Bool(*flag)),
+            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => Some(Value::Bool(true)),
+                "false" | "off" | "no" | "0" => Some(Value::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        };
     }
     match key {
         "num_ctx" | "num_predict" => {
@@ -716,6 +739,11 @@ pub fn parse_option_input(key: &str, input: &str) -> Result<Option<Value>, Strin
             }
             json!(n)
         }
+        "think" => match bare.to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => json!(true),
+            "false" | "off" | "no" | "0" => json!(false),
+            _ => return Err("think must be true or false".to_string()),
+        },
         _ => {
             let n = bare
                 .parse::<f64>()
@@ -885,6 +913,8 @@ pub fn effective_preview(options: &serde_json::Map<String, Value>) -> Vec<(Strin
         let display = format_option_value(key, value);
         let status = if *key == "keep_alive" {
             "applied (unload timer)"
+        } else if *key == "think" {
+            "applied (thinking control)"
         } else {
             "applied"
         };
@@ -1146,6 +1176,7 @@ mod tests {
             ("mirostat", "2", json!(2)),
             ("mirostat_tau", "5.0", json!(5.0)),
             ("mirostat_eta", "0.1", json!(0.1)),
+            ("think", "false", json!(false)),
         ] {
             let parsed = parse_option_input(key, input).unwrap_or_else(|e| panic!("{key}: {e}"));
             assert_eq!(parsed, Some(expected), "{key}");
