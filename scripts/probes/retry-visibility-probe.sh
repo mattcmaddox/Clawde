@@ -78,11 +78,19 @@ home = pathlib.Path(scratch)
 (home / "auth.json").write_text(
     json.dumps({"credentials": {}, "keys": {upstream: [key_a]}}, indent=2)
 )
+# The default chain walk budget is 240s, far longer than this probe's assertion
+# windows. A 35s budget still fits one 20s backoff retry, then reports
+# exhaustion promptly.
 (home / "settings.json").write_text(
     json.dumps(
         {
             "config": {"importExternalSessionsOnStart": False},
             "hasCompletedOnboarding": True,
+            "providers": {
+                "free": {
+                    "options": {"routing": {"turn_walk_budget_secs": 35}}
+                }
+            },
         },
         indent=2,
     )
@@ -107,8 +115,11 @@ done
 [ -f "$READY" ] || fail "mock never came up (see $MOCK_OUT)"
 note "mock upstream listening on 127.0.0.1:$PORT (every chat request 429s)"
 
+# Run from the scratch directory so the project-settings walk (and AGENTS.md
+# loading) cannot reach the developer's home or this repo.
 cat >"$SCRATCH/launch.sh" <<EOF
 #!/usr/bin/env bash
+cd "$SCRATCH"
 exec env -i \\
   PATH="$PATH" \\
   TERM="\${TERM:-dumb}" \\

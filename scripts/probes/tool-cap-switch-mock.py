@@ -46,6 +46,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # consume it.
 DEFAULT_MARKER = "TOOLCAP-PROBE"
 
+# A distinctive sentence from `stop_kind::resume_message` for a provider tool-call
+# cap. A looser check ("tool-call cap") matches unrelated project/system text and
+# would mark the very first request as a resume.
+RESUME_PROMPT_SENTINEL = "stopped the previous turn at its own tool-call cap"
+
 
 class Recorder:
     """Append-only JSONL request log plus a reply counter for numbered output."""
@@ -176,7 +181,7 @@ def make_handler(
             texts = message_texts(body)
             joined = "\n".join(texts)
             contains_probe = marker in joined
-            contains_resume_prompt = "tool-call cap" in joined
+            contains_resume_prompt = RESUME_PROMPT_SENTINEL in joined
 
             if not path.rstrip("/").endswith("/chat/completions"):
                 recorder.record(

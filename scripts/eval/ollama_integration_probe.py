@@ -119,6 +119,23 @@ def loaded_model(host: str, model: str) -> dict | None:
     return None
 
 
+def wait_for_loaded_entry(host: str, model: str, timeout: float = 5.0) -> dict:
+    """Poll `/api/ps` until the model entry reports its context length.
+
+    Ollama can briefly omit the runner (or its `context_length` field) right
+    after a completion returns, so a single immediate read flakes.
+    """
+    deadline = time.monotonic() + timeout
+    entry: dict | None = None
+    while True:
+        entry = loaded_model(host, model)
+        if entry is not None and entry.get("context_length") is not None:
+            return entry
+        if time.monotonic() >= deadline:
+            return entry or {}
+        time.sleep(0.25)
+
+
 def write_settings(home: Path, host: str, model: str, options: dict | None = None) -> None:
     merged = {"default_host": host, "model": model}
     if options:
@@ -315,7 +332,7 @@ def run_probe(args: argparse.Namespace, host: str) -> tuple[list[dict], str | No
         result = run["result"] or {}
         usage = result.get("usage") or {}
         input_tokens = int(usage.get("input_tokens") or 0)
-        loaded = loaded_model(host, model) or {}
+        loaded = wait_for_loaded_entry(host, model)
         check(
             checks,
             "long_context_default",
@@ -351,7 +368,7 @@ def run_probe(args: argparse.Namespace, host: str) -> tuple[list[dict], str | No
         result = run["result"] or {}
         usage = result.get("usage") or {}
         input_tokens = int(usage.get("input_tokens") or 0)
-        loaded = loaded_model(host, model) or {}
+        loaded = wait_for_loaded_entry(host, model)
         check(
             checks,
             "num_ctx_override",
@@ -375,7 +392,7 @@ def run_probe(args: argparse.Namespace, host: str) -> tuple[list[dict], str | No
             timeout=args.timeout,
             extra_args=["--force-no-tools"],
         )
-        loaded = loaded_model(host, model) or {}
+        loaded = wait_for_loaded_entry(host, model)
         check(
             checks,
             "num_ctx_unset_falls_back",
@@ -398,7 +415,7 @@ def run_probe(args: argparse.Namespace, host: str) -> tuple[list[dict], str | No
             timeout=args.timeout,
             extra_args=["--force-no-tools"],
         )
-        loaded = loaded_model(host, model) or {}
+        loaded = wait_for_loaded_entry(host, model)
         expires = loaded.get("expires_at")
         keep_ok = False
         keep_detail = f"exit={run['exit_code']} loaded={bool(loaded)} expires_at={expires!r}"

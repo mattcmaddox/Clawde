@@ -132,9 +132,12 @@ done
 [ -f "$SCRATCH/resume.ready" ] || fail "resume mock never came up (see $SCRATCH/resume.out)"
 note "mocks listening on 127.0.0.1:$CAP_PORT ($CAPPED_UPSTREAM) and :$RESUME_PORT ($RESUME_UPSTREAM)"
 
-# Minimal env: no ambient provider key can join the chain.
+# Minimal env: no ambient provider key can join the chain. Run from the scratch
+# directory so the TUI does not load the repo's AGENTS.md into the system prompt
+# (it mentions the tool-call cap, which must only appear on a real resume).
 cat >"$SCRATCH/launch.sh" <<EOF
 #!/usr/bin/env bash
+cd "$SCRATCH"
 exec env -i \\
   PATH="$PATH" \\
   TERM="\${TERM:-dumb}" \\
