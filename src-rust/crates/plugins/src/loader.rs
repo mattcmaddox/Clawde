@@ -156,6 +156,11 @@ pub fn try_load_from_path(
         }
     };
 
+    // Resolve manifest-declared extra paths against the plugin root.
+    let agent_extra_paths = resolve_declared_paths(&plugin_dir, &manifest.agents);
+    let skill_extra_paths = resolve_declared_paths(&plugin_dir, &manifest.skills);
+    let output_style_extra_paths = resolve_declared_paths(&plugin_dir, &manifest.output_styles);
+
     // Load hooks config (hooks/hooks.json takes priority over inline manifest field).
     let hooks_config = load_hooks_config(&plugin_dir, &manifest);
 
@@ -173,8 +178,22 @@ pub fn try_load_from_path(
         agents_path,
         skills_path,
         output_styles_path,
+        agent_extra_paths,
+        skill_extra_paths,
+        output_style_extra_paths,
         hooks_config,
     }))
+}
+
+/// Resolve manifest-declared paths against the plugin root. Entries may name a
+/// file or a directory; a leading `./` is trimmed.
+fn resolve_declared_paths(plugin_dir: &Path, entries: &[String]) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| plugin_dir.join(entry.trim_start_matches("./")))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +273,7 @@ pub fn collect_command_defs(plugin: &LoadedPlugin) -> Vec<crate::plugin::PluginC
 
     // Extra commands declared in the manifest.
     for rel_path in &plugin.manifest.commands {
-        let abs = plugin.path.join(rel_path.trim_start_matches("./"));
+        let abs = plugin.path.join(rel_path.trim().trim_start_matches("./"));
         if abs.is_file() && abs.extension().map(|e| e == "md").unwrap_or(false) {
             let cmd_name = command_name_from_file(&abs, &plugin.name);
             defs.push(crate::plugin::PluginCommandDef {

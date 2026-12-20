@@ -1340,7 +1340,7 @@ impl Default for ProviderRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// Tests — routing-strategy wiring through the /refresh rebuild path
+// Tests — routing-strategy wiring through the provider rebuild path
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1416,7 +1416,7 @@ mod tests {
 
     #[test]
     fn build_free_provider_applies_auto_strategy_from_config() {
-        // /refresh rebuilds the registry from the in-memory config that
+        // The CLI rebuilds the registry from the in-memory config that
         // /routing auto returned via ConfigChangeMessage — this asserts that
         // the rebuild actually applies the strategy (spec §8.4), so switching
         // /routing auto takes effect in-session without a restart.

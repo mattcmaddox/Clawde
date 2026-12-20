@@ -202,21 +202,21 @@ pub fn classify_text(text: &str) -> TaskType {
 /// catalog order so nothing is skipped). Ids must match `FREE_CATALOG`.
 pub fn task_preference_ids(task: TaskType) -> &'static [&'static str] {
     match task {
-        // Strong coders first (OpenRouter's free pool, Poolside's coding
-        // specialist), then the fast generalists.
-        TaskType::CodeGeneration => &["openrouter", "poolside", "groq", "cline"],
+        // Strong coders first (OpenRouter's free pool, NVIDIA's high-quota
+        // generalists), then the fast generalists.
+        TaskType::CodeGeneration => &["openrouter", "nvidia", "groq", "cline"],
         // Fast, instruction-following models for iterating on existing code.
-        TaskType::CodeEdit => &["groq", "cloudflare", "poolside", "nvidia"],
-        // Strong reasoning first (Gemini), then the 70B-class fast models.
-        TaskType::Reasoning => &["google", "groq", "nvidia", "openrouter", "zai"],
+        TaskType::CodeEdit => &["groq", "nvidia", "cloudflare"],
+        // Strong reasoning first (Gemini), then NVIDIA's high-quota models.
+        TaskType::Reasoning => &["google", "nvidia", "groq", "openrouter", "zai"],
         // Design-before-implementation: comprehensive, structured output.
-        TaskType::Planning => &["google", "groq", "openrouter", "cline", "zai"],
+        TaskType::Planning => &["google", "nvidia", "groq", "openrouter", "cline", "zai"],
         // Fastest, cheapest tokens — a check needs speed, not depth.
         TaskType::Verification => &["groq", "cloudflare", "zai"],
         // Cheapest available — a typo fix shouldn't burn a strong model.
         TaskType::SimpleEdit => &["zai", "nvidia"],
         // Tool-calling only: any capable upstream, fast ones first.
-        TaskType::Search => &["cloudflare", "groq", "openrouter"],
+        TaskType::Search => &["cloudflare", "nvidia", "groq", "openrouter"],
     }
 }
 

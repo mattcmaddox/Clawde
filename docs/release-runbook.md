@@ -20,8 +20,9 @@ Windows and macOS are not built or published at all (see
   **same commit** as the version you are releasing (run `git pull` first —
   the binary embeds the version from `Cargo.toml`).
 - `build.sh package` rebuilds `dist/` from
-  `src-rust/target/<triple>/release/` and regenerates `SHA256SUMS` — it deletes
-  `dist/*` first, so never hand-copy archives into `dist/`.
+  `src-rust/target/<triple>/release/` and regenerates `SHA256SUMS` and its
+  signature `SHA256SUMS.sig` — it deletes `dist/*` first, so never hand-copy
+  archives into `dist/`.
 
 ## Setup per machine
 
@@ -32,6 +33,30 @@ cargo install cross --git https://github.com/cross-rs/cross   # one-time
 sudo apt-get install -y libasound2-dev pkg-config             # one-time
 scripts/build.sh build-all      # linux-x86_64 + linux-aarch64
 ```
+
+### Release signing key
+
+`scripts/build.sh package` and `release` sign `SHA256SUMS` with an Ed25519
+private key and write `dist/SHA256SUMS.sig`. The updater verifies that
+signature with the public keys in `RELEASE_SIGNING_PUBLIC_KEYS`
+(`src-rust/crates/cli/src/upgrade.rs`) before trusting any checksum.
+
+Generate a key once on the release box:
+
+```bash
+scripts/release-keygen.sh          # writes .local/release-signing-key.pem (0600, gitignored)
+```
+
+Add the printed public key hex to `RELEASE_SIGNING_PUBLIC_KEYS`. `build.sh`
+uses `CLAWDE_RELEASE_SIGNING_KEY_FILE` if set, otherwise
+`.local/release-signing-key.pem`. Back up the private key securely; never
+commit it. For the manual GitHub release workflow, store the full PEM contents
+as the repository secret `CLAWDE_RELEASE_SIGNING_KEY`.
+
+To rotate a key, first ship a release whose binary trusts both the old and
+new public keys (signed with the old private key). Then switch the signing
+key to the new private key and sign with it. Remove the old public key from
+the source only after supported releases have moved past the dual-key build.
 
 ## Collecting the legs
 
@@ -68,4 +93,4 @@ force-moved.
 - [ ] `scripts/build.sh package` reports `2 packaged, 0 missing`
 - [ ] `scripts/build.sh release --version vX.Y.Z --dry-run` looks right
 - [ ] Real release: `scripts/build.sh release --version vX.Y.Z`
-- [ ] `gh release view vX.Y.Z` shows 2 archives + `install.sh` + SHA256SUMS
+- [ ] `gh release view vX.Y.Z` shows 2 archives + `install.sh` + SHA256SUMS + SHA256SUMS.sig

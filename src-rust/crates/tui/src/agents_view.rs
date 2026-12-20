@@ -132,7 +132,10 @@ pub struct AgentDefinition {
 
 impl AgentDefinition {
     /// Name of the source, as the popup and `/agent` print it.
-    pub fn source_label(&self) -> &'static str {
+    pub fn source_label(&self) -> &str {
+        if self.source.starts_with("plugin: ") {
+            return self.source.as_str();
+        }
         match self.source.as_str() {
             "builtin" => "built-in",
             "settings" => "settings.json",
@@ -150,10 +153,13 @@ impl AgentDefinition {
 
     /// Precedence rank. Higher wins a name collision.
     fn rank(&self) -> u8 {
+        if self.source.starts_with("plugin: ") {
+            return 1;
+        }
         match self.source.as_str() {
-            "project" => 3,
-            "user" => 2,
-            "settings" => 1,
+            "project" => 4,
+            "user" => 3,
+            "settings" => 2,
             _ => 0,
         }
     }
@@ -171,6 +177,8 @@ impl AgentDefinition {
             visible: self.visible,
             max_turns: self.max_turns,
             color: self.color.clone(),
+            tools: self.tools.clone(),
+            memory_scope: self.memory_scope.clone(),
         }
     }
 }
@@ -625,9 +633,9 @@ pub fn load_agent_definitions(
             name,
             source: "builtin".to_string(),
             model: def.model,
-            memory_scope: None,
+            memory_scope: def.memory_scope,
             description: def.description.unwrap_or_default(),
-            tools: Vec::new(),
+            tools: def.tools,
             shadowed_by: None,
             instructions: def.prompt.unwrap_or_default(),
             access: Some(def.access),
@@ -647,9 +655,9 @@ pub fn load_agent_definitions(
             name: name.clone(),
             source: "settings".to_string(),
             model: def.model.clone(),
-            memory_scope: None,
+            memory_scope: def.memory_scope.clone(),
             description: def.description.clone().unwrap_or_default(),
-            tools: Vec::new(),
+            tools: def.tools.clone(),
             shadowed_by: None,
             instructions: def.prompt.clone().unwrap_or_default(),
             access: Some(def.access.clone()),
@@ -679,6 +687,37 @@ pub fn load_agent_definitions(
             }
             if let Some(def) = parse_agent_def(&path, source) {
                 defs.push(def);
+            }
+        }
+    }
+
+    // Agents contributed by enabled plugins: implicit `agents/` dir plus
+    // manifest-declared entries (file or directory). Ranked below settings and
+    // above built-ins. Plugin definitions are read-only in this view: saving
+    // one writes a project override instead of editing the plugin file.
+    if let Some(registry) = clawde_plugins::global_plugin_registry() {
+        for asset in registry.all_agent_assets() {
+            let source = format!("plugin: {}", asset.plugin_name);
+            let paths: Vec<PathBuf> = if asset.path.is_dir() {
+                std::fs::read_dir(&asset.path)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.path())
+                            .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else if asset.path.extension().is_some_and(|ext| ext == "md") {
+                vec![asset.path]
+            } else {
+                Vec::new()
+            };
+            for path in paths {
+                if let Some(mut def) = parse_agent_def(&path, &source) {
+                    def.file_path = None;
+                    defs.push(def);
+                }
             }
         }
     }

@@ -133,10 +133,29 @@ fn injection_warning(text: &str) -> Option<String> {
 }
 
 /// Build the HTTP client used for one fetch.
-fn build_client() -> Result<reqwest::Client, String> {
+///
+/// Uses the shared SSRF policy: literal private/link-local addresses are
+/// blocked for non-localhost hosts, the DNS resolver validates every resolved
+/// address so a public name cannot rebind to an internal range, and every
+/// redirect target is re-validated before it is followed. Loopback remains
+/// allowed so local documentation servers keep working.
+fn build_client(url: &str) -> Result<reqwest::Client, String> {
+    clawde_mcp::ssrf::validate_url(url, false)
+        .map_err(|error| format!("Blocked URL: {}", error))?;
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        let next = attempt.url().to_string();
+        if let Err(error) = clawde_mcp::ssrf::validate_url(&next, false) {
+            attempt.error(format!("redirect target blocked by SSRF policy: {error}"))
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    });
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(redirect_policy)
+        .dns_resolver(clawde_mcp::ssrf::SsrfAwareDnsResolver)
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))
 }
@@ -232,6 +251,13 @@ impl Tool for WebFetchTool {
             return ToolResult::error("URL must start with http:// or https://".to_string());
         }
 
+        // Build (and SSRF-validate) the client before any permission prompt so a
+        // blocked private-address URL never asks the user to approve it.
+        let client = match build_client(&params.url) {
+            Ok(c) => c,
+            Err(e) => return ToolResult::error(e),
+        };
+
         // Permission check
         if let Err(e) = ctx.check_permission_for_tool(
             self,
@@ -242,11 +268,6 @@ impl Tool for WebFetchTool {
         }
 
         debug!(url = %params.url, "Fetching web page");
-
-        let client = match build_client() {
-            Ok(c) => c,
-            Err(e) => return ToolResult::error(e),
-        };
 
         let resp = match fetch_with_retry(&client, &params.url).await {
             Ok(r) => r,
@@ -433,6 +454,25 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_private_and_metadata_urls() {
+        let ctx = crate::test_support::allow_all_context(std::path::PathBuf::from("."));
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+        ] {
+            let res = WebFetchTool.execute(json!({ "url": url }), &ctx).await;
+            assert!(res.is_error, "url must be blocked: {url}");
+            assert!(
+                res.content.contains("blocked"),
+                "expected SSRF block message for {url}, got: {}",
+                res.content
+            );
+        }
     }
 
     #[tokio::test]

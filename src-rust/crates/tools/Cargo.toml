@@ -8,6 +8,7 @@ edition.workspace = true
 clawde-core = { workspace = true }
 clawde-api = { workspace = true }
 clawde-mcp = { workspace = true }
+clawde-plugins = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }

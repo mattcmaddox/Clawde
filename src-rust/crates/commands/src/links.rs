@@ -1,146 +1,11 @@
-// Session-sharing commands: `/share` and `/links`.
+// Session link commands: `/links`.
 //
 // Extracted from lib.rs (issue #232). Behavior-preserving move.
 
 use super::*;
 use async_trait::async_trait;
 
-pub struct ShareCommand;
 pub struct LinksCommand;
-
-// ---- /share --------------------------------------------------------------
-
-#[async_trait]
-impl SlashCommand for ShareCommand {
-    fn name(&self) -> &str {
-        "share"
-    }
-    fn description(&self) -> &str {
-        "Upload the current session as a secret GitHub gist and return a shareable URL"
-    }
-    fn help(&self) -> &str {
-        "Usage: /share\n\n\
-         Renders the current session as a single self-contained HTML file,\n\
-         uploads it as a secret GitHub gist via the `gh` CLI, and prints a\n\
-         viewer URL of the form https://mattcmaddox.github.io/Clawde/session/#<gist-id>.\n\n\
-         Requirements:\n  \
-           - GitHub CLI (gh) installed and logged in (`gh auth login`).\n\n\
-         The viewer base URL can be overridden with CLAWDE_SHARE_VIEWER_URL.\n\
-         Secret gists are unlisted but readable by anyone who has the link."
-    }
-
-    async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
-        use clawde_core::share_export::{share_viewer_url, write_session_html, SessionExportMeta};
-
-        // 1. Check that `gh` is installed and authenticated. Uses tokio::process
-        //    so the TUI event loop keeps animating during the (occasionally
-        //    slow) network round-trip.
-        match tokio::process::Command::new("gh")
-            .args(["auth", "status"])
-            .output()
-            .await
-        {
-            Err(_) => {
-                return CommandResult::Error(
-                    "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/"
-                        .to_string(),
-                );
-            }
-            Ok(out) if !out.status.success() => {
-                return CommandResult::Error(
-                    "GitHub CLI is not logged in. Run `gh auth login` first.".to_string(),
-                );
-            }
-            Ok(_) => {}
-        }
-
-        // 2. Build metadata + render HTML to a temp file.
-        let meta = SessionExportMeta {
-            session_id: ctx.session_id.clone(),
-            title: ctx.session_title.clone(),
-            model: ctx.config.effective_model().to_string(),
-            working_dir: ctx.working_dir.display().to_string(),
-            exported_at: chrono::Utc::now().to_rfc3339(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-        };
-
-        let safe_id: String = ctx
-            .session_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let stem = if safe_id.is_empty() {
-            "session".to_string()
-        } else {
-            safe_id
-        };
-        let tmp = std::env::temp_dir().join(format!("clawde-session-{stem}.html"));
-
-        if let Err(e) = write_session_html(&tmp, &ctx.messages, &meta) {
-            return CommandResult::Error(format!("Failed to render session HTML: {e}"));
-        }
-
-        tracing::info!(target: "share", path = %tmp.display(), "Uploading session HTML as secret gist");
-
-        // 3. Upload as a secret gist (async, so the TUI stays responsive).
-        let result = tokio::process::Command::new("gh")
-            .args(["gist", "create", "--public=false"])
-            .arg(&tmp)
-            .output()
-            .await;
-
-        // Best-effort tmp cleanup.
-        let _ = std::fs::remove_file(&tmp);
-
-        let output = match result {
-            Ok(o) => o,
-            Err(e) => return CommandResult::Error(format!("Failed to spawn gh: {e}")),
-        };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let msg = stderr.trim();
-            return CommandResult::Error(format!(
-                "gh gist create failed: {}",
-                if msg.is_empty() { "unknown error" } else { msg }
-            ));
-        }
-
-        // 4. Parse gist URL and derive the viewer URL.
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let gist_url = stdout.trim();
-        let gist_id = gist_url.rsplit('/').next().unwrap_or("").trim();
-        if gist_id.is_empty() {
-            return CommandResult::Error(format!(
-                "Could not parse gist id from gh output: {gist_url:?}"
-            ));
-        }
-        let viewer = share_viewer_url(gist_id);
-
-        // Auto-open in the system browser unless the user opted out — saves the
-        // copy/paste dance after a /share. Skipped when `CLAWDE_SHARE_NO_OPEN`
-        // is set (e.g. on a headless box) or when `open` can't find a handler.
-        let opted_out = std::env::var_os("CLAWDE_SHARE_NO_OPEN")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false);
-        let opened = if opted_out {
-            false
-        } else {
-            open::that(&viewer).is_ok()
-        };
-
-        let footer = if opened {
-            "Opened in your browser. The gist is secret (unlisted); delete it to revoke access."
-        } else if opted_out {
-            "The gist is secret (unlisted). Anyone with the link can view it; delete the gist to revoke access."
-        } else {
-            "Could not auto-open the link. Copy the URL above. The gist is secret (unlisted); delete the gist to revoke access."
-        };
-
-        CommandResult::Message(format!("Share URL: {viewer}\nGist: {gist_url}\n\n{footer}"))
-    }
-}
-
-// ---- /links --------------------------------------------------------------
 
 /// Detect URLs in plain text. Mirrors the styling regex in tui::messages::markdown
 /// so the user sees the same links the renderer highlights.
@@ -228,8 +93,7 @@ impl SlashCommand for LinksCommand {
          /links list       Print a numbered list of URLs (most recent first).\n\
          /links <N>        Open the Nth URL from /links list.\n\
          /links last       Same as /links (open most recent).\n\n\
-         URLs are detected in user/assistant message text. Set\n\
-         CLAWDE_SHARE_NO_OPEN=1 to disable the auto-open behavior in /share."
+         URLs are detected in user/assistant message text."
     }
 
     async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {

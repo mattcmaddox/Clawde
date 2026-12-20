@@ -3366,37 +3366,46 @@ impl PromptInputState {
         if self.suggestions.is_empty() {
             self.suggestion_index = None;
         } else {
-            let idx = self
-                .suggestion_index
-                .unwrap_or(0)
-                .min(self.suggestions.len() - 1);
-            self.suggestion_index = Some(idx);
+            let len = self.suggestions.len();
+            let start = self.suggestion_index.unwrap_or(0).min(len - 1);
+            self.suggestion_index = (0..len)
+                .map(|offset| (start + offset) % len)
+                .find(|&i| !self.suggestions[i].faded);
         }
     }
 
-    /// Select the next suggestion.
+    /// Select the next selectable suggestion, skipping faded hints.
     pub fn suggestion_next(&mut self) {
-        if self.suggestions.is_empty() {
+        let len = self.suggestions.len();
+        if len == 0 {
             return;
         }
-        self.suggestion_index = Some(
-            self.suggestion_index
-                .map_or(0, |i| (i + 1) % self.suggestions.len()),
-        );
+        let start = self.suggestion_index.map_or(0, |i| (i + 1) % len);
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if !self.suggestions[idx].faded {
+                self.suggestion_index = Some(idx);
+                return;
+            }
+        }
     }
 
-    /// Select the previous suggestion.
+    /// Select the previous selectable suggestion, skipping faded hints.
     pub fn suggestion_prev(&mut self) {
-        if self.suggestions.is_empty() {
+        let len = self.suggestions.len();
+        if len == 0 {
             return;
         }
-        self.suggestion_index = Some(self.suggestion_index.map_or(0, |i| {
-            if i == 0 {
-                self.suggestions.len() - 1
-            } else {
-                i - 1
+        let start = self
+            .suggestion_index
+            .map_or(0, |i| if i == 0 { len - 1 } else { i - 1 });
+        for offset in 0..len {
+            let idx = (start + len - offset) % len;
+            if !self.suggestions[idx].faded {
+                self.suggestion_index = Some(idx);
+                return;
             }
-        }));
+        }
     }
 
     /// Accept the current suggestion.
@@ -3535,30 +3544,33 @@ impl PromptInputState {
         if width == 0 {
             return (0, 0);
         }
-        let mut byte = 0usize;
+        let lines: Vec<&str> = self.text.split('\n').collect();
+        let mut line_start = 0usize;
         let mut row = 0usize;
-        for line in self.text.split('\n') {
-            let line_end = byte + line.len();
-            if self.cursor <= line_end {
-                let intra_byte = self.cursor - byte;
-                let intra_byte = intra_byte.min(line.len());
-                // walk to char-boundary
-                let mut b = intra_byte;
-                while b > 0 && !line.is_char_boundary(b) {
-                    b -= 1;
+        for (li, line) in lines.iter().enumerate() {
+            let line_end = line_start + line.len();
+            if self.cursor <= line_end || li + 1 == lines.len() {
+                let mut intra = self.cursor.saturating_sub(line_start).min(line.len());
+                while intra > 0 && !line.is_char_boundary(intra) {
+                    intra -= 1;
                 }
-                let display_col = UnicodeWidthStr::width(&line[..b]);
-                let chunk_idx = if display_col == 0 {
-                    0
-                } else {
-                    display_col / width
-                };
-                let chunk_col = display_col % width;
-                return (row + chunk_idx, chunk_col);
+                let chunks = wrap_line_chunks(line, width);
+                // At a wrap boundary the cursor belongs to the start of the
+                // next chunk, matching the renderer's left-to-right scan.
+                let mut chosen = 0usize;
+                for (idx, (start, _)) in chunks.iter().enumerate() {
+                    if intra >= *start {
+                        chosen = idx;
+                    } else {
+                        break;
+                    }
+                }
+                let (chunk_start, _) = chunks[chosen];
+                let col = UnicodeWidthStr::width(&line[chunk_start..intra]);
+                return (row + chosen, col);
             }
-            let chunks = wrap_line(line, width).len().max(1);
-            row += chunks;
-            byte = line_end + 1; // newline
+            row += wrap_line_chunks(line, width).len().max(1);
+            line_start = line_end + 1; // newline
         }
         (row.saturating_sub(1), 0)
     }
@@ -3596,11 +3608,11 @@ impl PromptInputState {
         if self.text.is_empty() || width == 0 {
             return 1;
         }
-        let mut total = 0usize;
-        for line in self.text.split('\n') {
-            total += wrap_line(line, width).len().max(1);
-        }
-        total.max(1)
+        self.text
+            .split('\n')
+            .map(|line| wrap_line_chunks(line, width).len().max(1))
+            .sum::<usize>()
+            .max(1)
     }
 
     pub(crate) fn set_cursor_at_visual(
@@ -3612,27 +3624,39 @@ impl PromptInputState {
         if width == 0 {
             return;
         }
-        let mut byte = 0usize;
+        let mut line_start = 0usize;
         let mut row = 0usize;
-        for line in self.text.split('\n').collect::<Vec<_>>() {
-            let chunks = wrap_line(line, width).len().max(1);
-            if target_row < row + chunks {
-                let intra_chunk = target_row - row;
-                let chunk_char_start = intra_chunk * width;
-                let line_chars: Vec<(usize, char)> = line.char_indices().collect();
-                let chunk_chars_len = line_chars.len().saturating_sub(chunk_char_start).min(width);
-                let col = target_col.min(chunk_chars_len);
-                let target_char_idx = chunk_char_start + col;
-                let intra_byte = line_chars
-                    .get(target_char_idx)
-                    .map(|(b, _)| *b)
-                    .unwrap_or(line.len());
-                self.cursor = byte + intra_byte;
+        for line in self.text.split('\n') {
+            let chunks = wrap_line_chunks(line, width);
+            let chunk_count = chunks.len().max(1);
+            if target_row < row + chunk_count {
+                let chunk_idx = target_row - row;
+                let (chunk_start, chunk) = chunks[chunk_idx];
+                let is_last_chunk = chunk_idx + 1 == chunks.len();
+                let mut col = 0usize;
+                let mut intra = 0usize;
+                for (offset, ch) in chunk.char_indices() {
+                    let ch_width = ch.width().unwrap_or(0);
+                    if col + ch_width > target_col {
+                        break;
+                    }
+                    col += ch_width;
+                    intra = offset + ch.len_utf8();
+                }
+                // The cursor after a non-final chunk is actually the start of
+                // the next visual row. Keep it on the requested row by
+                // clamping to the last character start instead.
+                if !is_last_chunk && intra == chunk.len() && intra > 0 {
+                    if let Some((last_start, _)) = chunk.char_indices().last() {
+                        intra = last_start;
+                    }
+                }
+                self.cursor = line_start + chunk_start + intra;
                 self.history_pos = None;
                 return;
             }
-            row += chunks;
-            byte += line.len() + 1; // newline
+            row += chunk_count;
+            line_start += line.len() + 1; // newline
         }
         self.cursor = self.text.len();
         self.history_pos = None;
@@ -3703,34 +3727,41 @@ pub fn input_height(state: &PromptInputState, text_width: u16) -> u16 {
     }
 }
 
-/// Wrap a logical line into visual chunks of `width` terminal cells. Empty
-/// input yields a single empty chunk so the caller can still place a cursor.
-pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
+/// Split a logical line into visual chunks of at most `width` terminal cells,
+/// returning each chunk's starting byte offset in `line`. Empty input yields a
+/// single empty chunk so callers can still place a cursor.
+fn wrap_line_chunks(line: &str, width: usize) -> Vec<(usize, &str)> {
     if width == 0 {
-        return vec![line.to_string()];
+        return vec![(0, line)];
     }
     if line.is_empty() {
-        return vec![String::new()];
+        return vec![(0, "")];
     }
 
     let mut out = Vec::new();
-    let mut current = String::new();
+    let mut start = 0usize;
     let mut current_width = 0usize;
 
-    for ch in line.chars() {
+    for (idx, ch) in line.char_indices() {
         let ch_width = ch.width().unwrap_or(0);
         if current_width > 0 && current_width + ch_width > width {
-            out.push(std::mem::take(&mut current));
+            out.push((start, &line[start..idx]));
+            start = idx;
             current_width = 0;
         }
-        current.push(ch);
         current_width += ch_width;
     }
-    if !current.is_empty() {
-        out.push(current);
-    }
-
+    out.push((start, &line[start..]));
     out
+}
+
+/// Wrap a logical line into visual chunks of `width` terminal cells. Empty
+/// input yields a single empty chunk so the caller can still place a cursor.
+pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
+    wrap_line_chunks(line, width)
+        .into_iter()
+        .map(|(_, chunk)| chunk.to_string())
+        .collect()
 }
 
 /// Themed per-character gradient for an inline keyword's prompt-box highlight.
@@ -4081,60 +4112,14 @@ pub fn render_prompt_input(
         }
     }
 
-    // Compute cursor's visual (row, col) within `visual_rows`.
-    // We map state.cursor (a byte offset into state.text) to
-    // (logical_line, display column).
-    let cursor_pos: Option<(usize, usize)> = if focused && !state.text.is_empty() {
-        let mut byte_idx = 0usize;
-        let mut found: Option<(usize, usize)> = None;
-        'outer: for (li, line_text) in logical_lines.iter().enumerate() {
-            let line_bytes = line_text.len();
-            // The +1 accounts for the '\n' between logical lines (last line has no trailing \n).
-            let line_end_byte = byte_idx + line_bytes;
-            if state.cursor <= line_end_byte {
-                // Clamp the cursor into this line, then walk back to a char
-                // boundary so a multibyte codepoint straddling the cut never
-                // panics the slice (#221).
-                let mut intra_byte = (state.cursor - byte_idx).min(line_bytes);
-                while intra_byte > 0 && !line_text.is_char_boundary(intra_byte) {
-                    intra_byte -= 1;
-                }
-                let display_col = UnicodeWidthStr::width(&line_text[..intra_byte]);
-                found = Some((li, display_col));
-                break 'outer;
-            }
-            byte_idx = line_end_byte + 1; // newline
-        }
-        // Fallback: cursor at end of text.
-        found.or_else(|| {
-            let li = logical_lines.len().saturating_sub(1);
-            let col = logical_lines
-                .get(li)
-                .map(|s| UnicodeWidthStr::width(s.as_str()))
-                .unwrap_or(0);
-            Some((li, col))
-        })
-    } else if focused && state.text.is_empty() {
-        Some((0, 0))
+    // Compute the cursor's visual (row, col) with the same width-aware
+    // chunking used to lay out the rows, so wide characters and exact wrap
+    // boundaries land where the renderer draws them.
+    let cursor_visual: Option<(usize, usize)> = if focused {
+        Some(state.cursor_visual_pos(available_width.max(1)))
     } else {
         None
     };
-
-    let cursor_visual: Option<(usize, usize)> = cursor_pos.and_then(|(li, col)| {
-        // Find the visual row whose logical_idx == li and contains `col`.
-        let mut last_match: Option<(usize, usize)> = None;
-        for (vi, (row_li, row_col_start, chunk)) in visual_rows.iter().enumerate() {
-            if *row_li != li {
-                continue;
-            }
-            let chunk_len = UnicodeWidthStr::width(chunk.as_str());
-            let row_col_end = row_col_start + chunk_len;
-            if col >= *row_col_start && col <= row_col_end {
-                last_match = Some((vi, col - row_col_start));
-            }
-        }
-        last_match
-    });
 
     // Render each visual row (truncated to area height).
     let max_text_rows = area.height.saturating_sub(2) as usize;
@@ -4545,6 +4530,41 @@ mod tests {
         s.cursor = "你".len();
 
         assert_eq!(s.cursor_visual_pos(10), (0, 2));
+    }
+
+    #[test]
+    fn cursor_visual_pos_keeps_exact_line_end_on_its_line() {
+        let mut s = PromptInputState::new();
+        s.text = "abc\ndef".to_string();
+        s.cursor = 3; // end of "abc" exactly filling the width
+        assert_eq!(s.cursor_visual_pos(3), (0, 3));
+        assert!(s.move_visual_down(3));
+        assert_eq!(s.cursor, 7); // end of the second line
+        assert_eq!(s.cursor_visual_pos(3), (1, 3));
+    }
+
+    #[test]
+    fn cursor_visual_pos_maps_wide_chars_inside_wrapped_rows() {
+        let mut s = PromptInputState::new();
+        // Width 3 wraps this as "ab" | "你c" | "d".
+        s.text = "ab你cd".to_string();
+        s.cursor = "ab你".len(); // after 你, before c
+        assert_eq!(s.cursor_visual_pos(3), (1, 2));
+        s.cursor = "ab你c".len();
+        assert_eq!(s.cursor_visual_pos(3), (2, 0));
+    }
+
+    #[test]
+    fn set_cursor_at_visual_uses_display_columns_not_char_counts() {
+        let mut s = PromptInputState::new();
+        s.text = "ab你cd".to_string();
+        // Row 1 is "你c"; display column 2 sits after the double-width 你.
+        s.set_cursor_at_visual(1, 2, 3);
+        assert_eq!(s.cursor, "ab你".len());
+        assert_eq!(s.cursor_visual_pos(3), (1, 2));
+
+        s.set_cursor_at_visual(2, 0, 3);
+        assert_eq!(s.cursor, "ab你c".len());
     }
 
     #[test]
@@ -5250,6 +5270,32 @@ mod tests {
         assert_eq!(s.suggestion_index, Some(1));
         s.suggestion_next();
         assert_eq!(s.suggestion_index, Some(0)); // wraps
+    }
+
+    #[test]
+    fn suggestion_navigation_skips_faded_hints() {
+        let make = |text: &str, faded: bool| TypeaheadSuggestion {
+            text: text.to_string(),
+            description: String::new(),
+            source: TypeaheadSource::ArgCompletion,
+            faded,
+            arg_value: None,
+        };
+        let mut s = PromptInputState::new();
+        s.suggestions = vec![
+            make("/keys set firecrawl", false),
+            make("/keys set firecrawl <api-key>", true),
+            make("/keys set fireworks", false),
+        ];
+        s.suggestion_index = Some(0);
+        s.suggestion_next();
+        assert_eq!(s.suggestion_index, Some(2));
+        s.suggestion_next();
+        assert_eq!(s.suggestion_index, Some(0));
+        s.suggestion_prev();
+        assert_eq!(s.suggestion_index, Some(2));
+        s.suggestion_prev();
+        assert_eq!(s.suggestion_index, Some(0));
     }
 
     #[test]

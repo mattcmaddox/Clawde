@@ -290,8 +290,8 @@ mod tests {
             .any(|t| t.capabilities.contains(&ConformanceCapability::Vision)));
 
         // A text-only upstream without a vision arm never gets a vision probe.
-        let poolside = catalog_entry("poolside").expect("poolside entry");
-        let targets = audit_targets(poolside, None);
+        let cline = catalog_entry("cline").expect("cline entry");
+        let targets = audit_targets(cline, None);
         assert!(targets
             .iter()
             .all(|t| !t.capabilities.contains(&ConformanceCapability::Vision)));

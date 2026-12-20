@@ -23,6 +23,20 @@ use crate::overlays::{CLAWDE_ACCENT, CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT}
 // Path helpers
 // ---------------------------------------------------------------------------
 
+/// Strip `base` as a directory prefix, requiring a path-separator boundary so
+/// `/home/user2` is not treated as a child of `/home/user`.
+fn strip_directory_prefix<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+    let base = base.trim_end_matches(['/', '\\']);
+    if base.is_empty() {
+        return None;
+    }
+    let rest = path.strip_prefix(base)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix(['/', '\\'])
+}
+
 /// Compute the shortest display path for a memory file: prefer `~/…` or `./…`
 /// over the absolute path, mirroring `getRelativeMemoryPath` in TS.
 pub fn get_relative_memory_path(path: &str) -> String {
@@ -31,16 +45,10 @@ pub fn get_relative_memory_path(path: &str) -> String {
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
 
-    let home_rel = if !home.is_empty() && path.starts_with(&home) {
-        let rest = &path[home.len()..];
-        let rest = rest.trim_start_matches(['/', '\\']);
-        if rest.is_empty() {
-            "~".to_string()
-        } else {
-            format!("~/{}", rest.replace('\\', "/"))
-        }
-    } else {
-        String::new()
+    let home_rel = match strip_directory_prefix(path, &home) {
+        Some("") => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.replace('\\', "/")),
+        None => String::new(),
     };
 
     // Try cwd-relative (./)
@@ -49,16 +57,10 @@ pub fn get_relative_memory_path(path: &str) -> String {
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_default();
 
-    let cwd_rel = if !cwd.is_empty() && path.starts_with(&cwd) {
-        let rest = &path[cwd.len()..];
-        let rest = rest.trim_start_matches(['/', '\\']);
-        if rest.is_empty() {
-            "./".to_string()
-        } else {
-            format!("./{}", rest.replace('\\', "/"))
-        }
-    } else {
-        String::new()
+    let cwd_rel = match strip_directory_prefix(path, &cwd) {
+        Some("") => "./".to_string(),
+        Some(rest) => format!("./{}", rest.replace('\\', "/")),
+        None => String::new(),
     };
 
     // Return shortest, fall back to normalized absolute path
@@ -249,6 +251,20 @@ mod tests {
         let result = get_relative_memory_path(&path);
         assert!(result.starts_with("~/"), "expected ~/…, got: {result}");
         assert!(result.contains("AGENTS.md"));
+    }
+
+    #[test]
+    fn strip_directory_prefix_requires_a_separator_boundary() {
+        assert_eq!(
+            strip_directory_prefix("/home/user/AGENTS.md", "/home/user"),
+            Some("AGENTS.md")
+        );
+        assert_eq!(strip_directory_prefix("/home/user", "/home/user"), Some(""));
+        assert_eq!(
+            strip_directory_prefix("/home/user2/AGENTS.md", "/home/user"),
+            None
+        );
+        assert_eq!(strip_directory_prefix("/any/path", "/"), None);
     }
 
     #[test]

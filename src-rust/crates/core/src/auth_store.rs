@@ -188,8 +188,6 @@ impl AuthStore {
             "github-copilot"
                 | "cline"
                 | "openrouter"
-                | "poolside"
-                | "cerebras"
                 | "nvidia"
                 | "groq"
                 | "google"
@@ -1239,7 +1237,6 @@ impl AuthStore {
             "zai" => "ZAI_API_KEY",
             "opencode-zen" => "OPENCODE_API_KEY",
             "crof" => "CROF_API_KEY",
-            "poolside" => "POOLSIDE_API_KEY",
             // qwen adapter reads DASHSCOPE_API_KEY (Alibaba's DashScope is the
             // backing service), not QWEN_API_KEY.
             "qwen" | "alibaba" => "DASHSCOPE_API_KEY",

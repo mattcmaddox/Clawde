@@ -47,6 +47,8 @@ parking_lot = { workspace = true }
 dirs = { workspace = true }
 nix = { workspace = true }
 base64 = "0.22"
+hex = { workspace = true }
+ring = "0.17"
 sha2 = "0.10"
 open = "5"
 urlencoding = "2"

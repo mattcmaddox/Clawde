@@ -162,7 +162,6 @@ pub fn is_openaiish_provider(provider_id: &str) -> bool {
             | "ollama"
             | "codex"
             | "openai-codex"
-            | "poolside"
             | "lmstudio"
             | "lm-studio"
             | "llamacpp"
@@ -332,16 +331,6 @@ pub fn shape_provider_thinking(
                 );
             }
         }
-    }
-
-    // Poolside: binary thinking toggle via chat_template_kwargs. Thinking is
-    // on by default and consumes from max_tokens; effort None is the only
-    // level that turns it off.
-    if provider_id == "poolside" && effort_level == Some(EffortLevel::None) {
-        options.insert(
-            "chat_template_kwargs".to_string(),
-            serde_json::json!({ "enable_thinking": false }),
-        );
     }
 
     // OpenAI reasoning families (GPT-5 / O-series / Qwen3) on OpenAI-
@@ -618,15 +607,7 @@ pub fn inspect_thinking_with_capabilities(
     // Arms that write nothing on purpose: describe the default rather than
     // claiming the model has no thinking knob.
     if mode == ThinkingMode::NotSupported {
-        if provider_id == "poolside" && effort_level != Some(EffortLevel::None) {
-            mode = ThinkingMode::Enabled;
-            control = Some(ThinkingControl::Toggle);
-            wire_param =
-                Some("chat_template_kwargs.enable_thinking: true (provider default)".to_string());
-            warnings.push(
-                "poolside thinking is on by default and consumes from max_tokens".to_string(),
-            );
-        } else if provider_id == "qwen" && thinking_budget.is_none() {
+        if provider_id == "qwen" && thinking_budget.is_none() {
             mode = ThinkingMode::Disabled;
             control = Some(ThinkingControl::Toggle);
             wire_param = Some("enable_thinking: not requested (no thinking budget)".to_string());
@@ -1059,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_zai_and_poolside_toggles() {
+    fn shape_zai_toggles() {
         let mut o = serde_json::Map::new();
         shape_provider_thinking(
             &mut o,
@@ -1082,41 +1063,11 @@ mod tests {
             None,
         );
         assert_eq!(o["thinking"]["type"], serde_json::json!("disabled"));
-
-        let mut o = serde_json::Map::new();
-        shape_provider_thinking(
-            &mut o,
-            "poolside",
-            "poolside/laguna-s-2.1",
-            Some(EffortLevel::None),
-            None,
-            None,
-        );
-        assert_eq!(
-            o["chat_template_kwargs"]["enable_thinking"],
-            serde_json::json!(false)
-        );
-
-        // Non-None effort leaves poolside on its default (thinking on).
-        let mut o = serde_json::Map::new();
-        shape_provider_thinking(
-            &mut o,
-            "poolside",
-            "poolside/laguna-s-2.1",
-            Some(EffortLevel::Medium),
-            None,
-            None,
-        );
-        assert!(o.is_empty());
     }
 
     // -------------------------------------------------------------------
     // inspect_thinking (the thinking inspector row)
     // -------------------------------------------------------------------
-
-    fn poolside_upstream() -> &'static crate::providers::free::FreeUpstream {
-        crate::providers::free::catalog_entry("poolside").expect("poolside in catalog")
-    }
 
     #[test]
     fn inspect_google_25_budget_clamped_and_warned() {
@@ -1231,36 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn inspect_poolside_default_on_when_effort_not_none() {
-        // Medium effort writes nothing for poolside (thinking on by default) —
-        // the inspector must say "enabled (default)", not "no knob".
-        let insp = inspect_thinking(
-            "poolside",
-            "poolside/laguna-3",
-            Some(EffortLevel::Medium),
-            None,
-            Some(20_000),
-            Some(poolside_upstream()),
-            None,
-        );
-        assert_eq!(insp.mode, ThinkingMode::Enabled);
-        assert_eq!(insp.control, Some(ThinkingControl::Toggle));
-        assert_eq!(
-            insp.wire_param.as_deref(),
-            Some("chat_template_kwargs.enable_thinking: true (provider default)")
-        );
-        assert_eq!(insp.max_tokens_cap, Some(8_192));
-        assert_eq!(insp.context_window, Some(262_144));
-        assert!(insp.tool_calling);
-        assert!(!insp.vision);
-        // 20K request against the 8K cap is flagged.
-        assert!(insp
-            .warnings
-            .iter()
-            .any(|w| w.contains("clamped to upstream cap 8192")));
-    }
-
-    #[test]
     fn inspect_deepseek_on_openaiish_provider_combines_toggle_and_effort() {
         let insp = inspect_thinking(
             "groq",
@@ -1337,8 +1258,8 @@ mod tests {
     #[test]
     fn inspect_last_response_flags_budget_eaten_and_truncation() {
         let route = FreeLastRoute {
-            upstream_id: "poolside".to_string(),
-            model: "poolside/laguna-3".to_string(),
+            upstream_id: "zai".to_string(),
+            model: "glm-4.7-flash".to_string(),
             usage: clawde_core::types::UsageInfo {
                 input_tokens: 100,
                 output_tokens: 0,
@@ -1348,13 +1269,14 @@ mod tests {
             },
             stop_reason: Some("MaxTokens".to_string()),
         };
+        let upstream = crate::providers::free::catalog_entry("zai").expect("zai in catalog");
         let insp = inspect_thinking(
-            "poolside",
-            "poolside/laguna-3",
-            Some(EffortLevel::Medium),
+            "zai",
+            "glm-4.7-flash",
+            Some(EffortLevel::High),
             None,
             Some(1_000),
-            Some(poolside_upstream()),
+            Some(upstream),
             Some(&route),
         );
         let last = insp.last_response.expect("route provided");

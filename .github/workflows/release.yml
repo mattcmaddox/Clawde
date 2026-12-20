@@ -225,6 +225,26 @@ jobs:
 
           echo "::notice::Packaged $(find dist -maxdepth 1 -name '*.tar.gz' -o -name '*.zip' | wc -l) archives"
 
+      - name: Sign SHA256SUMS
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.CLAWDE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_SIGNING_KEY:-}" ]]; then
+            echo "::error::CLAWDE_RELEASE_SIGNING_KEY secret is not configured"
+            exit 1
+          fi
+          key_file="$(mktemp)"
+          pub_file="$(mktemp)"
+          trap 'rm -f "$key_file" "$pub_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key_file"
+          openssl pkeyutl -sign -inkey "$key_file" -rawin \
+            -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+          openssl pkey -in "$key_file" -pubout -out "$pub_file"
+          openssl pkeyutl -verify -pubin -inkey "$pub_file" -rawin \
+            -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig
+
       - name: Generate release notes
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -249,7 +269,7 @@ jobs:
           \`\`\`
 
           ### Binary checksums
-          See SHA256SUMS in the release assets.
+          See SHA256SUMS and its detached signature SHA256SUMS.sig in the release assets.
           EOF
 
       - name: Create GitHub Release

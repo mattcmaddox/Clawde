@@ -128,14 +128,17 @@ pub fn render_free_model_popup(
     }
 
     let width = 72u16.min(input_area.width.saturating_sub(4));
-    // Title row + blank + header line + footer + one row per item, clamped
-    // to a reasonable max so long model-first lists scroll instead of
-    // covering the whole screen.
-    let height = (state.items.len() as u16 + 5)
-        .min(MAX_HEIGHT)
-        .min(input_area.y.max(4));
+    // Border (2) + header line + footer line + at least one item row.
+    // Clamp to the rows actually available above the prompt; never overlap it.
+    let desired = u16::try_from(state.items.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(5);
+    let height = desired.min(MAX_HEIGHT).min(input_area.y);
+    if width == 0 || height < 5 {
+        return;
+    }
     let x = input_area.x + 2;
-    let y = input_area.y.saturating_sub(height);
+    let y = input_area.y - height;
     let area = Rect {
         x,
         y,
@@ -187,18 +190,29 @@ pub fn render_free_model_popup(
         buf.set_line(inner.x, inner.y, &header, inner.width);
     }
 
-    // Viewport window: render the slice of items starting at `scroll`.
-    let visible = inner.height.saturating_sub(1) as usize;
+    // Viewport window: reserve the header and footer rows, then keep the
+    // selected item visible even if the terminal clipped the viewport below
+    // the state's normal scroll window.
+    let visible = inner.height.saturating_sub(2) as usize;
+    let max_scroll = state.items.len().saturating_sub(visible);
+    let mut start = state.scroll.min(max_scroll);
+    if visible > 0 {
+        if state.selected < start {
+            start = state.selected;
+        } else if state.selected >= start.saturating_add(visible) {
+            start = state.selected + 1 - visible;
+        }
+    }
+    start = start.min(max_scroll);
     let row_start = inner.y + 1;
-    for (offset, idx) in (state.scroll..state.items.len()).enumerate() {
-        if offset >= visible {
+    for offset in 0..visible {
+        let Some(idx) = start.checked_add(offset) else {
             break;
-        }
+        };
+        let Some(item) = state.items.get(idx) else {
+            break;
+        };
         let row_y = row_start + offset as u16;
-        if row_y >= area.y + area.height - 1 {
-            break;
-        }
-        let item = &state.items[idx];
         if item.header {
             let line = Line::from(Span::styled(
                 format!(" {} ", item.title),
@@ -242,8 +256,8 @@ pub fn render_free_model_popup(
 
     // Inspector footer: one line showing the thinking wire param for the
     // selected model, or a hint when the selection is a section header.
-    let footer_y = area.y + area.height.saturating_sub(2);
-    if footer_y >= area.y && inner.height > 1 {
+    let footer_y = inner.y + inner.height.saturating_sub(1);
+    if inner.height > 1 {
         let footer_text = if let Some(insp) = inspector {
             if let Some(ref wp) = insp.wire_param {
                 format!(" → {wp}")
@@ -377,5 +391,78 @@ mod tests {
         // stays within the scroll window.
         assert_eq!(state.scroll, 21);
         assert!(state.selected - state.scroll < FreeModelPopupState::SCROLL_WINDOW);
+    }
+
+    fn draw_popup(
+        state: &FreeModelPopupState,
+        width: u16,
+        height: u16,
+        input_area: Rect,
+    ) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| render_free_model_popup(f, state, input_area, None))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn long_list_keeps_selection_visible_and_footer_separate() {
+        let mut state = FreeModelPopupState::default();
+        let items: Vec<FreeModelItem> = (0..30)
+            .map(|i| item(&format!("free/groq/model-{i}"), &format!("model-{i}")))
+            .collect();
+        state.open(items, "free/groq/model-20");
+        let input_area = Rect {
+            x: 2,
+            y: 35,
+            width: 76,
+            height: 5,
+        };
+        let rows = draw_popup(&state, 80, 40, input_area);
+        let footer_row = rows
+            .iter()
+            .position(|row| row.contains("select to inspect"))
+            .expect("popup footer must render");
+        let selected_row = rows
+            .iter()
+            .position(|row| row.contains('▸'))
+            .expect("selected row must stay visible");
+        assert!(
+            rows[selected_row].contains("model-20"),
+            "selected row was wrong: {:?}",
+            rows[selected_row]
+        );
+        assert_ne!(
+            selected_row, footer_row,
+            "footer must not overwrite the selected item row"
+        );
+    }
+
+    #[test]
+    fn popup_does_not_overlap_prompt_when_no_room_above_it() {
+        let mut state = FreeModelPopupState::default();
+        state.open(vec![item("free/auto", "Auto")], "free/auto");
+        let input_area = Rect {
+            x: 0,
+            y: 2,
+            width: 40,
+            height: 5,
+        };
+        let rows = draw_popup(&state, 40, 10, input_area);
+        assert!(
+            rows.iter().all(|row| !row.contains("Free models")),
+            "popup must not render over the prompt area: {rows:?}"
+        );
     }
 }

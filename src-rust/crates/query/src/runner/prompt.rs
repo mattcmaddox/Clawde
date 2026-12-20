@@ -29,6 +29,16 @@ pub(crate) fn build_system_prompt(config: &QueryConfig) -> SystemPrompt {
             if !is_auto_memory_enabled(config.memory_enabled) {
                 return String::new();
             }
+            // Agents may opt out of project-memory injection. Other scopes keep
+            // the current single project store until per-scope stores exist.
+            if config
+                .agent_definition
+                .as_ref()
+                .and_then(|agent| agent.memory_scope.as_deref())
+                .is_some_and(|scope| scope.eq_ignore_ascii_case("none"))
+            {
+                return String::new();
+            }
             // Optional token budget (audit spec §18.3): cap the `<memory>`
             // block at ~4 bytes per configured token, dropping the session
             // summary first when it doesn't fit.

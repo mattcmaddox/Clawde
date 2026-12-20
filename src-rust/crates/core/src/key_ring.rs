@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -32,6 +33,11 @@ struct KeyRingEntry {
     cooldown_model: Option<String>,
     /// Human-readable description of the last exhaustion reason, if any.
     last_error: Option<String>,
+    /// Requests currently in flight on this key. Runtime only — never
+    /// persisted in snapshots. Selection prefers the least-busy key so
+    /// concurrent requests spread across the ring instead of piling onto
+    /// whichever slot round-robin happens to point at.
+    in_flight: u32,
 }
 
 /// Snapshot of a single key's status, safe to pass across thread boundaries
@@ -89,6 +95,7 @@ impl KeyRing {
                     cooldown_until: None,
                     cooldown_model: None,
                     last_error: None,
+                    in_flight: 0,
                 })
                 .collect(),
             cursor: 0,
@@ -168,9 +175,10 @@ impl KeyRing {
     /// Model-aware selection: a key in a GLOBAL cooldown is skipped for every
     /// model, but a key cooled only for a DIFFERENT model is still eligible.
     /// Fully-active keys are always preferred over partially-cooled ones so a
-    /// per-model cooldown never makes a fresh key look less attractive. The
-    /// caller-supplied `rank` (e.g. capacity observation) is a secondary sort
-    /// after this active/partially-cooled tiering.
+    /// per-model cooldown never makes a fresh key look less attractive. Within
+    /// a tier, the key with the fewest in-flight leases wins, then the
+    /// caller-supplied `rank` (e.g. capacity observation), then round-robin
+    /// order.
     ///
     /// Returns `Some((index, key_str))` or `None` when every key is blocked
     /// for this model (global cooldowns everywhere, or model cooldowns that
@@ -189,7 +197,8 @@ impl KeyRing {
         }
 
         let n = self.entries.len();
-        let mut selected: Option<(usize, u8, u8)> = None; // (idx, tier, caller_rank)
+        // (idx, tier, in_flight, caller_rank)
+        let mut selected: Option<(usize, u8, u32, u8)> = None;
         for offset in 0..n {
             let idx = (self.cursor + offset) % n;
             let entry = &self.entries[idx];
@@ -200,14 +209,15 @@ impl KeyRing {
             } else {
                 1 // usable for this model, cooled for another
             };
+            let in_flight = entry.in_flight;
             let caller_rank = rank(idx);
-            if selected.is_none_or(|(_, best_tier, best_rank)| {
-                tier < best_tier || (tier == best_tier && caller_rank < best_rank)
+            if selected.is_none_or(|(_, best_tier, best_in_flight, best_rank)| {
+                (tier, in_flight, caller_rank) < (best_tier, best_in_flight, best_rank)
             }) {
-                selected = Some((idx, tier, caller_rank));
+                selected = Some((idx, tier, in_flight, caller_rank));
             }
         }
-        let (idx, _, _) = selected?;
+        let (idx, _, _, _) = selected?;
         self.cursor = (idx + 1) % n;
         Some((idx, self.entries[idx].key.as_str()))
     }
@@ -218,12 +228,14 @@ impl KeyRing {
         self.next_available_for_model_by(model, |_| 0)
     }
 
-    /// Get the available key with the lowest caller-provided rank.
+    /// Get the available key with the fewest in-flight leases, then the lowest
+    /// caller-provided rank.
     ///
-    /// Keys with equal rank are selected in the same round-robin order as
-    /// [`next_available`](Self::next_available). This lets API-layer routing
-    /// demote a key using provider metadata without bypassing the ring's
-    /// cooldown state or making equal-ranked keys sticky.
+    /// Keys with equal in-flight count and rank are selected in the same
+    /// round-robin order as [`next_available`](Self::next_available). This lets
+    /// API-layer routing spread concurrent work and demote a key using provider
+    /// metadata without bypassing the ring's cooldown state or making
+    /// equal-ranked keys sticky.
     pub fn next_available_by<F>(&mut self, mut rank: F) -> Option<(usize, &str)>
     where
         F: FnMut(usize) -> u8,
@@ -234,18 +246,21 @@ impl KeyRing {
         }
 
         let n = self.entries.len();
-        let mut selected: Option<(usize, u8)> = None;
+        let mut selected: Option<(usize, u32, u8)> = None; // (idx, in_flight, rank)
         for offset in 0..n {
             let idx = (self.cursor + offset) % n;
             if self.entries[idx].cooldown_until.is_some() {
                 continue;
             }
+            let in_flight = self.entries[idx].in_flight;
             let candidate_rank = rank(idx);
-            if selected.is_none_or(|(_, best_rank)| candidate_rank < best_rank) {
-                selected = Some((idx, candidate_rank));
+            if selected.is_none_or(|(_, best_in_flight, best_rank)| {
+                (in_flight, candidate_rank) < (best_in_flight, best_rank)
+            }) {
+                selected = Some((idx, in_flight, candidate_rank));
             }
         }
-        let (idx, _) = selected?;
+        let (idx, _, _) = selected?;
         self.cursor = (idx + 1) % n;
         Some((idx, self.entries[idx].key.as_str()))
     }
@@ -294,6 +309,38 @@ impl KeyRing {
         } else {
             false
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // In-flight leases
+    // -----------------------------------------------------------------------
+
+    /// Mark one request as in flight on `index`. Returns `false` if out of
+    /// bounds. Call [`release_lease`](Self::release_lease) when the request
+    /// finishes, or hold a [`KeyLease`] guard so drop does it.
+    pub fn acquire_lease(&mut self, index: usize) -> bool {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.in_flight = entry.in_flight.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release one in-flight request on `index`. Saturating: a stray release
+    /// never underflows the counter.
+    pub fn release_lease(&mut self, index: usize) -> bool {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of in-flight requests currently leased on `index`.
+    pub fn in_flight(&self, index: usize) -> u32 {
+        self.entries.get(index).map_or(0, |entry| entry.in_flight)
     }
 
     // -----------------------------------------------------------------------
@@ -408,6 +455,42 @@ impl KeyRing {
                 }
             })
             .collect()
+    }
+}
+
+// -----------------------------------------------------------------------
+// In-flight leases
+// -----------------------------------------------------------------------
+
+/// RAII lease for one in-flight request on a [`KeyRing`] slot.
+///
+/// `KeyRotatingProvider` holds one lease per dispatch and, for a streaming
+/// response, keeps it inside the returned stream until that stream ends or is
+/// dropped. The lease decrements the slot's in-flight counter on drop, so a
+/// failed attempt returns the slot's capacity before the next selection.
+pub struct KeyLease {
+    ring: Arc<Mutex<KeyRing>>,
+    index: usize,
+}
+
+impl KeyLease {
+    /// Create a lease for slot `index` (the caller must have called
+    /// [`KeyRing::acquire_lease`] first).
+    pub fn new(ring: Arc<Mutex<KeyRing>>, index: usize) -> Self {
+        Self { ring, index }
+    }
+
+    /// The ring slot this lease belongs to.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+}
+
+impl Drop for KeyLease {
+    fn drop(&mut self) {
+        if let Ok(mut ring) = self.ring.lock() {
+            ring.release_lease(self.index);
+        }
     }
 }
 
@@ -715,6 +798,50 @@ mod tests {
     /// `~/.clawde/key-ring-state/<provider>.json` — a file that stores the raw
     /// key strings. This also covers it in production, where the two roots are
     /// identical by construction.
+    #[test]
+    fn leases_prefer_the_least_busy_key_over_round_robin_cursor() {
+        let mut ring = make_ring(&["key0", "key1"]);
+        assert!(ring.acquire_lease(0));
+        // Cursor starts at 0, but key0 is busy, so the idle key wins.
+        let (idx, _) = ring.next_available().expect("key1 is available");
+        assert_eq!(idx, 1);
+        assert_eq!(ring.in_flight(0), 1);
+        assert_eq!(ring.in_flight(1), 0);
+
+        // Now key1 is busy too and the cursor wraps to key0; once key0's
+        // lease is released it becomes the only idle slot again.
+        assert!(ring.acquire_lease(1));
+        assert!(ring.release_lease(0));
+        let (idx, _) = ring
+            .next_available_for_model("model")
+            .expect("key0 is idle");
+        assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn lease_release_is_saturating_and_bounds_checked() {
+        let mut ring = make_ring(&["key0"]);
+        assert!(ring.acquire_lease(0));
+        assert_eq!(ring.in_flight(0), 1);
+        assert!(ring.release_lease(0));
+        assert!(ring.release_lease(0));
+        assert_eq!(ring.in_flight(0), 0);
+        assert!(!ring.acquire_lease(9));
+        assert!(!ring.release_lease(9));
+        assert_eq!(ring.in_flight(9), 0);
+    }
+
+    #[test]
+    fn key_lease_drop_releases_the_slot() {
+        let ring = Arc::new(Mutex::new(make_ring(&["key0"])));
+        assert!(ring.lock().unwrap().acquire_lease(0));
+        {
+            let _lease = KeyLease::new(Arc::clone(&ring), 0);
+            assert_eq!(ring.lock().unwrap().in_flight(0), 1);
+        }
+        assert_eq!(ring.lock().unwrap().in_flight(0), 0);
+    }
+
     #[test]
     fn default_state_path_resolves_below_the_state_dir() {
         let path = KeyRing::default_state_path("nvidia");

@@ -304,19 +304,21 @@ async fn session_id_header_keeps_free_auto_sticky_across_prompts() {
 
 #[tokio::test]
 async fn workload_header_steers_chat_completion() {
-    let poolside = HintsProvider::new("poolside", true);
-    let groq = HintsProvider::new("groq", true);
-    let router = build_router(state_with_chain(
+    // Code generation prefers openrouter before nvidia; planning prefers nvidia
+    // before openrouter. Use a fresh router per request so prior success
+    // history cannot outrank the requested task order.
+    let openrouter = HintsProvider::new("openrouter", true);
+    let nvidia_default = HintsProvider::new("nvidia", true);
+    let default_router = build_router(state_with_chain(
         vec![
-            free_entry("poolside", poolside.clone()),
-            free_entry("groq", groq.clone()),
+            free_entry("openrouter", openrouter.clone()),
+            free_entry("nvidia", nvidia_default.clone()),
         ],
         RoutingStrategy::Auto,
         0,
     ));
-
     let (status, _) = send_json(
-        router.clone(),
+        default_router,
         request_json(
             "/v1/chat/completions",
             &chat_body("free/auto", "summarize the data"),
@@ -325,11 +327,25 @@ async fn workload_header_steers_chat_completion() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(poolside.calls(), 1, "default task routing leads poolside");
-    assert_eq!(groq.calls(), 0);
+    assert_eq!(
+        openrouter.calls(),
+        1,
+        "default task routing leads openrouter"
+    );
+    assert_eq!(nvidia_default.calls(), 0);
 
+    let openrouter_planning = HintsProvider::new("openrouter", true);
+    let nvidia_planning = HintsProvider::new("nvidia", true);
+    let planning_router = build_router(state_with_chain(
+        vec![
+            free_entry("openrouter", openrouter_planning.clone()),
+            free_entry("nvidia", nvidia_planning.clone()),
+        ],
+        RoutingStrategy::Auto,
+        0,
+    ));
     let (status, _) = send_json(
-        router.clone(),
+        planning_router,
         request_json(
             "/v1/chat/completions",
             &chat_body("free/auto", "tell me a story"),
@@ -339,27 +355,27 @@ async fn workload_header_steers_chat_completion() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        poolside.calls(),
-        1,
-        "planning hint steers the chain to groq"
+        openrouter_planning.calls(),
+        0,
+        "planning hint steers the chain to nvidia"
     );
-    assert_eq!(groq.calls(), 1);
+    assert_eq!(nvidia_planning.calls(), 1);
 }
 
 #[tokio::test]
 async fn strict_header_stops_free_fallback() {
     let groq = HintsProvider::new("groq", false);
-    let poolside = HintsProvider::new("poolside", true);
+    let openrouter = HintsProvider::new("openrouter", true);
     let router = build_router(state_with_chain(
         vec![
             free_entry("groq", groq.clone()),
-            free_entry("poolside", poolside.clone()),
+            free_entry("openrouter", openrouter.clone()),
         ],
         RoutingStrategy::Sequential,
         0,
     ));
 
-    // Without strict the pinned groq model falls through to poolside.
+    // Without strict the pinned groq model falls through to openrouter.
     let (status, _) = send_json(
         router.clone(),
         request_json(
@@ -371,7 +387,7 @@ async fn strict_header_stops_free_fallback() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(groq.calls(), 1);
-    assert_eq!(poolside.calls(), 1);
+    assert_eq!(openrouter.calls(), 1);
 
     // With strict only groq receives the request; the error is returned.
     let (status, _) = send_json(
@@ -385,7 +401,7 @@ async fn strict_header_stops_free_fallback() {
     .await;
     assert_ne!(status, StatusCode::OK);
     assert_eq!(groq.calls(), 2);
-    assert_eq!(poolside.calls(), 1, "strict request must not fall back");
+    assert_eq!(openrouter.calls(), 1, "strict request must not fall back");
     assert_eq!(
         groq.seen_models().last().map(String::as_str),
         Some("openai/gpt-oss-120b")
@@ -395,11 +411,11 @@ async fn strict_header_stops_free_fallback() {
 #[tokio::test]
 async fn responses_endpoint_uses_workload_and_strict_headers() {
     // Workload hint: planning steers the agent loop's free request to groq.
-    let poolside = HintsProvider::new("poolside", true);
+    let openrouter = HintsProvider::new("openrouter", true);
     let groq = HintsProvider::new("groq", true);
     let router = build_router(state_with_chain(
         vec![
-            free_entry("poolside", poolside.clone()),
+            free_entry("openrouter", openrouter.clone()),
             free_entry("groq", groq.clone()),
         ],
         RoutingStrategy::Auto,
@@ -416,15 +432,15 @@ async fn responses_endpoint_uses_workload_and_strict_headers() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(groq.calls(), 1);
-    assert_eq!(poolside.calls(), 0);
+    assert_eq!(openrouter.calls(), 0);
 
     // Strict hint: a failing pinned model is not allowed to fall back.
     let failing_groq = HintsProvider::new("groq", false);
-    let fallback_poolside = HintsProvider::new("poolside", true);
+    let fallback_openrouter = HintsProvider::new("openrouter", true);
     let strict_router = build_router(state_with_chain(
         vec![
             free_entry("groq", failing_groq.clone()),
-            free_entry("poolside", fallback_poolside.clone()),
+            free_entry("openrouter", fallback_openrouter.clone()),
         ],
         RoutingStrategy::Sequential,
         0,
@@ -444,7 +460,7 @@ async fn responses_endpoint_uses_workload_and_strict_headers() {
         vec!["openai/gpt-oss-120b".to_string()]
     );
     assert_eq!(
-        fallback_poolside.calls(),
+        fallback_openrouter.calls(),
         0,
         "strict responses request must not fall back"
     );
@@ -453,12 +469,12 @@ async fn responses_endpoint_uses_workload_and_strict_headers() {
 #[tokio::test]
 async fn privacy_header_skips_training_and_configurable_upstreams() {
     let nvidia = HintsProvider::new("nvidia", true);
-    let poolside = HintsProvider::new("poolside", true);
+    let openrouter = HintsProvider::new("openrouter", true);
     let groq = HintsProvider::new("groq", true);
     let router = build_router(state_with_chain(
         vec![
             free_entry("nvidia", nvidia.clone()),
-            free_entry("poolside", poolside.clone()),
+            free_entry("openrouter", openrouter.clone()),
             free_entry("groq", groq.clone()),
         ],
         RoutingStrategy::Sequential,
@@ -476,7 +492,11 @@ async fn privacy_header_skips_training_and_configurable_upstreams() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(nvidia.calls(), 0, "training free tier must be skipped");
-    assert_eq!(poolside.calls(), 0, "configurable training must be skipped");
+    assert_eq!(
+        openrouter.calls(),
+        0,
+        "configurable training must be skipped"
+    );
     assert_eq!(groq.calls(), 1, "no-training upstream answers");
 
     let nvidia_resp = HintsProvider::new("nvidia", true);

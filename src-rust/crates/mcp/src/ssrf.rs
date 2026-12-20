@@ -49,45 +49,69 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
 
-    // Loopback: 127.0.0.0/8
-    if octets[0] == 127 {
-        return true;
-    }
-
-    // Private: 10.0.0.0/8
-    if octets[0] == 10 {
-        return true;
-    }
-
-    // Private: 172.16.0.0/12
-    if octets[0] == 172 && (octets[1] >= 16 && octets[1] <= 31) {
-        return true;
-    }
-
-    // Private: 192.168.0.0/16
-    if octets[0] == 192 && octets[1] == 168 {
-        return true;
-    }
-
-    // Link-local: 169.254.0.0/16
-    if octets[0] == 169 && octets[1] == 254 {
-        return true;
-    }
-
     // 0.0.0.0/8 (current network)
     if octets[0] == 0 {
+        return true;
+    }
+
+    // Loopback: 127.0.0.0/8
+    if ip.is_loopback() {
+        return true;
+    }
+
+    // Private: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+    if ip.is_private() {
+        return true;
+    }
+
+    // Shared address space (CGNAT): 100.64.0.0/10. Includes cloud metadata
+    // endpoint 100.100.100.200 used by Alibaba Cloud.
+    if octets[0] == 100 && (octets[1] & 0xc0) == 64 {
+        return true;
+    }
+
+    // Link-local: 169.254.0.0/16 (includes cloud metadata endpoints)
+    if ip.is_link_local() {
+        return true;
+    }
+
+    // IETF protocol assignments: 192.0.0.0/24
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return true;
+    }
+
+    // Documentation and benchmarking ranges
+    if ip.is_documentation() || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) {
+        return true;
+    }
+
+    // Multicast 224.0.0.0/4 and reserved 240.0.0.0/4 (includes broadcast)
+    if ip.is_multicast() || octets[0] >= 240 {
         return true;
     }
 
     false
 }
 
+fn ipv4_from_low_segments(high: u16, low: u16) -> Ipv4Addr {
+    Ipv4Addr::new(
+        (high >> 8) as u8,
+        (high & 0xff) as u8,
+        (low >> 8) as u8,
+        (low & 0xff) as u8,
+    )
+}
+
 /// Check if an IPv6 address is in a blocked range.
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     let segments = ip.segments();
 
-    // Loopback: ::1 (also covered by is_loopback, kept explicit for clarity)
-    if ip.is_loopback() {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+
+    // Multicast: ff00::/8
+    if (segments[0] & 0xff00) == 0xff00 {
         return true;
     }
 
@@ -96,24 +120,56 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         return true;
     }
 
+    // Deprecated site-local: fec0::/10
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+
     // Unique local: fc00::/7
     if (segments[0] & 0xfe00) == 0xfc00 {
         return true;
     }
 
-    // IPv4-mapped IPv6: ::ffff:0:0/96 — check the embedded IPv4
-    if segments[0] == 0
+    // Documentation: 2001:db8::/32
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return true;
+    }
+
+    // Teredo: 2001::/32 — tunnels an embedded IPv4 address we cannot trust.
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return true;
+    }
+
+    // 6to4: 2002::/16 embeds the IPv4 address in segments 1 and 2.
+    if segments[0] == 0x2002 {
+        let embedded = ipv4_from_low_segments(segments[1], segments[2]);
+        if is_blocked_ipv4(embedded) {
+            return true;
+        }
+    }
+
+    // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), and NAT64
+    // (64:ff9b::/96) all carry the IPv4 address in the last two segments.
+    let is_ipv4_mapped = segments[0] == 0
         && segments[1] == 0
         && segments[2] == 0
         && segments[3] == 0
         && segments[4] == 0
-    {
-        let ipv4 = Ipv4Addr::new(
-            (segments[5] >> 8) as u8,
-            (segments[5] & 0xff) as u8,
-            (segments[6] >> 8) as u8,
-            (segments[6] & 0xff) as u8,
-        );
+        && segments[5] == 0xffff;
+    let is_ipv4_compatible = segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0;
+    let is_nat64 = segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0;
+    if is_ipv4_mapped || is_ipv4_compatible || is_nat64 {
+        let ipv4 = ipv4_from_low_segments(segments[6], segments[7]);
         if is_blocked_ipv4(ipv4) {
             return true;
         }
@@ -134,7 +190,8 @@ fn strip_ipv6_brackets(host: &str) -> &str {
 /// Loopback is allowed because local MCP servers are legitimate for
 /// development and because the ACP server itself runs on loopback.
 pub fn is_localhost_host(host: &str) -> bool {
-    if matches!(host, "localhost") {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     if let Ok(ip) = strip_ipv6_brackets(host).parse::<IpAddr>() {
@@ -203,7 +260,7 @@ pub fn validate_resolved_address(host: &str, ip: IpAddr) -> Result<(), SsrfError
 
 /// Resolve a host to socket addresses without connecting.
 async fn resolve_host(host: &str) -> anyhow::Result<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = strip_ipv6_brackets(host).parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, 0)]);
     }
     let addrs = tokio::net::lookup_host((host, 0))
@@ -287,6 +344,22 @@ mod tests {
     }
 
     #[test]
+    fn test_blocked_ipv4_extended_ranges() {
+        // CGNAT and cloud metadata address in that range.
+        assert!(is_blocked_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_blocked_ipv4(Ipv4Addr::new(100, 100, 100, 200)));
+        assert!(is_blocked_ipv4(Ipv4Addr::new(192, 0, 0, 192)));
+        assert!(is_blocked_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_blocked_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(is_blocked_ipv4(Ipv4Addr::new(255, 255, 255, 255)));
+        assert!(is_blocked_ipv4(Ipv4Addr::new(192, 0, 2, 1)));
+        // Public neighbours of those ranges stay reachable.
+        assert!(!is_blocked_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(!is_blocked_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(!is_blocked_ipv4(Ipv4Addr::new(198, 20, 0, 1)));
+    }
+
+    #[test]
     fn test_allowed_ipv4_public() {
         assert!(!is_blocked_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
         assert!(!is_blocked_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
@@ -295,8 +368,57 @@ mod tests {
     #[test]
     fn test_blocked_ipv6_ranges() {
         assert!(is_blocked_ipv6(Ipv6Addr::LOCALHOST));
+        assert!(is_blocked_ipv6(Ipv6Addr::UNSPECIFIED));
         assert!(is_blocked_ipv6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)));
         assert!(is_blocked_ipv6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)));
+        assert!(is_blocked_ipv6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)));
+        assert!(is_blocked_ipv6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1)));
+        assert!(is_blocked_ipv6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 0, 0, 0, 0, 1
+        )));
+    }
+
+    #[test]
+    fn test_ipv4_mapped_ipv6_checks_the_embedded_address() {
+        // ::ffff:169.254.169.254 — cloud metadata via IPv4-mapped IPv6.
+        assert!(is_blocked_ipv6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe
+        )));
+        // ::ffff:10.0.0.1
+        assert!(is_blocked_ipv6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0001
+        )));
+        // ::ffff:100.100.100.200
+        assert!(is_blocked_ipv6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xffff, 0x6464, 0x64c8
+        )));
+        // ::ffff:8.8.8.8 is public and allowed.
+        assert!(!is_blocked_ipv6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xffff, 0x0808, 0x0808
+        )));
+        // IPv4-compatible ::169.254.169.254 is also blocked.
+        assert!(is_blocked_ipv6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe
+        )));
+        // NAT64 64:ff9b::10.0.0.1 is blocked; its public neighbour is allowed.
+        assert!(is_blocked_ipv6(Ipv6Addr::new(
+            0x0064, 0xff9b, 0, 0, 0, 0, 0x0a00, 0x0001
+        )));
+        assert!(!is_blocked_ipv6(Ipv6Addr::new(
+            0x0064, 0xff9b, 0, 0, 0, 0, 0x0808, 0x0808
+        )));
+        // 6to4 2002:a9fe:a9fe::1 embeds 169.254.169.254.
+        assert!(is_blocked_ipv6(Ipv6Addr::new(
+            0x2002, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 1
+        )));
+    }
+
+    #[test]
+    fn test_validate_url_rejects_mapped_and_cgnat() {
+        assert!(validate_url("http://[::ffff:169.254.169.254]/", false).is_err());
+        assert!(validate_url("http://[::ffff:10.0.0.1]/", false).is_err());
+        assert!(validate_url("http://100.100.100.200/latest/meta-data/", false).is_err());
+        assert!(validate_url("http://[64:ff9b::a9fe:a9fe]/", false).is_err());
     }
 
     #[test]
@@ -337,6 +459,8 @@ mod tests {
     #[test]
     fn test_is_localhost_host() {
         assert!(is_localhost_host("localhost"));
+        assert!(is_localhost_host("LOCALHOST"));
+        assert!(is_localhost_host("localhost."));
         assert!(is_localhost_host("127.0.0.1"));
         assert!(is_localhost_host("::1"));
         assert!(is_localhost_host("[::1]"));

@@ -49,37 +49,19 @@ The context window has a finite size. Auto-compaction automatically summarises t
 
 ### How it works
 
-Clawde tracks token usage after every model turn. When usage crosses the auto-compact threshold — which is the effective context window size minus a 13,000-token buffer — it runs `compactConversation` to summarise the history and replaces the messages with a compact summary plus any trailing context.
+Clawde tracks context usage after every model turn. The live context is the provider-reported input tokens (or a character estimate before the first response) measured against the active model's resolved context window. When usage reaches the auto-compact trigger fraction, Clawde summarises older history and keeps a recent tail.
+
+- Default trigger: **75%** of the resolved window (`compact_threshold: 0.75`).
+- Warning: **at least 80%** used, or **20,000 or fewer tokens remaining**.
+- Critical: **at least 95%** used.
 
 The `PreCompact` hook fires before compaction (exit code 2 blocks it). The `PostCompact` hook fires after.
 
 ### Controlling auto-compaction
 
-**Disable for a process:**
-
-```bash
-DISABLE_AUTO_COMPACT=1 clawde
-```
-
-This disables automatic compaction while keeping `/compact` available manually.
-
-**Disable compaction entirely:**
-
-```bash
-DISABLE_COMPACT=1 clawde
-```
-
-**Override the threshold window (for testing):**
-
-```bash
-CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80 clawde
-```
-
-Sets the threshold to 80% of the effective context window instead of the default buffer-based calculation.
-
-**Toggle in global config:**
-
-`autoCompactEnabled` in `~/.claude.json` (boolean, default `true`). The `/compact` command respects this; auto-compact also checks it via `getGlobalConfig().autoCompactEnabled`.
+- Set `compact_threshold` (0.0–1.0) in `~/.clawde/settings.json` to change the trigger fraction; `0` uses the 75% default.
+- Toggle automatic compaction with `/auto-compact on|off`; `/compact` remains available manually.
+- There is no separate blocking limit before the context window: requests are compacted at the trigger fraction and fail only if the provider rejects an over-limit request.
 
 ### Manual compaction
 
@@ -166,19 +148,17 @@ cargo clean --profile dev         # tier 2: full rebuild
 /context
 ```
 
-Displays the current token usage relative to the model's context window. Shows the percentage remaining and warns when approaching the warning or error thresholds.
+Shows estimated tokens carried by the current conversation against the active model's resolved context window, with percentage used and a usage bar. Use `/compact` to reduce context usage.
 
-- **Warning threshold:** 20,000 tokens before the effective window limit.
-- **Error threshold:** 20,000 tokens before the effective window limit (triggers a more prominent visual).
-- **Blocking limit:** 3,000 tokens before the effective window — further input is blocked until compaction.
+Warning and critical thresholds are shown in [Auto-compaction](#auto-compaction): warning at 80% used or 20,000 tokens remaining, critical at 95% used.
 
 ### ctx-viz
 
 ```
-/ctx_viz
+/ctx-viz
 ```
 
-Opens an interactive visualisation of which parts of the context are consuming the most tokens. Useful for identifying large files or long tool outputs that could be trimmed.
+Opens an interactive visualisation of context-window usage, including a category breakdown (conversation history, tool results, attachments). In headless mode it prints the summary and breakdown as text. Useful for identifying large files or long tool outputs that could be trimmed.
 
 ---
 
@@ -384,7 +364,7 @@ User → Manager model
          └─ Executor 3 (e.g., updating docs)
 ```
 
-The manager model does not execute tools itself — it delegates to executor agents and synthesizes their outputs. Executors can run concurrently up to the `concurrent` limit.
+The manager model is instructed not to execute tools itself; it delegates to executor agents and synthesizes their outputs. The executor model, turn limit, isolation flag, and concurrency setting configure the sub-agent tool and are injected into the manager prompt. At runtime, `max_concurrent_executors` is enforced by a shared semaphore that includes background executors; excess calls fail immediately with `max concurrent executors reached (N)`. Managed config also caps an explicit `max_turns`, and manager and executors share one `RunBudget` ledger that enforces the total budget and split policy before every provider dispatch on both the provider-streaming and Anthropic paths. See [`docs/plans/managed-agent-budgets.md`](plans/managed-agent-budgets.md) for remaining work.
 
 ### Configuration
 
@@ -411,6 +391,8 @@ Control how the total token/cost budget is divided between the manager and execu
 ```
 /managed-agents budget 5.00           — set a total $5 budget (0 to clear)
 ```
+
+`total_budget_usd` and `budget_split` are enforced by the shared `RunBudget` ledger for managed runs. Each provider dispatch reserves estimated maximum cost and settles actual usage afterward; a request that would cross the role cap or outer total is refused before dispatch. The CLI `--max-budget-usd` flag folds into the same policy as the smaller outer cap. Unknown-priced models fail closed while a USD cap is active; free providers price at `$0` and record token usage per model. Invalid configs (negative or non-finite caps, zero concurrency, percentage split without a total) are rejected before saving. See [`docs/plans/managed-agent-budgets.md`](plans/managed-agent-budgets.md) for design details.
 
 ### Viewing configuration
 
@@ -531,7 +513,7 @@ When a limit is reached, Clawde exits with a corresponding error message:
 - `Error: Reached max turns (<n>)`
 - `Error: Exceeded USD budget (<amount>)`
 
-These flags are intended for automated use where runaway sessions would be costly.
+USD caps are enforced before dispatch on both the provider-streaming and Anthropic paths through the shared `RunBudget` ledger: each request reserves its estimated maximum cost, settles actual usage after the response, and stops before another dispatch once a cap is reached. In a managed run, manager and executor spend are attributed separately and the cap applies per role and to the outer total. Unknown-priced models fail closed while a USD cap is active; free providers price at `$0` and still record token usage. The only possible overshoot is bounded by the reservation of an in-flight request. See [`docs/plans/managed-agent-budgets.md`](plans/managed-agent-budgets.md) for design details.
 
 ---
 
@@ -643,7 +625,7 @@ Clawde reads instruction files from the filesystem before every session and when
 
 `AGENTS.md` is preferred (universal cross-tool standard); `CLAUDE.md` is loaded next at every scope for compatibility with other Claude tooling. If both exist at the same scope, both are loaded.
 
-Files can `@include` other files using a frontmatter include directive. Included files are resolved relative to the including file.
+Files can `@include` other files using a frontmatter include directive. Included files are resolved relative to the including file. A top-level file or included file larger than 64 KB is skipped with a warning.
 
 The `InstructionsLoaded` hook event fires for every file that is loaded, with the `load_reason` field indicating why (e.g. `session_start`, `nested_traversal`, `path_glob_match`, `include`, `compact`).
 

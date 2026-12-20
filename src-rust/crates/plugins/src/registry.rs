@@ -3,7 +3,7 @@
 /// Ported from the TS "enabled plugins" concept in `pluginLoader.ts` and the
 /// app-state plugin arrays.
 use crate::hooks::{register_plugin_hooks, HookRegistry};
-use crate::plugin::{LoadedPlugin, PluginCommandDef, PluginError, ReloadDiff};
+use crate::plugin::{LoadedPlugin, PluginAssetPath, PluginCommandDef, PluginError, ReloadDiff};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 ///
 /// Methods follow the TS pattern: `enabled()` returns only enabled plugins,
 /// `all()` returns every plugin including disabled ones.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PluginRegistry {
     /// All plugins keyed by name.
     plugins: HashMap<String, LoadedPlugin>,
@@ -133,37 +133,91 @@ impl PluginRegistry {
         defs
     }
 
-    /// Collect paths to all `skills/` directories contributed by enabled plugins.
+    /// Collect paths to all skill roots contributed by enabled plugins
+    /// (implicit `skills/` plus manifest-declared entries).
     pub fn all_skill_paths(&self) -> Vec<std::path::PathBuf> {
-        let mut paths = Vec::new();
+        self.all_skill_assets()
+            .into_iter()
+            .map(|a| a.path)
+            .collect()
+    }
+
+    /// Like [`Self::all_skill_paths`], with the plugin name for each path.
+    pub fn all_skill_assets(&self) -> Vec<PluginAssetPath> {
+        let mut assets = Vec::new();
         for plugin in self.enabled() {
             if let Some(ref p) = plugin.skills_path {
-                paths.push(p.clone());
+                assets.push(PluginAssetPath {
+                    path: p.clone(),
+                    plugin_name: plugin.name.clone(),
+                });
+            }
+            for p in &plugin.skill_extra_paths {
+                assets.push(PluginAssetPath {
+                    path: p.clone(),
+                    plugin_name: plugin.name.clone(),
+                });
             }
         }
-        paths
+        assets
     }
 
-    /// Collect paths to all `agents/` directories contributed by enabled plugins.
+    /// Collect paths to all agent roots contributed by enabled plugins
+    /// (implicit `agents/` plus manifest-declared entries).
     pub fn all_agent_paths(&self) -> Vec<std::path::PathBuf> {
-        let mut paths = Vec::new();
+        self.all_agent_assets()
+            .into_iter()
+            .map(|a| a.path)
+            .collect()
+    }
+
+    /// Like [`Self::all_agent_paths`], with the plugin name for each path.
+    pub fn all_agent_assets(&self) -> Vec<PluginAssetPath> {
+        let mut assets = Vec::new();
         for plugin in self.enabled() {
             if let Some(ref p) = plugin.agents_path {
-                paths.push(p.clone());
+                assets.push(PluginAssetPath {
+                    path: p.clone(),
+                    plugin_name: plugin.name.clone(),
+                });
+            }
+            for p in &plugin.agent_extra_paths {
+                assets.push(PluginAssetPath {
+                    path: p.clone(),
+                    plugin_name: plugin.name.clone(),
+                });
             }
         }
-        paths
+        assets
     }
 
-    /// Collect paths to all `output-styles/` directories contributed by enabled plugins.
+    /// Collect paths to all output-style roots contributed by enabled plugins
+    /// (implicit `output-styles/` plus manifest-declared entries).
     pub fn all_output_style_paths(&self) -> Vec<std::path::PathBuf> {
-        let mut paths = Vec::new();
+        self.all_output_style_assets()
+            .into_iter()
+            .map(|a| a.path)
+            .collect()
+    }
+
+    /// Like [`Self::all_output_style_paths`], with the plugin name for each path.
+    pub fn all_output_style_assets(&self) -> Vec<PluginAssetPath> {
+        let mut assets = Vec::new();
         for plugin in self.enabled() {
             if let Some(ref p) = plugin.output_styles_path {
-                paths.push(p.clone());
+                assets.push(PluginAssetPath {
+                    path: p.clone(),
+                    plugin_name: plugin.name.clone(),
+                });
+            }
+            for p in &plugin.output_style_extra_paths {
+                assets.push(PluginAssetPath {
+                    path: p.clone(),
+                    plugin_name: plugin.name.clone(),
+                });
             }
         }
-        paths
+        assets
     }
 
     /// Build the `HookRegistry` from all enabled plugins.
@@ -295,6 +349,9 @@ mod tests {
             agents_path: None,
             skills_path: None,
             output_styles_path: None,
+            agent_extra_paths: Vec::new(),
+            skill_extra_paths: Vec::new(),
+            output_style_extra_paths: Vec::new(),
             hooks_config: None,
         }
     }

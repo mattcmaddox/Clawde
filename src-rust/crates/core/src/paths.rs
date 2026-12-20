@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 // The env-mutating tests across the crate (paths, lib, auth_store, github,
-// accounts, share_export) serialize on this lock. Deliberately
+// accounts) serialize on this lock. Deliberately
 // platform-independent: `CLAWDE_HOME` / `ANTHROPIC_API_KEY` / `GITHUB_TOKEN`
 // mutations race on Windows CI just the same as on Unix, so the lock must exist
 // on every target. Re-exported at `crate::paths::ENV_LOCK`.

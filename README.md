@@ -28,8 +28,6 @@ It's fast, it's memory-efficient, it's yours to run however you want, and there'
 > [!NOTE]
 > **Recent Updates:**
 >
-> - **/share support:** Use `/share` to share chat sessions with others via unlisted GitHub Gists. `[EXPERIMENTAL]`
->
 > - **Free Mode:** Try out Free in '/connect' to get a great agentic coding experience in Clawde for absolutely free (or as good as free gets you :P). `[EXPERIMENTAL]` 
 >
 > - **/goal support:** Try out `/goal <objective>` to see clawde keep working an objective, spanning multiple turns instead of stopping after one normal turn. `[EXPERIMENTAL]`

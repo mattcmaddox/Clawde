@@ -57,7 +57,7 @@ use tool_gate::ToolDialectState;
 
 // Internal const shared with the catalog's cloudflare entry and the
 // cloudflare chat probe below.
-use catalog::local_quota_for;
+pub(crate) use catalog::local_quota_for;
 use catalog::CLOUDFLARE_PROBE_MODEL;
 
 pub use catalog::{
@@ -2589,16 +2589,16 @@ pub fn first_free_upstream_key(
     (key.len() >= 8).then_some(key)
 }
 
-/// Query rate-limit information for a given upstream by making a lightweight
-/// GET request to the provider's models endpoint and parsing response headers.
+/// Query rate-limit information for a given upstream.
 ///
-/// Uses GET (not HEAD): several upstreams (nvidia, cline) reject
-/// HEAD with 405. For upstreams whose models endpoint doesn't check auth
-/// (nvidia, openrouter, cline), the key is confirmed
-/// with the same minimal `chat/completions` probe as [`validate_upstream_key`]
-/// so a dead key is reported as invalid instead of returning empty headers —
-/// and the rate-limit headers are read from the **chat response**, since those
-/// upstreams expose no rate-limit headers on the models endpoint.
+/// OpenRouter reads `GET /api/v1/key`, which reports the free-model daily
+/// quota without spending an inference request. Groq and Cloudflare read the
+/// rate-limit headers from a 1-token chat probe because their models endpoints
+/// carry none. Other upstreams GET the models endpoint and parse response
+/// headers; auth-lax models endpoints confirm the key through the chat probe
+/// first. `/limits` is user-invoked, so the chat probes here cost one request
+/// per call; the background health poller does not call this function for
+/// upstreams whose models endpoint validates auth.
 pub fn query_rate_limits(upstream_id: &str, key: &str) -> Result<RateLimitInfo, String> {
     if key.trim().len() < 8 {
         return Err("Key too short (min 8 characters)".to_string());
@@ -2619,7 +2619,34 @@ pub fn query_rate_limits(upstream_id: &str, key: &str) -> Result<RateLimitInfo, 
         // Note: a 429 here is returned as healthy-with-headers, not an error —
         // rate limits are a load signal, not a key-health signal (and the
         // probe already proved the key is valid by reaching this point).
-        return Ok(parse_rate_limit_headers(response.headers()));
+        return Ok(parse_rate_limit_headers(upstream_id, response.headers()));
+    }
+
+    // OpenRouter's key endpoint reports the free-model daily quota directly
+    // (and validates the key) without spending one of the daily requests.
+    if upstream_id == "openrouter" {
+        let (status, body) = fetch_openrouter_key(key)?;
+        return match status {
+            200..=299 => Ok(parse_openrouter_key_limits(&body)),
+            401 | 403 => Err(format!("Invalid API key (HTTP {})", status)),
+            429 => Err("Rate limited — try again later".to_string()),
+            _ => Err(format!("HTTP {} — unexpected response", status)),
+        };
+    }
+
+    // Groq's /models endpoint carries no rate-limit headers; the chat
+    // endpoint does. Only `/limits` reaches this branch — the health poller
+    // stays on the models GET.
+    if upstream_id == "groq" {
+        let client = probe_http_client()?;
+        let response = validate_key_via_chat(upstream_id, key, &client)?;
+        if response.status == 429 || (200..300).contains(&response.status) {
+            return Ok(parse_rate_limit_headers(upstream_id, &response.headers));
+        }
+        return match classify_probe_status(upstream_id, response.status) {
+            Ok(()) => Err(format!("HTTP {} — unexpected response", response.status)),
+            Err(error) => Err(error),
+        };
     }
 
     let native: &str = match upstream_id {
@@ -2675,7 +2702,7 @@ pub fn query_rate_limits(upstream_id: &str, key: &str) -> Result<RateLimitInfo, 
                 validate_key_via_chat(upstream_id, key, &client)?.headers
             };
 
-            Ok(parse_rate_limit_headers(&headers))
+            Ok(parse_rate_limit_headers(upstream_id, &headers))
         }
         Err(e) => Err(format!("Connection failed: {}", e)),
     }
@@ -2684,8 +2711,13 @@ pub fn query_rate_limits(upstream_id: &str, key: &str) -> Result<RateLimitInfo, 
 /// Parse rate-limit information from an HTTP response's headers.
 ///
 /// Shared by the models-endpoint and chat-completions probe responses so
-/// `/limits` and the health poller surface the same header names.
-fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> RateLimitInfo {
+/// `/limits` and the health poller surface the same header names. Groq's
+/// `x-ratelimit-limit-requests` is a daily count (`RPD`), not RPM, so that
+/// upstream maps the request bucket into the daily fields.
+fn parse_rate_limit_headers(
+    upstream_id: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> RateLimitInfo {
     let parse_u32 = |name: &str| -> Option<u32> {
         headers
             .get(name)
@@ -2697,20 +2729,120 @@ fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> RateLimitIn
         headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok())
+            .and_then(crate::time_extract::extract_retry_after_header)
+    };
+
+    let request_limit = parse_u32("x-ratelimit-limit-requests");
+    let request_remaining = parse_u32("x-ratelimit-remaining-requests");
+    let (rpm_limit, rpm_remaining, rpd_limit, rpd_remaining) = if upstream_id == "groq" {
+        (
+            None,
+            None,
+            parse_u32("x-ratelimit-limit-requests-day").or(request_limit),
+            parse_u32("x-ratelimit-remaining-requests-day").or(request_remaining),
+        )
+    } else {
+        (
+            request_limit,
+            request_remaining,
+            parse_u32("x-ratelimit-limit-requests-day"),
+            parse_u32("x-ratelimit-remaining-requests-day"),
+        )
     };
 
     RateLimitInfo {
-        rpm_limit: parse_u32("x-ratelimit-limit-requests"),
-        rpm_remaining: parse_u32("x-ratelimit-remaining-requests"),
-        rpd_limit: parse_u32("x-ratelimit-limit-requests-day"),
-        rpd_remaining: parse_u32("x-ratelimit-remaining-requests-day"),
+        rpm_limit,
+        rpm_remaining,
+        rpd_limit,
+        rpd_remaining,
         tpm_limit: parse_u32("x-ratelimit-limit-tokens"),
         tpm_remaining: parse_u32("x-ratelimit-remaining-tokens"),
         retry_after: parse_retry(),
         headers_found: headers
             .keys()
             .any(|k| k.as_str().to_lowercase().contains("ratelimit")),
+    }
+}
+
+/// Build the short-timeout blocking client used by key probes.
+fn probe_http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
+
+/// GET OpenRouter's key endpoint, which returns both auth validity and the
+/// free-model daily request quota without spending an inference request.
+fn fetch_openrouter_key(key: &str) -> Result<(u16, String), String> {
+    let client = probe_http_client()?;
+    let base = free_upstream_base_url_override("openrouter")
+        .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
+    let url = format!("{}/key", base.trim_end_matches('/'));
+    let response = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", key))
+        .send()
+        .map_err(|e| format!("Connection failed: {}", e))?;
+    let status = response.status().as_u16();
+    let body = response
+        .text()
+        .map_err(|e| format!("Failed to read key response (HTTP {}): {}", status, e))?;
+    Ok((status, body))
+}
+
+fn json_u32_maybe_string(value: &serde_json::Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+}
+
+/// Parse `data.free_model_daily_requests` from OpenRouter's `/api/v1/key`.
+/// The quota values are documented as numbers but may arrive as numeric
+/// strings; accept both. Sets `headers_found` when quota data is present so
+/// `/limits` renders the daily row instead of the no-data fallback.
+fn parse_openrouter_key_limits(body: &str) -> RateLimitInfo {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return RateLimitInfo::default();
+    };
+    let Some(daily) = json
+        .get("data")
+        .and_then(|data| data.get("free_model_daily_requests"))
+    else {
+        return RateLimitInfo::default();
+    };
+    if daily.is_null() {
+        return RateLimitInfo::default();
+    }
+    let limit = daily.get("limit").and_then(json_u32_maybe_string);
+    let remaining = daily
+        .get("remaining")
+        .and_then(json_u32_maybe_string)
+        .or_else(|| {
+            let used = daily.get("used").and_then(json_u32_maybe_string)?;
+            limit.map(|limit| limit.saturating_sub(used))
+        });
+    if limit.is_none() && remaining.is_none() {
+        return RateLimitInfo::default();
+    }
+    RateLimitInfo {
+        rpd_limit: limit,
+        rpd_remaining: remaining,
+        headers_found: true,
+        ..Default::default()
+    }
+}
+
+fn classify_openrouter_key_probe(status: u16) -> UpstreamKeyProbe {
+    if (200..300).contains(&status) {
+        UpstreamKeyProbe::Valid
+    } else if status == 401 || status == 403 {
+        UpstreamKeyProbe::Invalid(format!("Invalid API key (HTTP {})", status))
+    } else if status == 429 {
+        UpstreamKeyProbe::Transient("Rate limited — try again later".to_string())
+    } else {
+        UpstreamKeyProbe::Transient(format!("HTTP {} — unexpected response", status))
     }
 }
 
@@ -2730,10 +2862,7 @@ fn models_endpoint_validates_auth(upstream_id: &str) -> bool {
     // so the models response alone proves key validity — no chat probe needed.
     // (Conversely, forcing a chat probe would flag keys as unhealthy during
     // Cline's upstream chat outages even though the key itself is fine.)
-    !matches!(
-        upstream_id,
-        "nvidia" | "openrouter" | "cloudflare" | "poolside"
-    )
+    !matches!(upstream_id, "nvidia" | "openrouter" | "cloudflare")
 }
 
 /// Classify a models-endpoint HTTP status into a probe verdict.
@@ -2800,11 +2929,11 @@ fn split_cloudflare_key(key: &str) -> Result<(&str, &str), String> {
 /// confirm auth-lax upstream keys.
 ///
 /// Prefers the upstream's first catalog fallback model when one exists —
-/// fallbacks are the always-warm small models (e.g. nvidia's 8B). The free
-/// tier's 70B workers are frequently capacity-starved ("ResourceExhausted"
-/// 503s or 30s+ responses well past the 5s probe timeout), which marks
-/// VALID keys unhealthy. Probing the fallback answers in <1s and proves the
-/// key just as well. Upstreams without a fallback probe their default model.
+/// fallbacks are the always-warm small models. NVIDIA's primary workers are
+/// frequently capacity-starved ("ResourceExhausted" 503s or 30s+ responses
+/// well past the 5s probe timeout), which marks VALID keys unhealthy. Probing
+/// the fallback answers in <1s and proves the key just as well. Upstreams
+/// without a fallback probe their default model.
 /// Dev-only base-URL override for a free upstream.
 ///
 /// Reads `CLAWDE_FREE_BASE_URL_<UPSTREAM_ID>` (upper-cased, `-` -> `_`),
@@ -2855,11 +2984,13 @@ pub fn free_upstream_base_url_override(upstream_id: &str) -> Option<String> {
 fn chat_probe_for(upstream_id: &str) -> Option<(String, &'static str)> {
     let (base_url, default_model) = match upstream_id {
         "nvidia" => ("https://integrate.api.nvidia.com/v1", "openai/gpt-oss-120b"),
-        "openrouter" => ("https://openrouter.ai/api/v1", "openrouter/free"),
-        "poolside" => ("https://inference.poolside.ai/v1", "poolside/laguna-s-2.1"),
+        // Groq reaches this only from `/limits` (models endpoint validates
+        // auth, so the health poller keeps using its models GET).
+        "groq" => ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
         // Only the auth-lax upstreams reach this probe — every caller gates
         // on `!models_endpoint_validates_auth`. cloudflare is handled by its
-        // own account-scoped chat probe in `probe_upstream_key`, never here.
+        // own account-scoped chat probe, and openrouter by its `/key`
+        // endpoint, so neither reaches here.
         _ => return None,
     };
     let model = catalog_entry(upstream_id)
@@ -2994,14 +3125,16 @@ pub fn probe_upstream_key(upstream_id: &str, key: &str) -> UpstreamKeyProbe {
         return classify_chat_probe(status, &body, "API token");
     }
 
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-    {
+    if upstream_id == "openrouter" {
+        return match fetch_openrouter_key(key) {
+            Ok((status, _body)) => classify_openrouter_key_probe(status),
+            Err(error) => UpstreamKeyProbe::Transient(error),
+        };
+    }
+
+    let client = match probe_http_client() {
         Ok(client) => client,
-        Err(error) => {
-            return UpstreamKeyProbe::Transient(format!("Failed to create HTTP client: {}", error))
-        }
+        Err(error) => return UpstreamKeyProbe::Transient(error),
     };
 
     // Auth-lax upstreams (`models_endpoint_validates_auth` false; cloudflare
@@ -3030,7 +3163,6 @@ pub fn probe_upstream_key(upstream_id: &str, key: &str) -> UpstreamKeyProbe {
         "zai" => "https://open.bigmodel.cn/api/paas/v4/models",
         "cline" => "https://api.cline.bot/api/v1/ai/cline/recommended-models",
         "github-copilot" => "https://api.githubcopilot.com/models",
-        "poolside" => "https://inference.poolside.ai/v1/models",
         _ => {
             return UpstreamKeyProbe::Transient(format!(
                 "No validation endpoint for '{}'",
@@ -3652,57 +3784,75 @@ mod cache_tests {
         );
     }
 
-    /// Poolside's models endpoint does not validate auth, so key probes must
-    /// fall through to the chat-completions confirmation. Regression guard for
-    /// the probe path being wired up when poolside joined the catalog.
+    /// OpenRouter is auth-lax on /models, so its probe uses the key endpoint
+    /// instead of a chat completion: the chat confirm burned ~288 requests/day
+    /// against a 50/day free quota. The key endpoint validates auth and reports
+    /// `free_model_daily_requests` without spending inference capacity.
     #[test]
-    fn poolside_key_probe_reaches_chat_probe() {
-        // Poolside is auth-lax: its /models endpoint returns 200 for garbage
-        // keys, so the probe must use the chat confirmation path.
-        assert!(!models_endpoint_validates_auth("poolside"));
-
-        // chat_probe_for must know poolside's endpoint + probe model.
-        let (base, model) = chat_probe_for("poolside").expect("poolside chat probe");
-        assert_eq!(base, "https://inference.poolside.ai/v1");
-        assert_eq!(model, "poolside/laguna-s-2.1");
-
-        // A too-short key short-circuits before any network I/O, which proves
-        // poolside is not rejected by the "no validation endpoint" arm: it
-        // returns through the chat confirm, before the models-GET block that
-        // arm lives in.
-        let short = probe_upstream_key("poolside", "short");
+    fn openrouter_key_probe_uses_key_endpoint_and_quota_parser() {
+        assert!(!models_endpoint_validates_auth("openrouter"));
+        assert!(
+            chat_probe_for("openrouter").is_none(),
+            "openrouter must not fall through to the chat confirm"
+        );
+        let short = probe_upstream_key("openrouter", "short");
         assert_eq!(
             short,
             UpstreamKeyProbe::Invalid("Key too short (min 8 characters)".to_string())
         );
+        assert_eq!(classify_openrouter_key_probe(200), UpstreamKeyProbe::Valid);
+        assert!(matches!(
+            classify_openrouter_key_probe(401),
+            UpstreamKeyProbe::Invalid(message) if message.contains("401")
+        ));
+        assert!(matches!(
+            classify_openrouter_key_probe(503),
+            UpstreamKeyProbe::Transient(_)
+        ));
+
+        let numeric = parse_openrouter_key_limits(
+            r#"{"data":{"free_model_daily_requests":{"used":3,"limit":50,"remaining":47}}}"#,
+        );
+        assert_eq!(numeric.rpd_limit, Some(50));
+        assert_eq!(numeric.rpd_remaining, Some(47));
+        assert!(numeric.headers_found);
+
+        let strings = parse_openrouter_key_limits(
+            r#"{"data":{"free_model_daily_requests":{"used":"50","limit":"50"}}}"#,
+        );
+        assert_eq!(strings.rpd_limit, Some(50));
+        assert_eq!(strings.rpd_remaining, Some(0));
+        assert!(strings.headers_found);
+
+        let absent = parse_openrouter_key_limits(r#"{"data":{"label":"key"}}"#);
+        assert_eq!(absent.rpd_limit, None);
+        assert!(!absent.headers_found);
 
         // Removed upstreams no longer have probe endpoints.
         assert_eq!(chat_probe_for("huggingface"), None);
         assert_eq!(chat_probe_for("cohere"), None);
+        assert_eq!(chat_probe_for("poolside"), None);
     }
 
     /// `probe_upstream_key` skips the models GET for every auth-lax upstream and
-    /// takes the whole verdict from the chat confirm, so each of those ids must
-    /// have a `chat_probe_for` entry. Without one, a *valid* key would be
-    /// reported as `Transient("No chat probe for '<id>'")` instead of being
-    /// validated — a silent downgrade to "unproven", not a loud failure.
-    ///
-    /// cloudflare is the exception and is not listed: it returns through its own
-    /// account-scoped chat probe before the models-GET block is reached.
+    /// takes the whole verdict from a chat confirm — except OpenRouter, which
+    /// uses its key endpoint, and Cloudflare, which uses its account-scoped
+    /// chat probe. Both return before the models-GET block is reached; NVIDIA
+    /// is the only auth-lax id that reaches the chat confirm here.
     #[test]
     fn auth_lax_probe_shortcut_has_a_chat_confirm_for_every_id() {
-        for id in ["nvidia", "poolside", "openrouter"] {
-            assert!(
-                !models_endpoint_validates_auth(id),
-                "{id} is expected to be auth-lax"
-            );
-            assert!(
-                chat_probe_for(id).is_some(),
-                "{id} skips its models GET, so it needs a chat confirm"
-            );
-        }
-        // cloudflare is auth-lax too, but never reaches the skip.
+        let id = "nvidia";
+        assert!(
+            !models_endpoint_validates_auth(id),
+            "{id} is expected to be auth-lax"
+        );
+        assert!(
+            chat_probe_for(id).is_some(),
+            "{id} skips its models GET, so it needs a chat confirm"
+        );
+        // cloudflare and openrouter are auth-lax too, but never reach the skip.
         assert!(!models_endpoint_validates_auth("cloudflare"));
+        assert!(!models_endpoint_validates_auth("openrouter"));
     }
 }
 

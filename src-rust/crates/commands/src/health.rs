@@ -16,9 +16,10 @@ impl SlashCommand for HealthCommand {
     fn help(&self) -> &str {
         "Usage: /health [<upstream> | audit]\n\
          Runs a live probe (GET /v1/models, 5s timeout; a 1-token\n\
-         chat/completions confirmation for upstreams whose models endpoint\n\
-         doesn't check auth — nvidia, openrouter, cloudflare,\n\
-         poolside) against every stored key for each configured free-mode\n\
+         chat/completions confirmation for auth-lax upstreams — nvidia,\n\
+         cloudflare — and GET /api/v1/key for OpenRouter, which validates\n\
+         auth without spending a daily request) against every stored key\n\
+         for each configured free-mode\n\
          upstream and reports per-key results. Keys that fail authentication\n\
          are marked exhausted in the running key rings (visible in the\n\
          footer and /ctx-viz).\n\n\

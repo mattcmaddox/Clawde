@@ -142,7 +142,7 @@ fn resolve_image(config: &VerifyConfig, working_dir: &Path) -> Result<String, St
                  variable to the image to verify in, or set \\\"verify\\\": {{\\\"sandbox\\\": \
                  \\\"direct\\\"}} in settings.json."
                     .to_string(),
-            )
+            );
         }
     })
 }

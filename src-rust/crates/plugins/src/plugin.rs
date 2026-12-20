@@ -64,8 +64,21 @@ pub struct LoadedPlugin {
     pub skills_path: Option<PathBuf>,
     /// Path to the `output-styles/` subdirectory, if present.
     pub output_styles_path: Option<PathBuf>,
+    /// Extra agent files/directories declared in the manifest, resolved against the plugin root.
+    pub agent_extra_paths: Vec<PathBuf>,
+    /// Extra skill files/directories declared in the manifest, resolved against the plugin root.
+    pub skill_extra_paths: Vec<PathBuf>,
+    /// Extra output-style files/directories declared in the manifest, resolved against the plugin root.
+    pub output_style_extra_paths: Vec<PathBuf>,
     /// Parsed hooks configuration (from `hooks/hooks.json` or inline manifest field).
     pub hooks_config: Option<PluginHooksConfig>,
+}
+
+/// A path contributed by a plugin, paired with the plugin that declared it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAssetPath {
+    pub path: PathBuf,
+    pub plugin_name: String,
 }
 
 // ---------------------------------------------------------------------------

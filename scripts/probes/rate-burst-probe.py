@@ -5,7 +5,7 @@ model or shared?
 Why this exists. The sequential `limit-scope-probe.py` CANNOT test an RPM
 limit: it waits for each full round-trip before sending the next, so its own
 request rate stays under the limit it is trying to find. Measured against
-NVIDIA's `gpt-oss-20b`, 200 sequential requests produced no 429 - which says
+NVIDIA's `nvidia/nemotron-3.5-lightning-30b-a3b`, 200 sequential requests produced no 429 - which says
 nothing about a 40 RPM cap, because 200 requests spread over 200 seconds is
 6 requests per minute.
 

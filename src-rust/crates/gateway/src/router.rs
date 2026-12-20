@@ -1316,6 +1316,55 @@ async fn provider_call_with_timeout<T>(
     }
 }
 
+/// Whether `id` names a model the gateway can resolve, for `/v1/models` and
+/// `/v1/models/{id}`. This includes exact pinned free models and
+/// `provider/model` ids, not just the canonical provider entries.
+fn is_known_model_id(registry: &ProviderRegistry, id: &str) -> bool {
+    if matches!(id, "free" | "auto" | "free/auto") {
+        return true;
+    }
+    if clawde_api::FREE_CATALOG
+        .iter()
+        .any(|upstream| id == format!("free/{}", upstream.id))
+    {
+        return true;
+    }
+    if let Some((provider, model)) = id.split_once('/') {
+        if provider == "free" {
+            return !model.is_empty();
+        }
+        if clawde_api::FREE_CATALOG
+            .iter()
+            .any(|upstream| upstream.id == provider)
+        {
+            return !model.is_empty();
+        }
+        if !model.is_empty()
+            && registry
+                .get(&clawde_core::ProviderId::from(provider))
+                .is_some()
+        {
+            return true;
+        }
+    }
+    registry.get(&clawde_core::ProviderId::from(id)).is_some()
+}
+
+fn push_model_entry(data: &mut Vec<Value>, id: &str, owned_by: &str) {
+    if data
+        .iter()
+        .any(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+    {
+        return;
+    }
+    data.push(json!({
+        "id": id,
+        "object": "model",
+        "created": 0,
+        "owned_by": owned_by,
+    }));
+}
+
 /// `GET /v1/models` — synthetic free-catalog entries + registered providers.
 async fn list_models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let auth = match auth_key(&headers, &state.config) {
@@ -1329,20 +1378,10 @@ async fn list_models(State(state): State<GatewayState>, headers: HeaderMap) -> R
         if !auth.allows_model(&id) {
             continue;
         }
-        data.push(json!({
-            "id": id,
-            "object": "model",
-            "created": 0,
-            "owned_by": upstream.title,
-        }));
+        push_model_entry(&mut data, &id, upstream.title);
     }
     if auth.allows_model("free/auto") {
-        data.push(json!({
-            "id": "free/auto",
-            "object": "model",
-            "created": 0,
-            "owned_by": "clawde-free",
-        }));
+        push_model_entry(&mut data, "free/auto", "clawde-free");
     }
     for id in state.registry.provider_ids() {
         let id_text = id.to_string();
@@ -1350,12 +1389,47 @@ async fn list_models(State(state): State<GatewayState>, headers: HeaderMap) -> R
             continue;
         }
         if let Some(p) = state.registry.get(id) {
-            data.push(json!({
-                "id": id_text,
-                "object": "model",
-                "created": 0,
-                "owned_by": p.name(),
-            }));
+            push_model_entry(&mut data, &id_text, p.name());
+        }
+    }
+
+    // A scoped key with an exact-model allowlist (for example
+    // `free/groq/llama-3.3-70b-versatile` or `groq/llama-3.3-70b-versatile`)
+    // would otherwise see an empty list because canonical entries are wildcard
+    // prefixes. Include every allowed pinned model the gateway can resolve,
+    // plus the default pinned entry for wildcard patterns like `groq/*`.
+    if let Some(vk) = auth.virtual_key {
+        for pattern in &vk.allowed_models {
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                for upstream in clawde_api::FREE_CATALOG {
+                    let default_id = format!("{}/{}", upstream.id, upstream.default_model);
+                    if default_id.starts_with(prefix) && auth.allows_model(&default_id) {
+                        push_model_entry(&mut data, &default_id, upstream.title);
+                    }
+                    let free_default = format!("free/{}/{}", upstream.id, upstream.default_model);
+                    if free_default.starts_with(prefix) && auth.allows_model(&free_default) {
+                        push_model_entry(&mut data, &free_default, upstream.title);
+                    }
+                }
+            } else if !pattern.is_empty()
+                && auth.allows_model(pattern)
+                && is_known_model_id(&state.registry, pattern)
+            {
+                let owned_by = if pattern.starts_with("free/") {
+                    "clawde-free".to_string()
+                } else {
+                    pattern
+                        .split_once('/')
+                        .and_then(|(provider, _)| {
+                            state
+                                .registry
+                                .get(&clawde_core::ProviderId::from(provider))
+                                .map(|p| p.name().to_string())
+                        })
+                        .unwrap_or_else(|| "clawde".to_string())
+                };
+                push_model_entry(&mut data, pattern, &owned_by);
+            }
         }
     }
     axum::Json(json!({"object": "list", "data": data})).into_response()
@@ -1371,14 +1445,7 @@ async fn get_model(
         Ok(k) => k,
         Err(e) => return e.into_response(),
     };
-    let known = id == "free/auto"
-        || clawde_api::FREE_CATALOG
-            .iter()
-            .any(|u| id == format!("free/{}", u.id))
-        || state
-            .registry
-            .get(&clawde_core::ProviderId::from(id.as_str()))
-            .is_some();
+    let known = is_known_model_id(&state.registry, &id);
     if !known || !auth.allows_model(&id) {
         return GatewayError::model_not_found(format!("Model '{id}' not found")).into_response();
     }

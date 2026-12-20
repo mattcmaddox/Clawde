@@ -238,7 +238,7 @@ async fn chat_completion_falls_through_free_upstream_and_returns_openai_response
         result: ScriptedResult::Failure,
     });
     let second = Arc::new(ScriptedProvider {
-        id: ProviderId::new("poolside"),
+        id: ProviderId::new("openrouter"),
         calls: AtomicUsize::new(0),
         result: ScriptedResult::Success,
     });
@@ -246,7 +246,7 @@ async fn chat_completion_falls_through_free_upstream_and_returns_openai_response
     let free = FreeProvider::with_routing(
         vec![
             free_entry("groq", first.clone()),
-            free_entry("poolside", second.clone()),
+            free_entry("openrouter", second.clone()),
         ],
         RoutingConfig {
             strategy: RoutingStrategy::Sequential,
@@ -330,12 +330,12 @@ async fn chat_completion_returns_structured_429_when_chain_is_rate_limited() {
         result: ScriptedResult::RateLimited(Some(4)),
     });
     let second = Arc::new(ScriptedProvider {
-        id: ProviderId::new("poolside"),
+        id: ProviderId::new("openrouter"),
         calls: AtomicUsize::new(0),
         result: ScriptedResult::RateLimited(Some(9)),
     });
     let free = FreeProvider::with_routing(
-        vec![free_entry("groq", first), free_entry("poolside", second)],
+        vec![free_entry("groq", first), free_entry("openrouter", second)],
         RoutingConfig {
             strategy: RoutingStrategy::Sequential,
             fallback_retries: 0,
@@ -377,7 +377,7 @@ async fn chat_completion_returns_structured_429_when_chain_is_rate_limited() {
     assert_eq!(json["error"]["code"], "rate_limit_exceeded");
     assert_eq!(
         json["error"]["tried"],
-        serde_json::json!(["groq", "poolside"])
+        serde_json::json!(["groq", "openrouter"])
     );
     let suggested = json["error"]["suggested_model"]
         .as_str()
@@ -390,7 +390,10 @@ async fn chat_completion_returns_structured_429_when_chain_is_rate_limited() {
         message.contains("free-mode upstreams exhausted"),
         "got: {message}"
     );
-    assert!(message.contains("tried: groq, poolside"), "got: {message}");
+    assert!(
+        message.contains("tried: groq, openrouter"),
+        "got: {message}"
+    );
     assert!(message.contains("retry after 4s"), "got: {message}");
     assert!(
         message.contains("suggested model: free/groq/"),
@@ -406,12 +409,12 @@ async fn chat_completion_preserves_last_4xx_rejection_over_rate_limit() {
         result: ScriptedResult::InvalidRequest("unsupported parameter 'thinking'"),
     });
     let second = Arc::new(ScriptedProvider {
-        id: ProviderId::new("poolside"),
+        id: ProviderId::new("openrouter"),
         calls: AtomicUsize::new(0),
         result: ScriptedResult::RateLimited(Some(5)),
     });
     let free = FreeProvider::with_routing(
-        vec![free_entry("groq", first), free_entry("poolside", second)],
+        vec![free_entry("groq", first), free_entry("openrouter", second)],
         RoutingConfig {
             strategy: RoutingStrategy::Sequential,
             fallback_retries: 0,
@@ -449,7 +452,7 @@ async fn chat_completion_preserves_last_4xx_rejection_over_rate_limit() {
     assert_eq!(json["error"]["type"], "invalid_request_error");
     assert_eq!(
         json["error"]["tried"],
-        serde_json::json!(["groq", "poolside"])
+        serde_json::json!(["groq", "openrouter"])
     );
     assert!(json["error"]["suggested_model"].is_string());
     let message = json["error"]["message"]
@@ -459,5 +462,8 @@ async fn chat_completion_preserves_last_4xx_rejection_over_rate_limit() {
         message.contains("unsupported parameter 'thinking'"),
         "got: {message}"
     );
-    assert!(message.contains("tried: groq, poolside"), "got: {message}");
+    assert!(
+        message.contains("tried: groq, openrouter"),
+        "got: {message}"
+    );
 }

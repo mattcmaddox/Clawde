@@ -616,11 +616,6 @@ pub fn format_option_value(key: &str, value: &Value) -> String {
     }
 }
 
-/// Backward-compatible alias for the common-option display helper.
-pub fn common_option_label(key: &str, value: &Value) -> String {
-    format_option_value(key, value)
-}
-
 /// Compare two canonical JSON values by numeric value (so `1` and `1.0`
 /// match when a preset stores `1.0`).
 fn values_equal(a: &Value, b: &Value) -> bool {

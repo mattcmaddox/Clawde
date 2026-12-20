@@ -1,4 +1,4 @@
-// Account/auth commands: `/login`, `/logout`, `/accounts`, `/switch`, `/refresh`.
+// Account/auth commands: `/login`, `/logout`, `/accounts`, `/switch`.
 //
 // Extracted from lib.rs (issue #232). Behavior-preserving move.
 
@@ -7,7 +7,6 @@ use async_trait::async_trait;
 
 pub struct LoginCommand;
 pub struct LogoutCommand;
-pub struct RefreshCommand;
 
 // ---- /login --------------------------------------------------------------
 
@@ -356,30 +355,6 @@ impl SlashCommand for SwitchCommand {
             }
             Err(e) => CommandResult::Error(format!("{}", e)),
         }
-    }
-}
-
-// ---- /refresh ------------------------------------------------------------
-
-#[async_trait]
-impl SlashCommand for RefreshCommand {
-    fn name(&self) -> &str {
-        "refresh"
-    }
-    fn description(&self) -> &str {
-        "Clear saved provider auth and model caches"
-    }
-    fn help(&self) -> &str {
-        "Usage: /refresh\n\n\
-         Clears saved provider credentials, provider/model selection, and model caches, then rebuilds the live runtime state.\n\
-         After refreshing, run /connect to authenticate and choose a provider again."
-    }
-
-    async fn execute(&self, args: &str, _ctx: &mut CommandContext) -> CommandResult {
-        if !args.trim().is_empty() {
-            return CommandResult::Error("Usage: /refresh".to_string());
-        }
-        CommandResult::RefreshProviderState
     }
 }
 

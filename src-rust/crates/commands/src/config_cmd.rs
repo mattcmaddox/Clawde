@@ -355,7 +355,7 @@ impl SlashCommand for ConfigCommand {
             }
             "output-style" | "output_style" => {
                 let normalized = value.trim().to_lowercase();
-                let valid = available_output_style_names();
+                let valid = available_output_style_names_for(ctx.config.project_dir.as_deref());
                 if !valid.iter().any(|name| name == &normalized) {
                     return CommandResult::Error(format!(
                         "Unsupported output style '{}'. Use one of: {}",

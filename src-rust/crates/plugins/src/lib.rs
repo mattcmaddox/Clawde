@@ -23,7 +23,8 @@ pub use manifest::{
     PluginLspServer, PluginManifest, PluginMcpServer, UserConfigValueType,
 };
 pub use plugin::{
-    CommandRunAction, LoadedPlugin, PluginCommandDef, PluginError, PluginSource, ReloadDiff,
+    CommandRunAction, LoadedPlugin, PluginAssetPath, PluginCommandDef, PluginError, PluginSource,
+    ReloadDiff,
 };
 pub use registry::PluginRegistry;
 
@@ -75,33 +76,73 @@ use std::sync::OnceLock;
 // Global hook registry (set once at startup, read during tool execution)
 // ---------------------------------------------------------------------------
 
-static GLOBAL_HOOK_REGISTRY: OnceLock<HookRegistry> = OnceLock::new();
+static GLOBAL_HOOK_REGISTRY: OnceLock<std::sync::RwLock<Option<HookRegistry>>> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
-// Global plugin registry (set once at startup, read by commands / tools)
+// Global plugin registry (set at startup and on reload, read by commands / tools)
 // ---------------------------------------------------------------------------
 
-static GLOBAL_PLUGIN_REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
+static GLOBAL_PLUGIN_REGISTRY: OnceLock<std::sync::RwLock<Option<PluginRegistry>>> =
+    OnceLock::new();
 
 /// Store the fully-loaded `PluginRegistry` into a process-global static so
 /// that slash commands and tools can query it without carrying the registry
-/// through every call frame.
+/// through every call frame. A later call (plugin reload) replaces the value.
 pub fn set_global_registry(registry: PluginRegistry) {
-    // OnceLock::set fails silently if already initialised (e.g. during tests).
-    let _ = GLOBAL_PLUGIN_REGISTRY.set(registry);
+    let lock = GLOBAL_PLUGIN_REGISTRY.get_or_init(|| std::sync::RwLock::new(None));
+    match lock.write() {
+        Ok(mut slot) => *slot = Some(registry),
+        Err(poisoned) => *poisoned.into_inner() = Some(registry),
+    }
 }
 
-/// Access the global `PluginRegistry`, if it has been set.
-pub fn global_plugin_registry() -> Option<&'static PluginRegistry> {
-    GLOBAL_PLUGIN_REGISTRY.get()
+/// Access a snapshot of the global `PluginRegistry`, if it has been set.
+pub fn global_plugin_registry() -> Option<PluginRegistry> {
+    let lock = GLOBAL_PLUGIN_REGISTRY.get()?;
+    match lock.read() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Skill roots contributed by enabled plugins in the process-global registry.
+/// Empty when no registry is loaded.
+pub fn plugin_skill_roots() -> Vec<std::path::PathBuf> {
+    global_plugin_registry()
+        .map(|registry| registry.all_skill_paths())
+        .unwrap_or_default()
+}
+
+/// Output styles contributed by enabled plugins in the process-global registry.
+pub fn plugin_output_styles() -> Vec<clawde_core::output_styles::OutputStyleDef> {
+    let Some(registry) = global_plugin_registry() else {
+        return Vec::new();
+    };
+    let mut styles = Vec::new();
+    for asset in registry.all_output_style_assets() {
+        styles.extend(clawde_core::output_styles::load_output_styles_path(
+            &asset.path,
+        ));
+    }
+    styles
+}
+
+/// Replace the runtime output-style registry with the enabled plugins' styles.
+/// Called at startup and after a plugin reload.
+pub fn refresh_plugin_output_styles() {
+    clawde_core::output_styles::replace_runtime_styles(plugin_output_styles());
 }
 
 /// Store the hook registry built from loaded plugins into a process-global
 /// static so that `run_global_pre_tool_hook` / `run_global_post_tool_hook`
-/// can access it from anywhere without passing the registry around.
+/// can access it from anywhere without passing the registry around. A later
+/// call (plugin reload) replaces the value.
 pub fn set_global_hooks(registry: HookRegistry) {
-    // OnceLock::set fails silently if already initialised (e.g. during tests).
-    let _ = GLOBAL_HOOK_REGISTRY.set(registry);
+    let lock = GLOBAL_HOOK_REGISTRY.get_or_init(|| std::sync::RwLock::new(None));
+    match lock.write() {
+        Ok(mut slot) => *slot = Some(registry),
+        Err(poisoned) => *poisoned.into_inner() = Some(registry),
+    }
 }
 
 /// Run all `PreToolUse` hooks registered by plugins for the given tool.
@@ -112,15 +153,20 @@ pub fn run_global_pre_tool_hook(
     tool_name: &str,
     tool_input: &serde_json::Value,
 ) -> hooks::HookOutcome {
-    let registry = match GLOBAL_HOOK_REGISTRY.get() {
-        Some(r) => r,
-        None => return hooks::HookOutcome::Allow,
+    let Some(lock) = GLOBAL_HOOK_REGISTRY.get() else {
+        return hooks::HookOutcome::Allow;
+    };
+    let guard = match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(registry) = guard.as_ref() else {
+        return hooks::HookOutcome::Allow;
     };
 
     let event_key = HookEventKind::PreToolUse.to_string();
-    let hooks_for_event = match registry.get(&event_key) {
-        Some(h) => h,
-        None => return hooks::HookOutcome::Allow,
+    let Some(hooks_for_event) = registry.get(&event_key) else {
+        return hooks::HookOutcome::Allow;
     };
 
     let event_json = serde_json::json!({
@@ -154,15 +200,20 @@ pub fn run_global_post_tool_hook(
     tool_output: &str,
     is_error: bool,
 ) {
-    let registry = match GLOBAL_HOOK_REGISTRY.get() {
-        Some(r) => r,
-        None => return,
+    let Some(lock) = GLOBAL_HOOK_REGISTRY.get() else {
+        return;
+    };
+    let guard = match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(registry) = guard.as_ref() else {
+        return;
     };
 
     let event_key = HookEventKind::PostToolUse.to_string();
-    let hooks_for_event = match registry.get(&event_key) {
-        Some(h) => h,
-        None => return,
+    let Some(hooks_for_event) = registry.get(&event_key) else {
+        return;
     };
 
     let event_json = serde_json::json!({
@@ -691,6 +742,60 @@ mod tests {
         assert_eq!(manifest.name, "my-plugin");
         assert_eq!(manifest.mcp_servers.len(), 1);
         assert_eq!(manifest.mcp_servers[0].name, "my-server");
+    }
+
+    #[test]
+    fn manifest_extra_paths_resolve_relative_to_plugin_root() {
+        let tmp = TempDir::new().unwrap();
+        let plugin_dir = tmp.path().join("extra-paths-plugin");
+        std::fs::create_dir_all(plugin_dir.join("skills")).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("extra-skills")).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("extra-agents")).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("extra-styles")).unwrap();
+        write_manifest(
+            &plugin_dir,
+            &serde_json::json!({
+                "name": "extra-paths-plugin",
+                "agents": ["./extra-agents"],
+                "skills": ["./extra-skills"],
+                "output_styles": ["./extra-styles"]
+            }),
+        );
+        let loaded = crate::loader::try_load_from_path(&plugin_dir, PluginSource::Project)
+            .unwrap()
+            .expect("plugin loads");
+        assert_eq!(
+            loaded.agent_extra_paths,
+            vec![plugin_dir.join("extra-agents")]
+        );
+        assert_eq!(
+            loaded.skill_extra_paths,
+            vec![plugin_dir.join("extra-skills")]
+        );
+        assert_eq!(
+            loaded.output_style_extra_paths,
+            vec![plugin_dir.join("extra-styles")]
+        );
+
+        let mut registry = PluginRegistry::new();
+        registry.insert(loaded);
+        assert!(registry
+            .all_skill_paths()
+            .contains(&plugin_dir.join("skills")));
+        assert!(registry
+            .all_skill_paths()
+            .contains(&plugin_dir.join("extra-skills")));
+        assert!(registry
+            .all_agent_paths()
+            .contains(&plugin_dir.join("extra-agents")));
+        assert!(registry
+            .all_output_style_paths()
+            .contains(&plugin_dir.join("extra-styles")));
+        let skill_assets = registry.all_skill_assets();
+        assert!(skill_assets.iter().any(|asset| {
+            asset.path == plugin_dir.join("extra-skills")
+                && asset.plugin_name == "extra-paths-plugin"
+        }));
     }
 
     #[test]

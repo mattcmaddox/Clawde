@@ -102,6 +102,12 @@ const SPINNER_SNOWFLAKE: &[char] = &[
     '\u{2736}', '\u{273b}', '\u{2722}', '\u{00b7}',
 ];
 const CLAUDE_ORANGE: Color = crate::app::ACCENT_BUILD;
+/// Dark mode-tinted text colors for the BUILD/PLAN/IMAGE badge label. Each is
+/// a dark shade of its mode accent, so the label contrasts with the bright
+/// badge background without the harshness of pure black.
+const MODE_BADGE_TEXT_BUILD: Color = Color::Rgb(1, 58, 20);
+const MODE_BADGE_TEXT_PLAN: Color = Color::Rgb(0, 15, 55);
+const MODE_BADGE_TEXT_IMAGE: Color = Color::Rgb(0, 48, 56);
 const WELCOME_BOX_HEIGHT: u16 = 12;
 const STATUS_THINKING: &str = "thinking";
 const STATUS_THINKING_ELLIPSIS: &str = "thinking\u{2026}";
@@ -850,7 +856,6 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             Constraint::Length(status_height),
             Constraint::Length(prompt_height),
             Constraint::Length(cwd_row_height),
-            Constraint::Length(suggestions_height),
             Constraint::Length(1),
         ])
         .split(size);
@@ -913,10 +918,34 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             );
         }
     }
-    if suggestions_height > 0 {
-        render_prompt_suggestions(frame, app, chunks[5]);
+    render_footer(frame, app, chunks[5]);
+
+    // The memory-update banner owns the bottom rows of the message pane. Keep
+    // the suggestions popup above it so the banner never paints over the list.
+    let memory_notice_height = if app.memory_update_notification.visible {
+        app.memory_update_notification.height()
+    } else {
+        0
+    };
+    let suggestions_available = chunks[0]
+        .height
+        .saturating_sub(memory_notice_height.min(chunks[0].height));
+
+    // Slash/typeahead suggestions are an overlay anchored inside the message
+    // pane, just above the prompt chrome (and above the memory banner when it
+    // is visible). Keeping them out of the layout means the prompt, footer and
+    // scroll height stay fixed while the list grows and shrinks with each typed
+    // character, so the frame never jumps or flashes.
+    if suggestions_height > 0 && suggestions_available > 0 {
+        let popup_height = suggestions_height.min(suggestions_available);
+        let popup_area = Rect {
+            x: size.x,
+            y: chunks[0].y + suggestions_available - popup_height,
+            width: size.width,
+            height: popup_height,
+        };
+        render_prompt_suggestions(frame, app, popup_area);
     }
-    render_footer(frame, app, chunks[6]);
 
     // Free-model dropdown (Alt+J/K) — anchored just above the prompt input.
     if app.free_model_popup.visible {
@@ -1091,16 +1120,15 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         }
     }
 
-    // Memory update notification banner (bottom of message area)
+    // Memory update notification banner (bottom of the message pane, never
+    // over the prompt/status/footer chrome).
     if app.memory_update_notification.visible {
         let notif_h = app.memory_update_notification.height();
-        if size.height > notif_h + 4 {
-            // Place at the bottom of the screen, just above the prompt bar area
-            let notif_y = size.y + size.height.saturating_sub(notif_h + 4);
+        if notif_h > 0 && chunks[0].height >= notif_h && chunks[0].width > 0 {
             let notif_area = Rect {
-                x: size.x,
-                y: notif_y,
-                width: size.width,
+                x: chunks[0].x,
+                y: chunks[0].y + chunks[0].height - notif_h,
+                width: chunks[0].width,
                 height: notif_h,
             };
             render_memory_update_notification(
@@ -1357,6 +1385,7 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             app.free_model_defaults.clone(),
             free_health,
             free_cooldowns,
+            &app.messages,
             app.model_picker.task_sort,
             current_insp.as_ref(),
         );
@@ -3360,10 +3389,6 @@ fn render_input(
         // model name are themeable slots (hint / model_name), not hardcoded.
         let p = crate::theme_colors::current_palette();
         let dim = p.hint;
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(1), Constraint::Min(1)])
-            .split(status_area);
 
         let left_line = if app.has_credentials {
             let (mut provider, mut model_short) =
@@ -3402,11 +3427,16 @@ fn render_input(
             } else {
                 format!(" {} ", agent_mode.to_uppercase())
             };
+            let mode_text_color = match agent_mode {
+                "plan" => MODE_BADGE_TEXT_PLAN,
+                "image" => MODE_BADGE_TEXT_IMAGE,
+                _ => MODE_BADGE_TEXT_BUILD,
+            };
             let mut spans = vec![
                 Span::styled(
                     mode_label,
                     Style::default()
-                        .fg(Color::Black)
+                        .fg(mode_text_color)
                         .bg(pink)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -3555,7 +3585,7 @@ fn render_input(
             {
                 "Alt+J/K models"
             } else {
-                "? shortcuts · Ctrl+/ keys"
+                "? · Ctrl+/"
             };
 
             // Join badges with · separator, then append shortcut. Remember
@@ -3583,6 +3613,23 @@ fn render_input(
         } else {
             Line::from(Vec::<Span>::new())
         };
+
+        // Give the right hint only the width it needs (capped at half the
+        // row), so an empty hint lets the model/mode line use the full width
+        // instead of being clipped at the halfway mark.
+        let right_hint_width = spans_width(&right_hint.spans) as u16;
+        let right_col_width = if right_hint_width == 0 {
+            0
+        } else {
+            right_hint_width
+                .saturating_add(1)
+                .min(status_area.width / 2)
+                .min(status_area.width.saturating_sub(1))
+        };
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(1), Constraint::Length(right_col_width)])
+            .split(status_area);
 
         // Truncate the right hint to fit within the right column so a
         // right-aligned Paragraph never wraps/clips mid-content.
@@ -3632,10 +3679,12 @@ fn render_input(
         }
 
         frame.render_widget(Paragraph::new(vec![left_line]), left_padded);
-        frame.render_widget(
-            Paragraph::new(vec![right_hint]).alignment(Alignment::Right),
-            right_padded,
-        );
+        if !right_hint.spans.is_empty() && right_padded.width > 0 {
+            frame.render_widget(
+                Paragraph::new(vec![right_hint]).alignment(Alignment::Right),
+                right_padded,
+            );
+        }
     }
 
     render_prompt_input(
@@ -3674,11 +3723,14 @@ fn should_render_status_row(app: &App) -> bool {
     // Keep the row visible while any upstream is in empty-completion
     // cooldown (spec §6.3) so the user sees which upstreams are cooled down
     // for repeated empty completions.
-    let has_empty_cooldowns = app.provider_registry.as_ref().is_some_and(|reg| {
-        reg.empty_cooldown_summaries()
-            .iter()
-            .any(|(_, entries)| entries.iter().any(|(_, _, retry)| retry.is_some()))
-    });
+    // Empty-completion cooldowns only render for the free chain; don't reserve
+    // a blank status row for them under a different provider.
+    let has_empty_cooldowns = app.config.selected_provider_id() == "free"
+        && app.provider_registry.as_ref().is_some_and(|reg| {
+            reg.empty_cooldown_summaries()
+                .iter()
+                .any(|(_, entries)| entries.iter().any(|(_, _, retry)| retry.is_some()))
+        });
 
     // Note: a completed turn's "Worked for Xs" summary (`last_turn_elapsed`) is
     // intentionally NOT a reason to keep the status row on — it stays set until
@@ -3859,33 +3911,39 @@ fn render_status_row(frame: &mut Frame, app: &App, area: Rect) {
         // shows live activity (streaming, exhaustion, errors).
     }
 
-    // Append agent/task state badges (goal, fast mode, plan mode) to Row 1.
-    // These are persistent config indicators that describe how the agent
-    // behaves, not how the model is configured (those go in Row 2).
-    // Skip when the row is otherwise empty — the mode badge in Row 2
-    // already communicates the current mode, so a standalone "Plan"
-    // line with no context is noise.
+    // Append agent/task state badges (goal, fast mode) to Row 1. These are
+    // persistent config indicators that describe how the agent behaves, not
+    // how the model is configured (those go in Row 2).
+    //
     // Note: plan_mode is NOT shown here — the [PLAN] badge in Row 2
     // already communicates the mode, so a standalone "Plan" in the
     // transient status row is redundant noise.
-    if (app.active_goal_badge.is_some() || app.fast_mode) && !spans.is_empty() {
-        spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        if let Some(ref badge) = app.active_goal_badge {
-            spans.push(Span::styled(
-                format!("\u{1f3af} {}", badge),
-                Style::default().fg(Color::Rgb(120, 200, 120)),
-            ));
-        }
-        if app.fast_mode {
+    if app.active_goal_badge.is_some() || app.fast_mode {
+        let push_badge = |spans: &mut Vec<Span<'static>>, badge: Span<'static>| {
             if !spans.is_empty() {
                 spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
             }
-            spans.push(Span::styled(
-                "Fast",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            spans.push(badge);
+        };
+        if let Some(ref badge) = app.active_goal_badge {
+            push_badge(
+                &mut spans,
+                Span::styled(
+                    format!("\u{1f3af} {}", badge),
+                    Style::default().fg(Color::Rgb(120, 200, 120)),
+                ),
+            );
+        }
+        if app.fast_mode {
+            push_badge(
+                &mut spans,
+                Span::styled(
+                    "Fast",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            );
         }
     }
 
@@ -5018,6 +5076,20 @@ fn render_prompt_suggestions(frame: &mut Frame, app: &App, area: Rect) {
     let suggestions = &app.prompt_input.suggestions;
     if suggestions.is_empty() || area.height == 0 {
         return;
+    }
+
+    // The overlay sits on top of the message pane, so clear the cells first to
+    // keep transcript text from showing through the suggestions.
+    let panel_bg = crate::theme_colors::current_palette().panel_bg;
+    {
+        let buf = frame.buffer_mut();
+        for y in area.y..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width) {
+                let cell = &mut buf[(x, y)];
+                cell.set_symbol(" ");
+                cell.set_style(Style::default().bg(panel_bg));
+            }
+        }
     }
 
     let selected = app.prompt_input.suggestion_index.unwrap_or(0);
@@ -6585,6 +6657,136 @@ mod status_row_badge_tests {
             "'Fast' badge should appear in the status row when fast_mode=true. Output: {:?}",
             out
         );
+        assert!(
+            !out.contains("·  ·"),
+            "badges must not leave an empty separator slot: {out:?}"
+        );
+    }
+
+    #[test]
+    fn fast_badge_renders_when_it_is_the_only_status_content() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.fast_mode = true;
+        let out = render_screen(&app);
+        assert!(
+            out.contains("Fast"),
+            "a lone Fast badge must not hide on an empty status row: {out:?}"
+        );
+        assert!(
+            !out.contains("·  ·"),
+            "a lone Fast badge must not draw an empty prefix separator: {out:?}"
+        );
+    }
+
+    #[test]
+    fn memory_update_notice_sits_above_prompt_chrome() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.has_credentials = true;
+        app.messages
+            .push(clawde_core::types::Message::user("hello".to_string()));
+        app.memory_update_notification
+            .show("/tmp/project/AGENTS.md");
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render_app(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..80)
+                    .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+                    .collect()
+            })
+            .collect();
+        let notice_row = rows
+            .iter()
+            .position(|row| row.contains("Mnemosyne updated"))
+            .expect("memory notice must render");
+        let prompt_row = rows
+            .iter()
+            .position(|row| row.contains('\u{276f}'))
+            .expect("prompt pointer must render");
+        assert!(
+            notice_row < prompt_row,
+            "notice at row {notice_row} must stay above the prompt at row {prompt_row}"
+        );
+    }
+
+    #[test]
+    fn suggestions_popup_sits_above_the_memory_update_banner() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.has_credentials = true;
+        app.messages
+            .push(clawde_core::types::Message::user("hello".to_string()));
+        app.memory_update_notification
+            .show("/tmp/project/AGENTS.md");
+        app.prompt_input.text = "/co".to_string();
+        app.prompt_input.suggestions = vec![crate::prompt_input::TypeaheadSuggestion {
+            text: "/compact".to_string(),
+            description: "compact the conversation".to_string(),
+            source: crate::prompt_input::TypeaheadSource::SlashCommand,
+            arg_value: None,
+            faded: false,
+        }];
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render_app(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..80)
+                    .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+                    .collect()
+            })
+            .collect();
+        let suggestion_row = rows
+            .iter()
+            .position(|row| row.contains("/compact"))
+            .expect("suggestion must render");
+        let notice_row = rows
+            .iter()
+            .position(|row| row.contains("Mnemosyne updated"))
+            .expect("memory notice must render");
+        assert!(
+            suggestion_row < notice_row,
+            "suggestion at row {suggestion_row} must stay above the notice at row {notice_row}"
+        );
+    }
+
+    #[test]
+    fn mode_badge_label_uses_a_dark_tint_of_the_mode_accent() {
+        for (mode, expected_fg, expected_bg) in [
+            ("build", MODE_BADGE_TEXT_BUILD, crate::app::ACCENT_BUILD),
+            ("plan", MODE_BADGE_TEXT_PLAN, crate::app::ACCENT_PLAN),
+            ("image", MODE_BADGE_TEXT_IMAGE, crate::app::ACCENT_IMAGE),
+        ] {
+            let mut app = App::new(Config::default(), CostTracker::new());
+            app.has_credentials = true;
+            app.agent_mode = Some(mode.to_string());
+            app.accent_color = crate::app::accent_for_mode(Some(mode));
+
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| render_app(f, &app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let label = format!(" {} ", mode.to_uppercase());
+            let mut found = None;
+            'search: for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let mut text = String::new();
+                    for dx in 0..label.chars().count() as u16 {
+                        if let Some(cell) = buf.cell((x + dx, y)) {
+                            text.push_str(cell.symbol());
+                        }
+                    }
+                    if text == label {
+                        found = buf.cell((x, y)).cloned();
+                        break 'search;
+                    }
+                }
+            }
+            let cell = found.unwrap_or_else(|| panic!("mode badge for {mode} must render"));
+            assert_eq!(cell.fg, expected_fg, "{mode} badge text color");
+            assert_eq!(cell.bg, expected_bg, "{mode} badge background color");
+        }
     }
 
     #[test]

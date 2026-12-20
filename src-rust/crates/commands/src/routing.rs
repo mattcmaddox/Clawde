@@ -4,7 +4,7 @@
 // to try first (sequential, random, latency-based). The setting is persisted
 // in settings.json under `providers.free.options.routing.strategy` and the
 // CLI rebuilds the active provider on the strategy change, so it applies
-// immediately (no /refresh needed).
+// immediately.
 
 use async_trait::async_trait;
 
@@ -111,8 +111,7 @@ impl SlashCommand for RoutingCommand {
             let strategy = resolve_routing_strategy_name(&ctx.config);
             let mut msg = format!(
                 "Free-mode routing strategy: {}\n\n\
-                 Use /routing <auto|sequential|random|latency|task> to change.\n\
-                 Run /refresh to apply the change.",
+                 Use /routing <auto|sequential|random|latency|task> to change.",
                 strategy
             );
             // Auto and task_based both route by task, so both show the
@@ -246,7 +245,7 @@ async fn set_routing_strategy(ctx: &mut CommandContext, strategy: &str) -> Comma
         new_config,
         format!(
             "Routing strategy changed to '{}'.\n\
-             The active provider is rebuilt immediately — no /refresh needed.",
+             The active provider is rebuilt immediately.",
             display_name
         ),
     )
@@ -298,10 +297,10 @@ mod tests {
     #[tokio::test]
     async fn routing_auto_config_change_carries_strategy_for_refresh() {
         // /routing auto's ConfigChangeMessage is what the CLI applies to the
-        // in-memory config; /refresh then rebuilds the free provider from
-        // that config. This locks the contract: the returned config must
-        // carry providers.free.options.routing.strategy = "auto" so the
-        // switch takes effect in-session without a restart.
+        // in-memory config, then rebuilds the free provider from that config.
+        // This locks the contract: the returned config must carry
+        // providers.free.options.routing.strategy = "auto" so the switch
+        // takes effect in-session without a restart.
         let _home = crate::keys::tests::TestHome::new();
         let mut ctx = make_test_ctx();
         let result = RoutingCommand.execute("auto", &mut ctx).await;
@@ -320,7 +319,7 @@ mod tests {
                 assert_eq!(
                     strategy,
                     Some("auto"),
-                    "new config must carry the strategy for /refresh to apply it"
+                    "new config must carry the strategy so the CLI applies it"
                 );
             }
             other => panic!("expected ConfigChangeMessage, got {other:?}"),

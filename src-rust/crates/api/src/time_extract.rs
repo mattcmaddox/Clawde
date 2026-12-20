@@ -95,8 +95,78 @@ pub fn extract_retry_after_header(value: &str) -> Option<u64> {
         return Some(secs);
     }
 
+    // Go-style and composite duration strings (e.g. `2m59.56s`, `20h 54m`).
+    if let Some(secs) = parse_duration_secs(trimmed) {
+        return Some(secs);
+    }
+
     // Try HTTP-date format using the `time` crate's parsing (or manual).
     parse_http_date_duration(trimmed)
+}
+
+/// Parse a duration made of one or more number+unit parts into whole seconds.
+///
+/// Accepts Go `time.Duration.String()` output such as `2m59.56s` and
+/// space-separated values such as `20h 54m`. Units: hours, minutes, seconds
+/// and milliseconds (long or short spellings). Returns `None` when any part
+/// is not a recognised unit or when no part is present.
+pub fn parse_duration_secs(value: &str) -> Option<u64> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mut rest = lower.as_str();
+    let mut total = 0.0_f64;
+    let mut parts = 0_u32;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let digits_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if digits_end == 0 {
+            return None;
+        }
+        let number: f64 = rest[..digits_end].parse().ok()?;
+        if !number.is_finite() || number < 0.0 {
+            return None;
+        }
+        rest = rest[digits_end..].trim_start();
+        let unit_end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        if unit_end == 0 {
+            return None;
+        }
+        let multiplier = match &rest[..unit_end] {
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 0.001,
+            _ => return None,
+        };
+        total += number * multiplier;
+        parts += 1;
+        rest = &rest[unit_end..];
+        let next = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if next.is_empty() {
+            break;
+        }
+        if !next.starts_with(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+        rest = next;
+    }
+    if parts == 0 || !total.is_finite() {
+        return None;
+    }
+    Some(if total >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        total.round() as u64
+    })
 }
 
 /// Scan a human-readable error body for time-related patterns.
@@ -296,7 +366,9 @@ fn extract_reset_timestamp_from_str(lower: &str) -> Option<u64> {
                 return Some(Utc.from_utc_datetime(&naive).timestamp() as u64);
             }
             if let Ok(naive_date) = chrono::NaiveDate::parse_from_str(cleaned, "%Y-%m-%d") {
-                let naive = naive_date.and_hms_opt(0, 0, 0).unwrap();
+                let Some(naive) = naive_date.and_hms_opt(0, 0, 0) else {
+                    continue;
+                };
                 return Some(Utc.from_utc_datetime(&naive).timestamp() as u64);
             }
         }
@@ -322,46 +394,13 @@ fn parse_time_after_keyword(text: &str, keyword: &str) -> Option<u64> {
         // the actual number.
         let after = skip_filler_words(after);
 
-        // Extract the first number.
-        let num_end = after
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(after.len());
-        let num_str = &after[..num_end];
-        if num_str.is_empty() {
-            search_start = abs_pos + 1;
-            continue;
-        }
-        let num: u64 = match num_str.parse() {
-            Ok(n) if n > 0 => n,
+        let seconds = match parse_duration_secs(after) {
+            Some(secs) if secs > 0 => secs,
             _ => {
                 search_start = abs_pos + 1;
                 continue;
             }
         };
-        let after_num = after[num_end..].trim_start();
-
-        // Determine the unit (seconds, minutes, hours, or just "s", "m", "h").
-        let seconds = if after_num.starts_with("hour")
-            || after_num.starts_with("hours")
-            || after_num.starts_with('h') && !after_num.starts_with("http")
-        {
-            num.checked_mul(3600)?
-        } else if after_num.starts_with("minute")
-            || after_num.starts_with("minutes")
-            || after_num.starts_with('m')
-        {
-            num.checked_mul(60)?
-        } else if after_num.starts_with("second")
-            || after_num.starts_with("seconds")
-            || after_num.starts_with('s')
-        {
-            num
-        } else {
-            // No unit word found — assume seconds if the keyword was
-            // explicitly a retry keyword.
-            num
-        };
-
         return Some(seconds);
     }
 
@@ -411,6 +450,27 @@ mod tests {
         assert!(extract_retry_after_header("abc").is_none());
         assert!(extract_retry_after_header("").is_none());
         assert!(extract_retry_after_header(" ").is_none());
+    }
+
+    #[test]
+    fn header_composite_durations() {
+        assert_eq!(extract_retry_after_header("2m59.56s"), Some(180));
+        assert_eq!(extract_retry_after_header("1h30m"), Some(5_400));
+        assert_eq!(extract_retry_after_header("20h 54m"), Some(75_240));
+        assert_eq!(parse_duration_secs("500ms"), Some(1));
+        assert_eq!(parse_duration_secs("nonsense"), None);
+    }
+
+    #[test]
+    fn composite_body_durations() {
+        assert_eq!(
+            extract_cooldown_from_body("Try again in 20h 54m"),
+            Some(75_240)
+        );
+        assert_eq!(
+            extract_cooldown_from_body("Please retry after 2m59.56s"),
+            Some(180)
+        );
     }
 
     // ---- extract_cooldown_from_body ----

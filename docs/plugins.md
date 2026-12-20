@@ -171,9 +171,9 @@ marketplace_id = "you/my-plugin"
 | Field | Type | Description |
 |---|---|---|
 | `commands` | array of strings | Paths to extra slash command `.md` files or directories, relative to the plugin root. Supplements the `commands/` directory. |
-| `agents` | array of strings | Paths to extra agent `.md` files. Supplements the `agents/` directory. |
-| `skills` | array of strings | Paths to extra skill directories (each must contain a `SKILL.md`). Supplements the `skills/` directory. |
-| `output_styles` | array of strings | Paths to extra output style definitions. |
+| `agents` | array of strings | Paths to extra agent `.md` files or directories, relative to the plugin root. Supplements the `agents/` directory. Plugin agents appear in `/agents` with source `plugin: <name>`. |
+| `skills` | array of strings | Paths to extra skill `.md` files or directories (a directory may contain `SKILL.md` subfolders). Supplements the `skills/` directory. |
+| `output_styles` | array of strings | Paths to extra output style `.md` / `.json` files or directories. Supplements the `output-styles/` directory; loaded at startup and after `/plugin reload`. |
 
 ### mcp_servers
 

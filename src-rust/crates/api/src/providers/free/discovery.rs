@@ -100,9 +100,6 @@ pub fn discovery_for(upstream_id: &str) -> FreeModelDiscovery {
         // account-scoped models/search API instead — it reflects per-account
         // availability and sees new models without a models.dev refresh.
         "cloudflare" => FreeModelDiscovery::CloudflareModels,
-        "poolside" => FreeModelDiscovery::OpenAiModelList {
-            base_url: "https://inference.poolside.ai/v1",
-        },
         // github-copilot intentionally stays on the catch-all None here: the
         // CopilotProvider fetches its own /models list internally (with a
         // hardcoded fallback), so it needs no separate discovery probe.
@@ -112,8 +109,8 @@ pub fn discovery_for(upstream_id: &str) -> FreeModelDiscovery {
 
 /// Per-upstream cache for live free-model discovery results (full lists).
 /// Populated on the first build and reused by runtime rebuilds so
-/// `refresh_free_provider` (triggered by /keys, /logout, /refresh, the
-/// free-mode dialog, and the /ollama toggle) never blocks the UI thread on
+/// `refresh_free_provider` (triggered by /keys, /logout, the free-mode dialog,
+/// and the /ollama toggle) never blocks the UI thread on
 /// repeated network fetches. Free-model lists are slow-moving within a
 /// session, mirroring the `AUTO_DETECTED_DEFAULTS` models.dev cache.
 static LIVE_DISCOVERY_CACHE: OnceLock<Mutex<HashMap<String, Option<Vec<String>>>>> =
@@ -885,11 +882,6 @@ const KNOWN_FREE_MODELS: &[(&str, &[&str])] = &[
     ("groq", &["openai/gpt-oss-120b", "llama-3.3-70b-versatile"]),
     ("cerebras", &["gpt-oss-120b"]),
     ("cloudflare", &[super::catalog::CLOUDFLARE_PROBE_MODEL]),
-    // Poolside: free-in-Preview, flagship coding model is laguna-s-2.1.
-    (
-        "poolside",
-        &["poolside/laguna-s-2.1", "poolside/laguna-xs-2.1"],
-    ),
     // Z.AI's docs mark GLM-4.7-Flash / GLM-4.5-Flash free
     // (GLM-4.7 itself is paid); models.dev agrees but the catalog fallback
     // must never land on the paid variant.
@@ -1012,8 +1004,8 @@ fn select_available_models_from(
     // Then the REST of the curated allowlist (the single selector only ever
     // returns the first match). These are the provider's own free-tier
     // designations, so they are authoritative even when models.dev has no
-    // entry for the upstream (e.g. poolside — its laguna-xs-2.1 sibling
-    // would otherwise never surface in the Alt+J/K popup).
+    // entry for the upstream (e.g. zai — its sibling free models would
+    // otherwise never surface in the Alt+J/K popup).
     if let Some((_, known)) = KNOWN_FREE_MODELS
         .iter()
         .find(|(id, _)| *id == upstream_id)

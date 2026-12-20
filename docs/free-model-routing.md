@@ -11,7 +11,7 @@ the header/quota plumbing that feeds both.
 ## 1. Executive summary
 
 `free/auto` routes each request through an ordered chain of free-tier
-upstreams (9 in `FREE_CATALOG`). The chain is **error-driven and reactive**:
+upstreams (8 in `FREE_CATALOG`). The chain is **error-driven and reactive**:
 on every fallbackable error (429 quota/rate, 401/403 auth, 5xx, timeout, empty
 completion, concurrency) the *same request is re-dispatched verbatim* to the
 next plan row (`crates/api/src/providers/free/impls.rs:1034-1076`). Within an
@@ -230,9 +230,10 @@ explicitly punt on it.
 ### F1. Dispatch-time quota awareness is intentionally bounded (RESOLVED)
 The chain now consults fresh server observations before dispatch and keeps
 local sliding-window estimates for the small set of explicit catalog limits:
-Groq 1K requests/day and Poolside 200 requests/hour. Cerebras left the
-catalog on 2026-12-15, and its stale local quota declaration was removed on
-2026-12-18.
+Groq reports 100 requests/day per model as of 2026-12-18, so its local quota
+uses that conservative daily request window. Cerebras left the catalog on
+2026-12-15 and Poolside was removed on 2026-12-18 (hosted inference shut down
+2026-10-31); both stale local quota declarations were removed.
 Providers with ranges, model-specific limits, or non-token units such as
 Cloudflare neurons/day remain neutral until authoritative response metadata is
 available. The estimate is a soft ordering signal, not a hard eligibility gate,
@@ -530,7 +531,7 @@ All inconclusive for a stated reason, not a guess:
 | NVIDIA | Catalog default is EOL (below). With a live model (`openai/gpt-oss-20b`) the drain completed 150 requests without a single 429, so the free-tier ceiling is above that. |
 | Cloudflare | No 429 after 400 requests on `@cf/meta/llama-3.2-3b-instruct`, nor after 150 on the catalog probe model `@cf/qwen/qwen3-30b-a3b-fp8`. The documented 300 RPM text-generation ceiling was not reached. |
 | Cline | HTTP 402 `insufficient_credits`, balance `-$0.00`. |
-| Google, OpenRouter, Cerebras, Poolside | Fewer than 2 stored keys, so there is nothing to compare. |
+| Google, OpenRouter, Cerebras | Fewer than 2 stored keys, so there is nothing to compare. |
 
 The probe reports INCONCLUSIVE rather than a verdict whenever the key was never
 actually seen to return 429, or when the comparison model turned out to be
@@ -691,7 +692,6 @@ upstream using the real key, base url and headers, and reports the status. A
 
 | upstream | status | verdict |
 | --- | --- | --- |
-| poolside | 200 | OK |
 | nvidia | 200 | OK — the `nemotron-3.5-lightning` fix works |
 | cerebras | 402 | **NO-CREDITS** — see below |
 | google | 200 | OK |
@@ -702,7 +702,8 @@ upstream using the real key, base url and headers, and reports the status. A
 | cloudflare | 200 | OK |
 | openrouter | — | no key configured, not checked |
 
-**9/11 healthy.** Both catalog fixes made earlier are confirmed end to end.
+**7/9 healthy; 1 no-credits; 1 unchecked.** Poolside left the catalog on
+2026-12-18 (hosted inference shut down 2026-10-31), so its row was removed.
 
 ### Cerebras is not a free tier
 

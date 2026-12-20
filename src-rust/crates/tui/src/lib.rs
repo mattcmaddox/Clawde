@@ -1419,6 +1419,38 @@ mod tests {
     }
 
     #[test]
+    fn slash_suggestion_overlay_keeps_prompt_and_scroll_geometry_fixed() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = make_app();
+        for i in 0..20 {
+            app.push_message(clawde_core::types::Message::user(format!("message {i}")));
+        }
+        terminal
+            .draw(|frame| crate::render::render_app(frame, &app))
+            .unwrap();
+        let prompt_before = app.last_input_area.get();
+        let max_scroll_before = app.last_max_scroll.get();
+
+        for ch in ['/', 'h', 'e'] {
+            app.handle_key_event(key(KeyCode::Char(ch)));
+            terminal
+                .draw(|frame| crate::render::render_app(frame, &app))
+                .unwrap();
+            assert_eq!(
+                app.last_input_area.get(),
+                prompt_before,
+                "prompt geometry moved after typing {ch:?}"
+            );
+            assert_eq!(
+                app.last_max_scroll.get(),
+                max_scroll_before,
+                "transcript scroll height moved after typing {ch:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_render_app_keeps_footer_visible_with_slash_suggestions() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2637,6 +2669,9 @@ mod tests {
             .status_message
             .as_deref()
             .is_some_and(|message| message.starts_with("Mnemosyne updated: ")));
+        // The update toast is a one-row banner, not a modal: it must not block
+        // prompt submission or mouse input while it is visible.
+        assert!(!app.any_modal_open());
     }
 
     #[test]

@@ -38,16 +38,18 @@ import urllib.request
 # (model used to exhaust, different model used to test per-model scoping)
 MODELS = {
     "groq": ("openai/gpt-oss-120b", "openai/gpt-oss-20b"),
-    # Both verified live 2026-09-27. NOTE the catalog default gpt-oss-120b is
-    # EOL (HTTP 410 since 2026-09-03), so it cannot be used to probe.
-    "nvidia": ("openai/gpt-oss-20b", "nvidia/nemotron-3.5-lightning-30b-a3b"),  # no ratelimit headers at all
+    # Catalog primary and its same-key fallback, updated 2026-12-18. The old
+    # openai/gpt-oss-120b is EOL (HTTP 410 since 2026-09-03).
+    "nvidia": (
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+    ),  # no ratelimit headers at all
     "cline": ("moonshotai/kimi-k3", "spacexai/grok-4.7"),
     # CLOUDFLARE_PROBE_MODEL from catalog.rs — the model clawde actually probes.
     "cloudflare": (
-        "@cf/qwen/qwen3-30b-a3b-fp8",
+        "@cf/google/gemma-4-26b-a4b-it",
         "@cf/openai/gpt-oss-120b",
     ),
-    "cerebras": ("llama3.1-8b", "llama-3.3-70b"),
     "openrouter": ("meta-llama/llama-3.3-70b-instruct:free", "qwen/qwen-3-8b:free"),
 }
 

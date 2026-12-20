@@ -53,16 +53,6 @@ const RETRY_PROGRESS_TICK: std::time::Duration = std::time::Duration::from_secs(
 /// this feature targets.
 const BUFFER_CAP_SECS: u64 = 25;
 
-/// Appended as a user turn when a mid-stream interruption must be *continued*
-/// rather than replayed. Deliberately a user instruction, not an assistant
-/// prefill: newer Anthropic models reject a trailing assistant message ("the
-/// conversation must end with a user message"), and prefill-based continuation
-/// broke mid-stream fallback for those targets (litellm#27967). A user turn
-/// also ends the request, which every provider accepts.
-const CONTINUATION_INSTRUCTION: &str =
-    "Your previous response was interrupted mid-stream. Continue from exactly \
-     where it left off and do not repeat or restate what you already wrote.";
-
 /// Cap on continuation rewrites per turn. Each round appends the newly
 /// committed text as an assistant turn plus the continuation instruction, so an
 /// upstream that keeps failing cannot grow the conversation without bound.
@@ -547,9 +537,9 @@ impl FreeProvider {
                     "openrouter/free".to_string()
                 } else if !pinned.contains('/') {
                     // Aggregator upstreams expose vendor-prefixed wire ids
-                    // (poolside wants `poolside/laguna-s-2.1`, cline wants
-                    // `deepseek/deepseek-v4-flash`, groq wants
-                    // `openai/gpt-oss-120b`). A pin written as
+                    // (cline wants `deepseek/deepseek-v4-flash`, groq wants
+                    // `openai/gpt-oss-120b`, nvidia wants
+                    // `nvidia/nemotron-...`). A pin written as
                     // `<upstream>/<bare-model>` stripped to the bare tail
                     // here and 404'd on the wire (`Model not found: unknown`)
                     // even though the key was fine. Re-attach the canonical
@@ -2461,7 +2451,7 @@ struct RetryingFreeStream {
     /// Structured exhaustion details accumulated across this walk.
     exhaustion: ExhaustionTracker,
     /// How many times the request has been rewritten to continue an interrupted
-    /// response (see [`CONTINUATION_INSTRUCTION`]). Bounds the continuation
+    /// response (see `crate::STREAM_CONTINUATION_INSTRUCTION`). Bounds the continuation
     /// loop so a repeatedly-failing upstream cannot append turns forever.
     continuation_rounds: u32,
     /// Index of an in-flight (started, not yet stopped) tool content block
@@ -2705,8 +2695,8 @@ impl RetryingFreeStream {
         crate::sampling::apply_default_sampling(&mut req);
         // Same per-entry shaping as every other dispatch site: clamp the
         // raw (unclamped) stored request to the hedge target's cap first so
-        // a large user max_tokens can't let a capped upstream (e.g. poolside's
-        // 8K) run thinking up to the full budget on a hedged request.
+        // a large user max_tokens can't let a capped upstream (e.g. nvidia's
+        // or zai's 8K cap) run thinking up to the full budget on a hedged request.
         clamp_max_tokens_for(&mut req, &self.chain[hedge_idx]);
         shape_thinking_for_upstream(&mut req, &self.chain[hedge_idx]);
 
@@ -2991,7 +2981,7 @@ impl RetryingFreeStream {
         self.request.messages.push(Message::assistant(partial));
         self.request
             .messages
-            .push(Message::user(CONTINUATION_INSTRUCTION));
+            .push(Message::user(crate::STREAM_CONTINUATION_INSTRUCTION));
         self.continuation_rounds += 1;
         self.continuation_notice_pending = true;
     }
@@ -4412,6 +4402,13 @@ impl LlmProvider for FreeProvider {
             self.clamp_max_tokens(&mut req, idx);
             shape_thinking_for_upstream(&mut req, entry);
 
+            let input_tokens = Self::estimate_request_tokens(&request);
+            self.capacity.lock().unwrap().record_local_usage(
+                idx,
+                local_quota_for(entry.upstream.id),
+                1,
+                input_tokens,
+            );
             attempts_made = attempts_made.saturating_add(1);
             let start = Instant::now();
             let timeout = self.adaptive_timeout(idx);
@@ -4428,6 +4425,9 @@ impl LlmProvider for FreeProvider {
                         0,
                         additional_input.saturating_add(resp.usage.output_tokens),
                     );
+                    // Mirror the streaming path's dispatch accounting: the
+                    // request itself was already counted at dispatch, so a
+                    // success records only extra tokens here.
                     if let Some(observation) = resp.rate_limit {
                         self.capacity.lock().unwrap().observe_for_key(
                             idx,
@@ -5454,7 +5454,7 @@ mod tests {
         );
         headers.insert("retry-after", HeaderValue::from_static("7"));
 
-        let info = parse_rate_limit_headers(&headers);
+        let info = parse_rate_limit_headers("zai", &headers);
         assert_eq!(info.rpm_limit, Some(30));
         assert_eq!(info.rpm_remaining, Some(12));
         assert_eq!(info.rpd_limit, Some(1000));
@@ -5469,10 +5469,36 @@ mod tests {
     fn parse_rate_limit_headers_without_headers_reports_none() {
         use reqwest::header::HeaderMap;
 
-        let info = parse_rate_limit_headers(&HeaderMap::new());
+        let info = parse_rate_limit_headers("zai", &HeaderMap::new());
         assert_eq!(info.rpm_limit, None);
         assert_eq!(info.retry_after, None);
         assert!(!info.headers_found);
+    }
+
+    #[test]
+    fn parse_rate_limit_headers_maps_groq_requests_to_rpd() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-ratelimit-limit-requests",
+            HeaderValue::from_static("100"),
+        );
+        headers.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("42"),
+        );
+        headers.insert("x-ratelimit-limit-tokens", HeaderValue::from_static("8000"));
+        // Go-style duration in Retry-After must parse, not only plain integers.
+        headers.insert("retry-after", HeaderValue::from_static("2m59.56s"));
+
+        let info = parse_rate_limit_headers("groq", &headers);
+        assert_eq!(info.rpm_limit, None, "Groq request headers are daily");
+        assert_eq!(info.rpd_limit, Some(100));
+        assert_eq!(info.rpd_remaining, Some(42));
+        assert_eq!(info.tpm_limit, Some(8000));
+        assert_eq!(info.retry_after, Some(180));
+        assert!(info.headers_found);
     }
 
     // ---- Key-probe classification -------------------------------------------
@@ -5483,7 +5509,7 @@ mod tests {
         // key (verified by live probing), so a 2xx alone must not conclude
         // "healthy" — the chat probe is required. cloudflare is auth-lax in a
         // different sense: its models endpoint doesn't support GET at all.
-        for id in ["nvidia", "poolside", "openrouter", "cloudflare"] {
+        for id in ["nvidia", "openrouter", "cloudflare"] {
             assert!(
                 !models_endpoint_validates_auth(id),
                 "{} should be auth-lax",
@@ -5512,11 +5538,13 @@ mod tests {
         let (base, model) = chat_probe_for("nvidia").expect("nvidia probe");
         assert_eq!(model, "nvidia/nemotron-3-ultra-550b-a55b");
         assert!(base.contains("nvidia.com"));
-        // Upstreams without fallbacks probe their default model.
-        let (_, ps_model) = chat_probe_for("poolside").expect("poolside probe");
-        assert_eq!(ps_model, "poolside/laguna-s-2.1");
+        // Groq reaches chat_probe_for only from `/limits` (the health poller
+        // keeps its models GET), so its probe uses the catalog default.
+        let (_, groq_model) = chat_probe_for("groq").expect("groq limits probe");
+        assert_eq!(groq_model, "openai/gpt-oss-120b");
         // Unsupported upstreams have no chat probe.
-        assert!(chat_probe_for("groq").is_none());
+        assert!(chat_probe_for("zai").is_none());
+        assert!(chat_probe_for("poolside").is_none());
     }
 
     #[test]
@@ -6549,9 +6577,9 @@ mod tests {
 
     #[test]
     fn task_plan_orders_by_reasoning_preferences() {
-        // Reasoning prefers google, groq, nvidia — so with a chain ordered
+        // Reasoning prefers google, nvidia, groq — so with a chain ordered
         // [poolside, nvidia, google, groq] the plan must lead with
-        // google, groq, nvidia by preference, then poolside last.
+        // google, nvidia, groq by preference, then poolside last.
         let provider = task_provider(&["poolside", "nvidia", "google", "groq"]);
         let req = ProviderRequest {
             messages: vec![Message::user("why does the pool keep exhausting?")],
@@ -6562,9 +6590,9 @@ mod tests {
             .iter()
             .map(|(idx, _)| provider.chain[*idx].upstream.id)
             .collect();
-        assert_eq!(&order[..3], &["google", "groq", "nvidia"]);
-        // Every remaining upstream still appears (poolside last), plus
-        // nvidia's own same-key fallback row.
+        // Preferred group: google, nvidia (default + fallback row), groq.
+        assert_eq!(&order[..3], &["google", "nvidia", "nvidia"]);
+        // Every remaining upstream still appears (poolside last).
         assert_eq!(order.last(), Some(&"poolside"));
         assert_eq!(order.len(), 5);
     }
@@ -6611,16 +6639,15 @@ mod tests {
     fn task_plan_without_request_uses_code_generation_prefs() {
         let provider = task_provider(&["nvidia", "groq"]);
         // No request (e.g. a plan built for the stream re-dispatch without
-        // classification) degrades to the code-generation defaults: groq is in
-        // that preference list and leads, the rest follow in catalog order.
-        // NVIDIA contributes TWO rows since its catalog entry carries a
-        // fallback model (primary + fallback), so its id maps twice.
+        // classification) degrades to the code-generation defaults: NVIDIA is
+        // preferred over Groq there (openrouter, nvidia, groq, cline), so it
+        // leads with its primary + fallback rows, then groq.
         let plan = provider.attempt_plan(&Route::Auto, None);
         let order: Vec<&str> = plan
             .iter()
             .map(|(idx, _)| provider.chain[*idx].upstream.id)
             .collect();
-        assert_eq!(order, vec!["groq", "nvidia", "nvidia"]);
+        assert_eq!(order, vec!["nvidia", "nvidia", "groq"]);
     }
 
     #[test]
@@ -6654,7 +6681,7 @@ mod tests {
     #[test]
     fn local_quota_estimate_softly_demotes_known_upstream() {
         let provider = FreeProvider::with_routing(
-            vec![entry("poolside", true), entry("nvidia", true)],
+            vec![entry("groq", true), entry("nvidia", true)],
             RoutingConfig {
                 strategy: RoutingStrategy::Sequential,
                 ..Default::default()
@@ -6663,8 +6690,8 @@ mod tests {
         );
         {
             let mut capacity = provider.capacity.lock().unwrap();
-            let quota = local_quota_for("poolside").expect("declared Poolside quota");
-            capacity.record_local_usage(0, Some(quota), 200, 200_000);
+            let quota = local_quota_for("groq").expect("declared Groq quota");
+            capacity.record_local_usage(0, Some(quota), 100, 200_000);
         }
 
         let plan = provider.attempt_plan(&Route::Auto, None);
@@ -6672,7 +6699,7 @@ mod tests {
             .iter()
             .map(|(idx, _)| provider.chain[*idx].upstream.id)
             .collect();
-        assert_eq!(order, vec!["nvidia", "nvidia", "poolside"]);
+        assert_eq!(order, vec!["nvidia", "nvidia", "groq"]);
         assert_eq!(plan.len(), 3, "local capacity is a soft demotion only");
     }
 
@@ -6722,12 +6749,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn non_streaming_dispatch_records_local_request_quota() {
+        let upstream = *catalog_entry("groq").expect("groq catalog entry");
+        let provider = FreeProvider::with_routing(
+            vec![FreeEntry {
+                upstream,
+                provider: Arc::new(StubProvider {
+                    id: ProviderId::new("groq"),
+                    ok: true,
+                    seen_max_tokens: None,
+                    seen_request: None,
+                    ring_status: None,
+                    exhaustion: None,
+                    attempt_log: None,
+                    fail_msg: None,
+                    rate_limit: None,
+                }),
+                effective_model: None,
+            }],
+            RoutingConfig {
+                strategy: RoutingStrategy::Sequential,
+                ..Default::default()
+            },
+            false,
+        );
+        provider
+            .create_message(dummy_request("free/auto"))
+            .await
+            .expect("stub response");
+        let quota = local_quota_for("groq").expect("declared Groq quota");
+        let status = provider
+            .capacity
+            .lock()
+            .unwrap()
+            .status(0, Some(quota))
+            .expect("local quota status must exist after dispatch");
+        assert!(
+            (status.utilization_pct - 1.0).abs() < 0.01,
+            "one of 100 daily requests must be 1%, got {}",
+            status.utilization_pct
+        );
+    }
+
     #[test]
     fn auto_strategy_routes_by_task() {
         // The smart default (Auto, spec §8.4) uses the task-based plan, not
         // plain catalog order: a request classifying as code generation
         // leads with the code-focused upstreams even though the chain lists
-        // poolside first.
+        // lane-b first.
         let provider = FreeProvider::new(vec![
             entry("lane-b", true),
             entry("groq", true),
@@ -6742,10 +6812,10 @@ mod tests {
             .iter()
             .map(|(idx, _)| provider.chain[*idx].upstream.id)
             .collect();
-        // CodeGeneration prefs include openrouter, poolside, groq, cline.
-        // Filtered to the chain: poolside leads, groq follows (in prefs
-        // order), lane-b last.
-        assert_eq!(order, vec!["poolside", "groq", "lane-b"]);
+        // CodeGeneration prefs include openrouter, nvidia, groq, cline.
+        // Filtered to the chain: groq leads, lane-b then poolside follow in
+        // catalog order.
+        assert_eq!(order, vec!["groq", "lane-b", "poolside"]);
     }
 
     #[test]
@@ -6874,7 +6944,7 @@ mod tests {
             vec![
                 entry("nvidia", true),     // free-tier-trains
                 entry("groq", true),       // no-training
-                entry("poolside", true),   // configurable
+                entry("openrouter", true), // configurable
                 entry("cloudflare", true), // no-training
             ],
             RoutingConfig {
@@ -6986,7 +7056,7 @@ mod tests {
     #[test]
     fn privacy_filter_block_reason_names_excluded_upstreams() {
         let provider = FreeProvider::with_routing(
-            vec![entry("nvidia", true), entry("poolside", true)],
+            vec![entry("nvidia", true), entry("openrouter", true)],
             RoutingConfig {
                 privacy_filter: PrivacyFilter::NoTraining,
                 ..Default::default()
@@ -6998,7 +7068,7 @@ mod tests {
             .expect("all enabled upstreams excluded");
         assert!(reason.contains("privacy filter 'no-training'"), "{reason}");
         assert!(reason.contains("nvidia (free-tier-trains)"), "{reason}");
-        assert!(reason.contains("poolside (configurable)"), "{reason}");
+        assert!(reason.contains("openrouter (configurable)"), "{reason}");
     }
 
     #[tokio::test]
@@ -7207,21 +7277,21 @@ mod tests {
 
     #[test]
     fn bare_tail_pin_canonicalizes_to_vendor_prefixed_wire_id() {
-        // Aggregator upstreams (poolside, cline, groq, nvidia) expect
-        // vendor-prefixed wire ids. A pin written `poolside/laguna-s-2.1`
+        // Aggregator upstreams (cline, groq, nvidia) expect vendor-prefixed
+        // wire ids. A pin written `nvidia/nemotron-3.5-lightning-30b-a3b`
         // strips the upstream prefix here and previously dispatched the bare
         // tail, which 404'd (`Model not found`) despite a valid key — the
         // chain then silently fell through to the next upstream. The bare
         // tail must re-attach the canonical prefix from the upstream's known
-        // ids; genuinely bare-id upstreams (zen) pass through.
-        let provider = FreeProvider::new(vec![entry("poolside", true), entry("lane-b", true)]);
-        match provider.resolve_route("poolside/laguna-s-2.1") {
+        // ids; genuinely bare-id upstreams (zai) pass through.
+        let provider = FreeProvider::new(vec![entry("nvidia", true), entry("lane-b", true)]);
+        match provider.resolve_route("nvidia/nemotron-3.5-lightning-30b-a3b") {
             Route::Pinned {
                 start_idx,
                 pinned_model,
             } => {
                 assert_eq!(start_idx, 0);
-                assert_eq!(pinned_model, "poolside/laguna-s-2.1");
+                assert_eq!(pinned_model, "nvidia/nemotron-3.5-lightning-30b-a3b");
             }
             other => panic!("expected pinned, got {:?}", other),
         }
@@ -7247,8 +7317,8 @@ mod tests {
         }
         // An unknown bare tail is passed through untouched (upstream 404s,
         // chain falls through — unchanged behavior).
-        let provider = FreeProvider::new(vec![entry("poolside", true)]);
-        match provider.resolve_route("poolside/not-a-real-model") {
+        let provider = FreeProvider::new(vec![entry("nvidia", true)]);
+        match provider.resolve_route("nvidia/not-a-real-model") {
             Route::Pinned { pinned_model, .. } => {
                 assert_eq!(pinned_model, "not-a-real-model");
             }
@@ -7357,13 +7427,13 @@ mod tests {
 
     #[test]
     fn family_route_reports_host_capabilities() {
-        let provider = FreeProvider::new(vec![entry("poolside", true)]);
-        // Poolside hosts laguna-s-2.1 with tool calling and a max-tokens cap —
+        let provider = FreeProvider::new(vec![entry("nvidia", true)]);
+        // NVIDIA hosts nemotron-lightning with tool calling and an 8K cap —
         // the family route must surface those from the matching host.
-        let tc = provider.tool_calling_for("free/family/laguna-s-2.1");
+        let tc = provider.tool_calling_for("free/family/nemotron-lightning");
         assert_eq!(tc, Some(true));
-        let cap = provider.max_tokens_cap_for("free/family/laguna-s-2.1");
-        assert!(cap.is_some());
+        let cap = provider.max_tokens_cap_for("free/family/nemotron-lightning");
+        assert_eq!(cap, Some(8_192));
     }
 
     #[test]
@@ -7386,7 +7456,7 @@ mod tests {
             vec![
                 entry("nvidia", true),
                 entry("groq", true),
-                entry("poolside", true),
+                entry("zai", true),
             ],
             RoutingConfig {
                 strategy: RoutingStrategy::Sequential,
@@ -7422,7 +7492,7 @@ mod tests {
         let quality = provider.attempt_plan(&Route::Preset(RoutingPreset::Quality), None);
         assert_eq!(quality[0].0, 0);
 
-        // Spread: poolside has no recorded dispatches, so it leads.
+        // Spread: zai has no recorded dispatches, so it leads.
         {
             let mut lat = provider.latencies.lock().unwrap();
             lat.record_failure(0);
@@ -7431,7 +7501,7 @@ mod tests {
         }
         let spread = provider.attempt_plan(&Route::Preset(RoutingPreset::Spread), None);
         assert_eq!(spread[0].0, 2);
-        assert_eq!(spread[0].1, "poolside/laguna-s-2.1");
+        assert_eq!(spread[0].1, "glm-4.7-flash");
     }
 
     #[tokio::test]
@@ -7549,7 +7619,7 @@ mod tests {
     #[test]
     fn workload_hint_steers_free_plan() {
         let provider = FreeProvider::with_routing(
-            vec![entry("poolside", true), entry("groq", true)],
+            vec![entry("groq", true), entry("openrouter", true)],
             RoutingConfig {
                 strategy: RoutingStrategy::Auto,
                 ..Default::default()
@@ -7559,11 +7629,14 @@ mod tests {
         let mut request = dummy_request("free/auto");
         request.messages = vec![Message::user("summarize the data")];
         let default_plan = provider.attempt_plan(&Route::Auto, Some(&request));
-        assert_eq!(default_plan[0].0, 0, "code-generation prefs lead poolside");
+        assert_eq!(
+            default_plan[0].0, 1,
+            "code-generation prefs lead openrouter"
+        );
 
         request.routing_hints.workload = Some(crate::provider_types::WorkloadHint::Planning);
         let planned = provider.attempt_plan(&Route::Auto, Some(&request));
-        assert_eq!(planned[0].0, 1, "planning hint leads groq");
+        assert_eq!(planned[0].0, 0, "planning hint leads groq");
         assert_eq!(planned[0].1, "openai/gpt-oss-120b");
     }
 
@@ -7811,12 +7884,12 @@ mod tests {
 
     #[test]
     fn attempt_plan_auto_low_confidence_falls_back_to_task_preference() {
-        // CodeGeneration preferences name poolside before groq. At 3
+        // CodeGeneration preferences name openrouter before groq. At 3
         // dispatches each the opposite rates are low-confidence, so the
         // router keeps the deterministic task preference order instead of
         // letting noise reorder the group.
         let provider = FreeProvider::with_routing(
-            vec![entry("groq", true), entry("poolside", true)],
+            vec![entry("groq", true), entry("openrouter", true)],
             RoutingConfig::default(),
             false,
         );
@@ -8730,7 +8803,7 @@ mod tests {
                 (
                     "free".to_string(),
                     "poolside".to_string(),
-                    catalog_entry("poolside").unwrap().default_model.to_string(),
+                    "poolside".to_string(),
                 ),
                 (
                     "free".to_string(),
@@ -9648,7 +9721,7 @@ mod tests {
         let _err = provider.create_message(req).await.unwrap_err();
         let attempts: Vec<String> = log.lock().unwrap().clone();
         let groq_model = catalog_entry("groq").unwrap().default_model;
-        let hf_model = catalog_entry("poolside").unwrap().default_model;
+        let hf_model = "poolside";
         assert_eq!(attempts.len(), 2, "both upstreams attempted");
         assert_eq!(attempts[0], groq_model, "task-preferred upstream first");
         assert_eq!(attempts[1], hf_model, "remaining upstream after prefs");
@@ -9683,7 +9756,7 @@ mod tests {
             .await
             .expect("should fall back to poolside");
         let attempts: Vec<String> = log.lock().unwrap().clone();
-        let hf_model = catalog_entry("poolside").unwrap().default_model;
+        let hf_model = "poolside";
         assert_eq!(attempts.len(), 2, "groq tried before poolside");
         assert_eq!(resp.model, hf_model);
     }
@@ -10096,7 +10169,7 @@ mod tests {
             .await
             .expect("enabled fallback should handle the request");
         let attempts: Vec<String> = log.lock().unwrap().clone();
-        let hf_model = catalog_entry("poolside").unwrap().default_model;
+        let hf_model = "poolside";
         assert_eq!(attempts, vec![hf_model.to_string()]);
         assert_eq!(response.model, hf_model);
     }
@@ -10107,13 +10180,10 @@ mod tests {
 
     #[tokio::test]
     async fn create_message_clamps_max_tokens_to_upstream_cap() {
-        // poolside catalog entry has max_tokens_cap = 8_192.
+        // nvidia catalog entry has max_tokens_cap = 8_192.
         let recorder = Arc::new(Mutex::new(None));
-        let provider = FreeProvider::new(vec![entry_with_recorder(
-            "poolside",
-            true,
-            recorder.clone(),
-        )]);
+        let provider =
+            FreeProvider::new(vec![entry_with_recorder("nvidia", true, recorder.clone())]);
         let mut req = dummy_request("free/auto");
         req.max_tokens = 16_384;
         provider.create_message(req).await.expect("should succeed");
@@ -11771,7 +11841,6 @@ fn free_catalog_and_core_predicate_agree_bidirectionally() {
         "github-copilot",
         "cline",
         "openrouter",
-        "poolside",
         "nvidia",
         "groq",
         "google",

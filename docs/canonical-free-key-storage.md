@@ -94,7 +94,6 @@ ensures no regressions.
 | Provider | Notes |
 |----------|-------|
 | github-copilot | OAuth only, no API key |
-| poolside | API key |
 | nvidia | API key |
 | cerebras | API key |
 | google | API key |

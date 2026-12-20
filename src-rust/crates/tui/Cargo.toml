@@ -17,10 +17,6 @@ voice = ["clawde-core/voice"]
 # (src/app.rs, src/render.rs), so it needs no core passthrough.
 token_budget = []
 
-# Cached micro-compaction is gated in clawde-core (context_collapse.rs);
-# declared here so a TUI-only `--features` build can reach it.
-cached_microcompact = ["clawde-core/cached_microcompact"]
-
 # Full dev build — every gated feature, voice included via clawde-core.dev_full.
 dev_full = ["clawde-core/dev_full", "token_budget"]
 

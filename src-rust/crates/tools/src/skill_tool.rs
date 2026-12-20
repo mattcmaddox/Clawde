@@ -1,14 +1,15 @@
 // SkillTool: execute user-defined skill (prompt template) files programmatically.
 //
-// Skills are Markdown files stored in:
-//   <project>/.clawde/commands/<name>.md
-//   ~/.clawde/commands/<name>.md
+// Skills are Markdown files discovered by `clawde_core::discover_skills`:
+//   <project>/.clawde/skills/<name>.md   (also .agents/skills/, legacy .clawde/commands/)
+//   ~/.clawde/skills/<name>.md           (also legacy ~/.clawde/commands/)
+//   configured extra paths and git URLs
 //
 // Bundled skills (defined in bundled_skills.rs) are checked first before the
-// disk directories, so they take precedence over same-named .md files.
+// discovered files, so they take precedence over same-named .md files.
 //
 // The model invokes this tool to expand a skill's prompt inline.
-// Supports $ARGUMENTS placeholder substitution.
+// Supports $ARGUMENTS ($1/$2 are also substituted) placeholder substitution.
 // Use skill="list" to discover available skills.
 
 use crate::bundled_skills::{expand_prompt, find_bundled_skill, user_invocable_skills};
@@ -16,7 +17,6 @@ use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use tracing::debug;
 
 pub struct SkillTool;
@@ -41,7 +41,8 @@ impl Tool for SkillTool {
 
     fn description(&self) -> &str {
         "Execute a skill (custom prompt template) by name. \
-         Skills are .md files in .clawde/commands/ or ~/.clawde/commands/. \
+         Skills are .md files in .clawde/skills/ or ~/.clawde/skills/ \
+         (legacy .clawde/commands/). \
          Use skill=\"list\" to discover available skills. \
          The expanded skill prompt is returned for you to act on."
     }
@@ -73,12 +74,17 @@ impl Tool for SkillTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
         };
 
-        let dirs = skill_search_dirs(ctx);
-        if params.skill == "list" {
-            return list_skills(&dirs).await;
+        let skill_name = params.skill.trim().trim_end_matches(".md");
+        if skill_name == "list" {
+            let discovered = clawde_core::discover_skills_with_roots(
+                &ctx.working_dir,
+                &ctx.config.skills,
+                &clawde_plugins::plugin_skill_roots(),
+            );
+            return list_skills(&discovered, &ctx.config.commands);
         }
-        let skill_name = params.skill.trim_end_matches(".md");
         debug!(skill = skill_name, "Loading skill");
+        let args_str = params.args.as_deref().unwrap_or("");
 
         // Check bundled skills first — they take precedence over disk files.
         if let Some(bundled) = find_bundled_skill(skill_name) {
@@ -94,35 +100,44 @@ impl Tool for SkillTool {
             return ToolResult::success(prompt);
         }
 
-        let (skill_path, raw) = match find_and_read_skill(skill_name, &dirs).await {
-            Some(found) => found,
-            None => {
+        // Settings command templates come after bundled skills and before disk
+        // discovery, matching slash dispatch order. They live in settings.json,
+        // so there is no file path to pass through the permission gate.
+        if let Some(template) = ctx.config.commands.get(skill_name) {
+            let prompt = expand_template(&template.template, args_str);
+            let prompt = prompt.trim().to_string();
+            if prompt.is_empty() {
                 return ToolResult::error(format!(
-                    "Skill '{}' not found. Use skill=\"list\" to see available skills.",
+                    "Skill '{}' expanded to empty content.",
                     skill_name
                 ));
             }
+            return ToolResult::success(prompt);
+        }
+
+        let discovered = clawde_core::discover_skills_with_roots(
+            &ctx.working_dir,
+            &ctx.config.skills,
+            &clawde_plugins::plugin_skill_roots(),
+        );
+        let Some(skill) = discovered.get(skill_name) else {
+            return ToolResult::error(format!(
+                "Skill '{}' not found. Use skill=\"list\" to see available skills.",
+                skill_name
+            ));
         };
 
         if let Err(e) = ctx.check_permission_for_tool_path(
             self,
             &format!("Load skill {}", params.skill),
-            skill_path,
+            skill.source_path.clone(),
             true,
         ) {
             return ToolResult::error(e.to_string());
         }
 
-        // Strip YAML frontmatter if present (--- ... ---)
-        let content = strip_frontmatter(&raw);
-
-        // Substitute $ARGUMENTS
-        let prompt = if let Some(args) = &params.args {
-            content.replace("$ARGUMENTS", args)
-        } else {
-            content.replace("$ARGUMENTS", "")
-        };
-
+        // Substitute $ARGUMENTS and positional $1/$2 (mirrors slash dispatch).
+        let prompt = expand_template(&skill.template, args_str);
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
             return ToolResult::error(format!("Skill '{}' expanded to empty content.", skill_name));
@@ -136,55 +151,57 @@ impl Tool for SkillTool {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn skill_search_dirs(ctx: &ToolContext) -> Vec<PathBuf> {
-    let mut dirs = vec![ctx.working_dir.join(".clawde").join("commands")];
-    dirs.push(clawde_core::config::Settings::config_dir().join("commands"));
-    dirs
+/// Expand `$ARGUMENTS` and positional `$1`/`$2` (mirrors slash dispatch).
+fn expand_template(template: &str, args: &str) -> String {
+    let mut words = args.split_whitespace();
+    let arg1 = words.next().unwrap_or("");
+    let arg2 = words.next().unwrap_or("");
+    template
+        .replace("$ARGUMENTS", args)
+        .replace("$1", arg1)
+        .replace("$2", arg2)
 }
 
-async fn list_skills(dirs: &[PathBuf]) -> ToolResult {
-    // Start with the bundled skills.
-    let mut lines: Vec<String> = Vec::new();
+fn list_skills(
+    discovered: &std::collections::HashMap<String, clawde_core::DiscoveredSkill>,
+    settings_commands: &std::collections::HashMap<String, clawde_core::CommandTemplate>,
+) -> ToolResult {
     let bundled = user_invocable_skills();
-    for (name, desc) in &bundled {
-        lines.push(format!("  {} — {} [bundled]", name, desc));
-    }
     let bundled_names: Vec<&str> = bundled.iter().map(|(n, _)| *n).collect();
 
-    // Then add disk skills, skipping any that shadow a bundled name.
-    let mut disk_skills: Vec<(String, PathBuf)> = Vec::new();
-    for dir in dirs {
-        // Missing/unreadable directory: skip silently.
-        if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e == "md") {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        let name = stem.to_string();
-                        // Deduplicate — project-level shadows user-level;
-                        // bundled skills shadow everything.
-                        if !disk_skills.iter().any(|(n, _)| n == &name)
-                            && !bundled_names.contains(&name.as_str())
-                        {
-                            disk_skills.push((name, path));
-                        }
-                    }
-                }
-            }
-        }
+    let mut lines: Vec<String> = bundled
+        .iter()
+        .map(|(name, desc)| format!("  {} — {} [bundled]", name, desc))
+        .collect();
+
+    // Settings templates, skipping any that shadow a bundled name.
+    let mut settings: Vec<(&String, &clawde_core::CommandTemplate)> = settings_commands
+        .iter()
+        .filter(|(name, _)| !bundled_names.contains(&name.as_str()))
+        .collect();
+    settings.sort_by_key(|(name, _)| name.as_str());
+    let mut shadowed_names: Vec<&str> = bundled_names.clone();
+    for (name, template) in &settings {
+        let desc = template.description.as_deref().unwrap_or("Custom command");
+        lines.push(format!("  {} — {} [settings]", name, desc));
+        shadowed_names.push(name.as_str());
     }
 
-    disk_skills.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, path) in &disk_skills {
-        let desc = read_skill_description(path).await;
-        lines.push(format!("  {} — {}", name, desc));
+    // Disk skills, skipping any that shadow a bundled name or settings template.
+    let mut disk: Vec<(&String, &clawde_core::DiscoveredSkill)> = discovered
+        .iter()
+        .filter(|(name, _)| !shadowed_names.contains(&name.as_str()))
+        .collect();
+    disk.sort_by_key(|(name, _)| name.as_str());
+    for (name, skill) in &disk {
+        lines.push(format!("  {} — {}", name, skill.description));
     }
 
-    let total = bundled.len() + disk_skills.len();
+    let total = lines.len();
     if total == 0 {
         return ToolResult::success(
-            "No skills found. Create .md files in .clawde/commands/ to define skills.\n\
-             Example: .clawde/commands/review.md"
+            "No skills found. Create .md files in .clawde/skills/ to define skills.\n\
+             Example: .clawde/skills/review.md"
                 .to_string(),
         );
     }
@@ -194,45 +211,6 @@ async fn list_skills(dirs: &[PathBuf]) -> ToolResult {
         total,
         lines.join("\n")
     ))
-}
-
-async fn find_and_read_skill(name: &str, dirs: &[PathBuf]) -> Option<(PathBuf, String)> {
-    for dir in dirs {
-        let path = dir.join(format!("{}.md", name));
-        if let Ok(content) = tokio::fs::read_to_string(&path).await {
-            return Some((path, content));
-        }
-    }
-    None
-}
-
-async fn read_skill_description(path: &std::path::Path) -> String {
-    let Ok(content) = tokio::fs::read_to_string(path).await else {
-        return "(no description)".to_string();
-    };
-    let body = strip_frontmatter(&content);
-    // First non-empty, non-heading line
-    for line in body.lines() {
-        let t = line.trim().trim_start_matches('#').trim();
-        if !t.is_empty() {
-            let truncated = if t.len() > 80 { &t[..80] } else { t };
-            return truncated.to_string();
-        }
-    }
-    "(no description)".to_string()
-}
-
-/// Remove YAML frontmatter delimited by `---` at the start of the file.
-fn strip_frontmatter(content: &str) -> String {
-    if let Some(after_open) = content.strip_prefix("---") {
-        // Find closing ---
-        if let Some(close_pos) = after_open.find("\n---") {
-            // Skip past the closing delimiter and any leading newline
-            let rest = &after_open[close_pos + 4..];
-            return rest.trim_start_matches('\n').to_string();
-        }
-    }
-    content.to_string()
 }
 
 #[cfg(test)]
@@ -262,21 +240,6 @@ mod tests {
         out
     }
 
-    #[test]
-    fn strip_frontmatter_removes_yaml_block() {
-        let raw = "---\nname: demo\ndescription: A demo skill\n---\n\nBody text here";
-        assert_eq!(strip_frontmatter(raw), "Body text here");
-    }
-
-    #[test]
-    fn strip_frontmatter_passthrough_without_block() {
-        let raw = "Just a body, no frontmatter";
-        assert_eq!(strip_frontmatter(raw), raw);
-        // Unclosed frontmatter is left verbatim too.
-        let unclosed = "---\nname: demo\nBody text here";
-        assert_eq!(strip_frontmatter(unclosed), unclosed);
-    }
-
     #[tokio::test]
     async fn list_skills_is_hermetic_and_lists_bundled() {
         with_temp_home(|home| async move {
@@ -290,7 +253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loads_disk_skill_with_argument_substitution() {
+    async fn loads_legacy_commands_skill_with_argument_substitution() {
         with_temp_home(|home| async move {
             let commands_dir = home.join(".clawde").join("commands");
             std::fs::create_dir_all(&commands_dir).unwrap();
@@ -311,6 +274,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loads_skills_dir_with_positional_arguments() {
+        with_temp_home(|home| async move {
+            let skills_dir = home.join(".clawde").join("skills");
+            std::fs::create_dir_all(&skills_dir).unwrap();
+            std::fs::write(
+                skills_dir.join("first-skill.md"),
+                "---\nname: first-skill\ndescription: From the skills folder\n---\n\nRun $1 then $2",
+            )
+            .unwrap();
+
+            let ctx = crate::test_support::allow_all_context(home.clone());
+            let res = SkillTool
+                .execute(
+                    json!({ "skill": "first-skill", "args": "alpha beta gamma" }),
+                    &ctx,
+                )
+                .await;
+            assert!(!res.is_error, "{}", res.content);
+            assert_eq!(res.content, "Run alpha then beta");
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn loads_bundled_skill_through_execute() {
         with_temp_home(|home| async move {
             let ctx = crate::test_support::allow_all_context(home);
@@ -319,6 +306,36 @@ mod tests {
                 .await;
             assert!(!res.is_error, "{}", res.content);
             assert!(res.content.contains("this code"), "{}", res.content);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn settings_command_template_loads_without_path_gate() {
+        with_temp_home(|home| async move {
+            let mut ctx = crate::test_support::allow_all_context(home);
+            ctx.config.commands.insert(
+                "greet".to_string(),
+                clawde_core::CommandTemplate {
+                    template: "Say $ARGUMENTS ($1/$2)".to_string(),
+                    description: Some("Greet someone".to_string()),
+                    agent: None,
+                    model: None,
+                },
+            );
+            let res = SkillTool
+                .execute(json!({ "skill": "greet", "args": "hi there" }), &ctx)
+                .await;
+            assert!(!res.is_error, "{}", res.content);
+            assert_eq!(res.content, "Say hi there (hi/there)");
+
+            let list = SkillTool.execute(json!({ "skill": "list" }), &ctx).await;
+            assert!(!list.is_error, "{}", list.content);
+            assert!(
+                list.content.contains("greet — Greet someone [settings]"),
+                "{}",
+                list.content
+            );
         })
         .await;
     }

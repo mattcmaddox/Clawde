@@ -107,7 +107,7 @@ clawde katban board attempts-upstreams nvidia zai --project my-app   # empty = a
   families first, then distinct hosts of the same family — serving stacks
   differ measurably even for the same model.
 - **The lead rung must be able to finish a card**: a constrained free tier
-  (`FreeUpstream::quick_task_lane` — poolside's preview, groq's token cap)
+  (`FreeUpstream::quick_task_lane` — Groq's 100 requests/day free tier)
   fills a rung only after ordinary upstreams, because a card is a long
   multi-turn run and starting on a tier that throttles mid-run spends the
   first rung discovering that. Constrained lanes are demoted, never dropped:

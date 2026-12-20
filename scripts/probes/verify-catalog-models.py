@@ -24,26 +24,23 @@ import sys
 import urllib.error
 import urllib.request
 
-CLOUDFLARE_PROBE_MODEL = "@cf/qwen/qwen3-30b-a3b-fp8"
+CLOUDFLARE_PROBE_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 
 CASES = {
-    "poolside": ("https://inference.poolside.ai/v1", "poolside/laguna-s-2.1", {}, "first"),
     "nvidia": (
         "https://integrate.api.nvidia.com/v1",
         "nvidia/nemotron-3.5-lightning-30b-a3b",
         {},
         "first",
     ),
-    "cerebras": ("https://api.cerebras.ai/v1", "gpt-oss-120b", {}, "first"),
-    "google": ("https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash", {}, "first"),
+    "google": ("https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite", {}, "first"),
     "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b", {}, "first"),
     "cline": (
         "https://api.cline.bot/api/v1",
-        "cline-free/deepseek-v4.1-flash",
+        "cline-free/minimax-m3.1-flash",
         {"X-CLIENT-TYPE": "cline-sdk"},
         "first",
     ),
-    "opencode-zen": ("https://opencode.ai/inference/openai/v1", "deepseek-v4.1-flash-free", {}, "first"),
     "zai": ("https://open.bigmodel.cn/api/paas/v4", "glm-4.7-flash", {}, "first"),
     "openrouter": ("https://openrouter.ai/api/v1", "openrouter/free", {}, "first"),
     "cloudflare": ("", CLOUDFLARE_PROBE_MODEL, {}, "composite"),

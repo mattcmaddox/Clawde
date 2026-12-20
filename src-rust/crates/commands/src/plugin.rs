@@ -75,11 +75,7 @@ impl SlashCommand for PluginCommand {
         // fresh disk scan so the command still works without the global being set.
         async fn get_registry(project_dir: &std::path::Path) -> clawde_plugins::PluginRegistry {
             if let Some(global) = clawde_plugins::global_plugin_registry() {
-                let mut reg = clawde_plugins::PluginRegistry::new();
-                for p in global.all() {
-                    reg.insert(p.clone());
-                }
-                reg
+                global
             } else {
                 clawde_plugins::load_plugins(project_dir, &[]).await
             }
@@ -167,7 +163,11 @@ impl SlashCommand for PluginCommand {
                 let old_registry = get_registry(&project_dir).await;
                 let (new_registry, diff) =
                     clawde_plugins::reload_plugins(&old_registry, &project_dir, &[]).await;
-                CommandResult::Message(clawde_plugins::format_reload_summary(&new_registry, &diff))
+                let summary = clawde_plugins::format_reload_summary(&new_registry, &diff);
+                clawde_plugins::set_global_hooks(new_registry.build_hook_registry());
+                clawde_plugins::set_global_registry(new_registry);
+                clawde_plugins::refresh_plugin_output_styles();
+                CommandResult::Message(summary)
             }
             clawde_plugins::PluginSubCommand::Help => CommandResult::Message(
                 "Plugin commands:\n\
@@ -202,11 +202,18 @@ impl SlashCommand for ReloadPluginsCommand {
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         let project_dir = ctx.working_dir.clone();
 
-        let old_registry = clawde_plugins::load_plugins(&project_dir, &[]).await;
+        let old_registry = match clawde_plugins::global_plugin_registry() {
+            Some(registry) => registry,
+            None => clawde_plugins::load_plugins(&project_dir, &[]).await,
+        };
         let (new_registry, diff) =
             clawde_plugins::reload_plugins(&old_registry, &project_dir, &[]).await;
+        let summary = clawde_plugins::format_reload_summary(&new_registry, &diff);
+        clawde_plugins::set_global_hooks(new_registry.build_hook_registry());
+        clawde_plugins::set_global_registry(new_registry);
+        clawde_plugins::refresh_plugin_output_styles();
 
-        CommandResult::Message(clawde_plugins::format_reload_summary(&new_registry, &diff))
+        CommandResult::Message(summary)
     }
 }
 

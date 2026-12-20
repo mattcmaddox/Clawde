@@ -1,16 +1,11 @@
 {
   "source": "src-rust/crates/api/src/providers/free/catalog.rs",
-  "source_sha256": "65f3dd4c2967dcf0fad03aa465bf88651709dfb4194a06aa1064436f3fbeff50",
+  "source_sha256": "50c5eb58d2f7822c4e435c5ca4c69baf33ed2431bbfb5a95a89ee876b8b36fa0",
   "upstreams": [
     {
       "id": "github-copilot",
       "title": "GitHub Copilot",
       "default_model": "gpt-4o-2024-11-20"
-    },
-    {
-      "id": "poolside",
-      "title": "Poolside",
-      "default_model": "poolside/laguna-s-2.1"
     },
     {
       "id": "nvidia",
@@ -50,7 +45,6 @@
   ],
   "ids": [
     "github-copilot",
-    "poolside",
     "nvidia",
     "google",
     "cloudflare",

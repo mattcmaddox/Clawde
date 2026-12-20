@@ -530,13 +530,20 @@ impl NamedCommand for IdeCommand {
         "ide"
     }
     fn description(&self) -> &str {
-        "Manage IDE integrations and show status"
+        "Show detected IDE integrations and connection status"
     }
     fn usage(&self) -> &str {
-        "clawde ide [status|connect|disconnect|open]"
+        "clawde ide [status]"
     }
 
-    fn execute_named(&self, _args: &[&str], _ctx: &CommandContext) -> CommandResult {
+    fn execute_named(&self, args: &[&str], _ctx: &CommandContext) -> CommandResult {
+        if let Some(arg) = args.first() {
+            if *arg != "status" {
+                return CommandResult::Error(
+                    "Usage: clawde ide  — only status display is available".to_string(),
+                );
+            }
+        }
         // ---- Environment-based IDE detection --------------------------------
         let env_detection = clawde_core::detect_ide();
         let env_section = match &env_detection {
@@ -594,10 +601,7 @@ impl NamedCommand for IdeCommand {
         let connection_section = if ides.is_empty() {
             "No active IDE extension connections found.".to_string()
         } else {
-            format!(
-                "Connected IDEs:\n{}\n\nUse 'clawde ide open <file>' to open a file in the IDE.",
-                ides.join("\n")
-            )
+            format!("Connected IDEs:\n{}", ides.join("\n"))
         };
 
         CommandResult::Message(format!("{env_section}\n\n{connection_section}"))
@@ -1168,16 +1172,12 @@ impl NamedCommand for UltraplanCommand {
             ));
         }
 
-        CommandResult::Message(format!(
-            "🚀 Ultraplan activated with {} effort level\n\n\
-             Ultraplan will now:\n\
-             • Analyze the codebase and requirements\n\
-             • Use extended thinking for deep reasoning\n\
-             • Generate a comprehensive implementation plan\n\
-             • Break down the work into clear steps\n\n\
-             Ask me: '/ultraplan describe what you want to build'",
-            effort
-        ))
+        CommandResult::Message(
+            "Ultraplan is not a separate slash mode.\n\n\
+             Use /plan <description> to enter plan mode, and /effort high for a larger\n\
+             reasoning budget before asking the model to plan."
+                .to_string(),
+        )
     }
 }
 

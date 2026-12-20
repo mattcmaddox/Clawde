@@ -1301,9 +1301,10 @@ impl SlashCommand for LimitsCommand {
          \n\
          Makes a lightweight GET request to each configured provider's\n\
          models endpoint and parses X-RateLimit-* response headers.\n\
-         Upstreams whose models endpoint doesn't check auth (nvidia,\n\
-         openrouter, cloudflare, poolside) get a 1-token\n\
-         chat/completions confirmation first.\n\
+         Groq and Cloudflare read headers from a 1-token chat probe;\n\
+         OpenRouter reads GET /api/v1/key for auth plus the free-model daily\n\
+         quota without spending inference capacity. Auth-lax models endpoints\n\
+         (nvidia) are confirmed with a 1-token chat probe first.\n\
          \n\
          Most free-tier providers (including Gemini) don't expose rate-limit\n\
          headers — the command reports when they're unavailable.\n\
@@ -1364,7 +1365,10 @@ impl SlashCommand for LimitsCommand {
             match clawde_api::providers::free::query_rate_limits(pid, &key) {
                 Ok(info) => {
                     if !info.headers_found {
-                        lines.push(format!("    No rate-limit headers exposed by {}", pid));
+                        lines.push(format!(
+                            "    No rate-limit headers or quota reported by {}",
+                            pid
+                        ));
                         if pid == "google" {
                             lines.push(
                                 "    → Check AI Studio: aistudio.google.com/app/apikey".to_string(),

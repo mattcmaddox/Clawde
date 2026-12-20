@@ -22,6 +22,370 @@ pub(crate) fn parse_tool_args(json_str: &str) -> Result<Value, serde_json::Error
     serde_json::from_str(trimmed)
 }
 
+/// Validate parsed tool arguments against the tool's advertised JSON Schema.
+///
+/// Covers the structural keywords the built-in schemas use (type, required,
+/// properties, items, enum, anyOf/oneOf, additionalProperties) plus common
+/// constraint keywords: local `$ref`, `allOf`, `not`, `const`, `nullable`,
+/// string length/pattern, numeric bounds/multipleOf, array/object cardinality,
+/// `uniqueItems`, `prefixItems` and `additionalProperties` schemas. Unknown
+/// keywords are ignored conservatively so a schema feature the tool interprets
+/// differently never rejects a valid call.
+pub(crate) fn validate_tool_input(schema: &Value, input: &Value) -> Result<(), String> {
+    let mut errors = Vec::new();
+    validate_schema_value(schema, input, "$", schema, 0, &mut errors);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+const MAX_SCHEMA_DEPTH: usize = 32;
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn schema_type_matches(expected: &str, value: &Value) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "number" => value.is_number(),
+        "integer" => {
+            value.is_i64()
+                || value.is_u64()
+                || value.as_f64().is_some_and(|number| number.fract() == 0.0)
+        }
+        // Unknown type names are ignored rather than rejected.
+        _ => true,
+    }
+}
+
+fn describe_schema_type(schema_type: &Value) -> String {
+    match schema_type {
+        Value::String(expected) => expected.clone(),
+        Value::Array(types) => types
+            .iter()
+            .filter_map(|entry| entry.as_str().map(String::from))
+            .collect::<Vec<_>>()
+            .join(" or "),
+        _ => "a valid type".to_string(),
+    }
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    if !pointer.starts_with('/') {
+        return None;
+    }
+    root.pointer(pointer)
+}
+
+fn alternative_matches(
+    alternative: &Value,
+    value: &Value,
+    path: &str,
+    root: &Value,
+    depth: usize,
+) -> bool {
+    let mut alternative_errors = Vec::new();
+    validate_schema_value(
+        alternative,
+        value,
+        path,
+        root,
+        depth + 1,
+        &mut alternative_errors,
+    );
+    alternative_errors.is_empty()
+}
+
+fn validate_schema_value(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    root: &Value,
+    depth: usize,
+    errors: &mut Vec<String>,
+) {
+    let Some(schema_obj) = schema.as_object() else {
+        return;
+    };
+    if depth >= MAX_SCHEMA_DEPTH {
+        return;
+    }
+
+    if schema_obj.get("nullable").and_then(Value::as_bool) == Some(true) && value.is_null() {
+        return;
+    }
+
+    if let Some(reference) = schema_obj.get("$ref").and_then(Value::as_str) {
+        if let Some(target) = resolve_local_ref(root, reference) {
+            validate_schema_value(target, value, path, root, depth + 1, errors);
+        }
+    }
+
+    if let Some(all_of) = schema_obj.get("allOf").and_then(Value::as_array) {
+        for subschema in all_of {
+            validate_schema_value(subschema, value, path, root, depth + 1, errors);
+        }
+    }
+
+    // anyOf: at least one alternative must validate.
+    if let Some(any_of) = schema_obj.get("anyOf").and_then(Value::as_array) {
+        if !any_of.is_empty()
+            && !any_of
+                .iter()
+                .any(|alternative| alternative_matches(alternative, value, path, root, depth))
+        {
+            errors.push(format!("{path}: does not match any allowed anyOf schema"));
+        }
+    }
+
+    // oneOf: exactly one alternative must validate.
+    if let Some(one_of) = schema_obj.get("oneOf").and_then(Value::as_array) {
+        if !one_of.is_empty() {
+            let matches = one_of
+                .iter()
+                .filter(|alternative| alternative_matches(alternative, value, path, root, depth))
+                .count();
+            if matches == 0 {
+                errors.push(format!("{path}: does not match any allowed oneOf schema"));
+            } else if matches > 1 {
+                errors.push(format!("{path}: matches more than one oneOf schema"));
+            }
+        }
+    }
+
+    if let Some(not_schema) = schema_obj.get("not") {
+        if alternative_matches(not_schema, value, path, root, depth) {
+            errors.push(format!("{path}: matches a disallowed 'not' schema"));
+        }
+    }
+
+    if let Some(expected) = schema_obj.get("const") {
+        if expected != value {
+            errors.push(format!("{path}: must equal {expected}"));
+        }
+    }
+
+    if let Some(type_schema) = schema_obj.get("type") {
+        let matches = match type_schema {
+            Value::String(expected) => schema_type_matches(expected, value),
+            Value::Array(types) => types
+                .iter()
+                .filter_map(|entry| entry.as_str())
+                .any(|expected| schema_type_matches(expected, value)),
+            _ => true,
+        };
+        if !matches {
+            errors.push(format!(
+                "{path}: expected {}, got {}",
+                describe_schema_type(type_schema),
+                json_type_name(value)
+            ));
+            return;
+        }
+    }
+
+    if let Some(enum_values) = schema_obj.get("enum").and_then(|v| v.as_array()) {
+        if !enum_values.iter().any(|allowed| allowed == value) {
+            let allowed_list = enum_values
+                .iter()
+                .map(|allowed| allowed.to_string())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            errors.push(format!("{path}: must be one of {allowed_list}"));
+        }
+    }
+
+    match value {
+        Value::String(text) => {
+            let length = text.chars().count() as u64;
+            if let Some(min) = schema_obj.get("minLength").and_then(Value::as_u64) {
+                if length < min {
+                    errors.push(format!("{path}: must be at least {min} characters"));
+                }
+            }
+            if let Some(max) = schema_obj.get("maxLength").and_then(Value::as_u64) {
+                if length > max {
+                    errors.push(format!("{path}: must be at most {max} characters"));
+                }
+            }
+            if let Some(pattern) = schema_obj.get("pattern").and_then(Value::as_str) {
+                if let Ok(regex) = regex::Regex::new(pattern) {
+                    if !regex.is_match(text) {
+                        errors.push(format!("{path}: must match pattern {pattern:?}"));
+                    }
+                }
+            }
+        }
+        Value::Number(number) => {
+            if let Some(number) = number.as_f64() {
+                if let Some(min) = schema_obj.get("minimum").and_then(Value::as_f64) {
+                    if number < min {
+                        errors.push(format!("{path}: must be at least {min}"));
+                    }
+                }
+                if let Some(max) = schema_obj.get("maximum").and_then(Value::as_f64) {
+                    if number > max {
+                        errors.push(format!("{path}: must be at most {max}"));
+                    }
+                }
+                if let Some(min) = schema_obj.get("exclusiveMinimum").and_then(Value::as_f64) {
+                    if number <= min {
+                        errors.push(format!("{path}: must be greater than {min}"));
+                    }
+                }
+                if let Some(max) = schema_obj.get("exclusiveMaximum").and_then(Value::as_f64) {
+                    if number >= max {
+                        errors.push(format!("{path}: must be less than {max}"));
+                    }
+                }
+                if let Some(step) = schema_obj.get("multipleOf").and_then(Value::as_f64) {
+                    if step > 0.0 {
+                        let quotient = number / step;
+                        if (quotient - quotient.round()).abs() > 1e-9 {
+                            errors.push(format!("{path}: must be a multiple of {step}"));
+                        }
+                    }
+                }
+            }
+        }
+        Value::Object(object) => {
+            if let Some(min) = schema_obj.get("minProperties").and_then(Value::as_u64) {
+                if (object.len() as u64) < min {
+                    errors.push(format!("{path}: must have at least {min} properties"));
+                }
+            }
+            if let Some(max) = schema_obj.get("maxProperties").and_then(Value::as_u64) {
+                if (object.len() as u64) > max {
+                    errors.push(format!("{path}: must have at most {max} properties"));
+                }
+            }
+            if let Some(required) = schema_obj.get("required").and_then(|v| v.as_array()) {
+                for field in required.iter().filter_map(|v| v.as_str()) {
+                    if !object.contains_key(field) {
+                        errors.push(format!("{path}.{field}: missing required field"));
+                    }
+                }
+            }
+            let properties = schema_obj.get("properties").and_then(|v| v.as_object());
+            let additional_schema = match schema_obj.get("additionalProperties") {
+                Some(Value::Bool(false)) => Some(None),
+                Some(schema @ Value::Object(_)) => Some(Some(schema)),
+                _ => None,
+            };
+            for (key, field_value) in object {
+                match properties.and_then(|map| map.get(key)) {
+                    Some(field_schema) => validate_schema_value(
+                        field_schema,
+                        field_value,
+                        &format!("{path}.{key}"),
+                        root,
+                        depth + 1,
+                        errors,
+                    ),
+                    None => match additional_schema {
+                        Some(None) => errors.push(format!("{path}.{key}: unknown field")),
+                        Some(Some(field_schema)) => validate_schema_value(
+                            field_schema,
+                            field_value,
+                            &format!("{path}.{key}"),
+                            root,
+                            depth + 1,
+                            errors,
+                        ),
+                        None => {}
+                    },
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(min) = schema_obj.get("minItems").and_then(Value::as_u64) {
+                if (items.len() as u64) < min {
+                    errors.push(format!("{path}: must have at least {min} items"));
+                }
+            }
+            if let Some(max) = schema_obj.get("maxItems").and_then(Value::as_u64) {
+                if (items.len() as u64) > max {
+                    errors.push(format!("{path}: must have at most {max} items"));
+                }
+            }
+            if schema_obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+                let mut duplicate = false;
+                'outer: for (index, item) in items.iter().enumerate() {
+                    for other in &items[index + 1..] {
+                        if item == other {
+                            duplicate = true;
+                            break 'outer;
+                        }
+                    }
+                }
+                if duplicate {
+                    errors.push(format!("{path}: items must be unique"));
+                }
+            }
+            let prefix_len = schema_obj
+                .get("prefixItems")
+                .and_then(Value::as_array)
+                .map(|prefix| {
+                    for (index, (item, schema)) in items.iter().zip(prefix.iter()).enumerate() {
+                        validate_schema_value(
+                            schema,
+                            item,
+                            &format!("{path}[{index}]"),
+                            root,
+                            depth + 1,
+                            errors,
+                        );
+                    }
+                    prefix.len()
+                })
+                .unwrap_or(0);
+            if let Some(item_schema) = schema_obj.get("items") {
+                if item_schema.is_object() {
+                    for (index, item) in items.iter().enumerate().skip(prefix_len) {
+                        validate_schema_value(
+                            item_schema,
+                            item,
+                            &format!("{path}[{index}]"),
+                            root,
+                            depth + 1,
+                            errors,
+                        );
+                    }
+                }
+            }
+            if let Some(contains) = schema_obj.get("contains") {
+                let matched = items
+                    .iter()
+                    .any(|item| alternative_matches(contains, item, path, root, depth));
+                if !matched {
+                    errors.push(format!(
+                        "{path}: must contain an item matching the contains schema"
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether a permission tier must be gated by the central backstop.
 pub(crate) fn permission_level_is_gated(level: PermissionLevel) -> bool {
     level.requires_approval()
@@ -195,6 +559,23 @@ pub(crate) async fn execute_tool_for_task(
                     format!(
                         "Tool '{}' is blocked by the configured tool access rules.",
                         tool.name()
+                    ),
+                );
+            }
+            let schema = tool.input_schema();
+            if let Err(errors) = validate_tool_input(&schema, input) {
+                warn!(
+                    tool = tool.name(),
+                    errors = %errors,
+                    "Tool arguments failed schema validation"
+                );
+                return ToolResult::error_with_code(
+                    ToolErrorCode::InvalidInput,
+                    format!(
+                        "Invalid arguments for tool '{}': {}. {}",
+                        tool.name(),
+                        errors,
+                        ToolErrorCode::InvalidInput.recovery_hint()
                     ),
                 );
             }
@@ -528,6 +909,7 @@ mod tests {
             config: clawde_core::config::Config::default(),
             provider_registry: None,
             managed_agent_config: None,
+            run_budget: None,
             effort: None,
             completion_notifier: None,
             pending_permissions: None,
@@ -1144,6 +1526,167 @@ mod tests {
         assert_eq!(seen_tool.lock().as_deref(), Some("Write"));
     }
 
+    #[test]
+    fn tool_schema_validation_reports_required_type_enum_and_nested_errors() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "integer"},
+                "mode": {"type": "string", "enum": ["fast", "slow"]},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": {"id": {"type": "string"}}
+                    }
+                }
+            },
+            "required": ["command"]
+        });
+        let err = validate_tool_input(&schema, &serde_json::json!({})).unwrap_err();
+        assert!(err.contains("$.command: missing required field"), "{err}");
+
+        let err = validate_tool_input(
+            &schema,
+            &serde_json::json!({
+                "command": 42,
+                "timeout": "soon",
+                "mode": "turbo",
+                "items": [{"id": 1}]
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("$.command: expected string, got number"),
+            "{err}"
+        );
+        assert!(
+            err.contains("$.timeout: expected integer, got string"),
+            "{err}"
+        );
+        assert!(err.contains("$.mode: must be one of"), "{err}");
+        assert!(
+            err.contains("$.items[0].id: expected string, got number"),
+            "{err}"
+        );
+
+        let ok = serde_json::json!({
+            "command": "ls",
+            "timeout": 5,
+            "mode": "fast",
+            "items": [{"id": "a"}]
+        });
+        assert!(validate_tool_input(&schema, &ok).is_ok());
+    }
+
+    #[test]
+    fn tool_schema_validation_enforces_constraints_refs_and_unions() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "nonEmpty": {"type": "string", "minLength": 2, "maxLength": 4}
+            },
+            "properties": {
+                "name": {"$ref": "#/$defs/nonEmpty"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 10, "multipleOf": 2},
+                "ratio": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                "code": {"type": "string", "pattern": "^[A-Z]{2}$"},
+                "mode": {"type": "string", "nullable": true},
+                "tags": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "uniqueItems": true,
+                    "items": {"type": "string"}
+                },
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                    "items": false
+                },
+                "exact": {
+                    "oneOf": [
+                        {"type": "string", "const": "a"},
+                        {"type": "string", "const": "b"}
+                    ]
+                },
+                "both": {
+                    "allOf": [{"type": "string", "minLength": 1}, {"pattern": "^x"}]
+                },
+                "extra": {
+                    "type": "object",
+                    "additionalProperties": {"type": "integer"}
+                }
+            },
+            "required": ["name", "count"],
+            "additionalProperties": false
+        });
+        let valid = serde_json::json!({
+            "name": "ab",
+            "count": 4,
+            "ratio": 0.5,
+            "code": "AB",
+            "mode": null,
+            "tags": ["x", "y"],
+            "pair": ["a", 1],
+            "exact": "b",
+            "both": "xyz",
+            "extra": {"k": 2}
+        });
+        assert!(validate_tool_input(&schema, &valid).is_ok());
+
+        let err = validate_tool_input(
+            &schema,
+            &serde_json::json!({
+                "name": "x",
+                "count": 3,
+                "ratio": 1.0,
+                "code": "ab",
+                "tags": ["x", "x"],
+                "pair": ["a", "b"],
+                "exact": "c",
+                "both": "y",
+                "extra": {"k": "no"}
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("$.name: must be at least 2 characters"),
+            "{err}"
+        );
+        assert!(err.contains("$.count: must be a multiple of 2"), "{err}");
+        assert!(err.contains("$.ratio: must be less than 1"), "{err}");
+        assert!(err.contains("$.code: must match pattern"), "{err}");
+        assert!(err.contains("$.tags: items must be unique"), "{err}");
+        assert!(
+            err.contains("$.pair[1]: expected integer, got string"),
+            "{err}"
+        );
+        assert!(
+            err.contains("$.exact: does not match any allowed oneOf schema"),
+            "{err}"
+        );
+        assert!(err.contains("$.both: must match pattern"), "{err}");
+        assert!(
+            err.contains("$.extra.k: expected integer, got string"),
+            "{err}"
+        );
+        assert!(validate_tool_input(
+            &schema,
+            &serde_json::json!({"name": "ab", "count": 2, "hidden": 1})
+        )
+        .unwrap_err()
+        .contains("$.hidden: unknown field"));
+        assert!(validate_tool_input(
+            &serde_json::json!({"oneOf": [{"type": "number"}, {"type": "integer"}]}),
+            &serde_json::json!(1)
+        )
+        .unwrap_err()
+        .contains("matches more than one oneOf schema"));
+    }
+
     #[tokio::test]
     async fn workspace_scope_blocks_outside_paths_before_tool_execution() {
         let workspace = tempfile::tempdir().unwrap();
@@ -1279,5 +1822,49 @@ mod tests {
             Some(ToolErrorCode::NetworkIsolationBlocked)
         );
         assert!(result.content.contains("Ollama offline mode"));
+    }
+
+    #[tokio::test]
+    async fn invalid_schema_arguments_return_invalid_input_before_execution() {
+        struct SchemaTool;
+        #[async_trait::async_trait]
+        impl Tool for SchemaTool {
+            fn name(&self) -> &str {
+                "SchemaTool"
+            }
+            fn description(&self) -> &str {
+                "schema test tool"
+            }
+            fn permission_level(&self) -> PermissionLevel {
+                PermissionLevel::None
+            }
+            fn input_schema(&self) -> Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                })
+            }
+            async fn execute(&self, _input: Value, _ctx: &ToolContext) -> ToolResult {
+                ToolResult::success("executed")
+            }
+        }
+
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(SchemaTool)];
+        let result = execute_tool(
+            "SchemaTool",
+            &serde_json::json!({}),
+            &tools,
+            &test_context(),
+        )
+        .await;
+        assert!(result.is_error);
+        assert_eq!(result.error_code, Some(ToolErrorCode::InvalidInput));
+        assert!(
+            result.content.contains("$.path: missing required field"),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("recoverable"), "{}", result.content);
     }
 }

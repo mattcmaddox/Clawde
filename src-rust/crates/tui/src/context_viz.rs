@@ -126,6 +126,8 @@ pub fn render_context_viz(
     // Per-upstream cooldown annotations `(upstream_id, kind, retry_secs)`
     // where `kind` is `"empty"` or `"5xx"`.
     free_upstream_cooldowns: Vec<(String, String, Option<u64>)>,
+    // Conversation messages used for the category token breakdown.
+    messages: &[clawde_core::types::Message],
     // Active free-model task sort — rendered as a status line so the user can
     // see /models is pre-sorted by task (hidden when the default `All`).
     free_task_sort: crate::model_picker::FreeTask,
@@ -209,6 +211,54 @@ pub fn render_context_viz(
 
     if let Some(warning) = ctx_warning {
         lines.push(Line::from(vec![warning]));
+        lines.push(Line::from(""));
+    }
+
+    let context_analysis = clawde_query::context_analyzer::analyze_context(None, None, messages);
+    if context_analysis.total_tokens > 0 {
+        use clawde_query::context_analyzer::ContextCategory;
+        lines.push(Line::from(vec![Span::styled(
+            " Context breakdown",
+            Style::default()
+                .fg(CLAWDE_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        let categories = [
+            (
+                ContextCategory::SystemPrompt,
+                context_analysis.system_prompt_tokens,
+            ),
+            (
+                ContextCategory::ToolDefinitions,
+                context_analysis.tool_definitions_tokens,
+            ),
+            (
+                ContextCategory::ConversationHistory,
+                context_analysis.conversation_history_tokens,
+            ),
+            (
+                ContextCategory::ToolResults,
+                context_analysis.tool_results_tokens,
+            ),
+            (
+                ContextCategory::Attachments,
+                context_analysis.attachments_tokens,
+            ),
+        ];
+        for (category, tokens) in categories {
+            if tokens == 0 {
+                continue;
+            }
+            lines.push(Line::from(vec![Span::styled(
+                format!(
+                    "  {:<22} {:>5.1}%  {}",
+                    category.label(),
+                    context_analysis.category_pct(category),
+                    format_tokens(tokens)
+                ),
+                Style::default().fg(Color::White),
+            )]));
+        }
         lines.push(Line::from(""));
     }
 
@@ -873,6 +923,7 @@ mod tests {
                     vec![("groq".into(), "Groq".into(), "llama-3.3-70b".into())],
                     vec![("groq".into(), 2, 3, Some(30))],
                     vec![("groq".into(), "empty".into(), Some(42))],
+                    &[],
                     crate::model_picker::FreeTask::All,
                     None,
                 );
@@ -919,6 +970,7 @@ mod tests {
                     ],
                     vec![("nvidia".into(), 2, 2, None), ("groq".into(), 2, 2, None)],
                     Vec::new(),
+                    &[],
                     crate::model_picker::FreeTask::All,
                     None,
                 );
@@ -1013,6 +1065,7 @@ mod tests {
                     upstreams.clone(),
                     vec![],
                     vec![],
+                    &[],
                     crate::model_picker::FreeTask::All,
                     None,
                 );
@@ -1055,6 +1108,7 @@ mod tests {
                     vec![],
                     vec![],
                     vec![],
+                    &[],
                     crate::model_picker::FreeTask::Coding,
                     None,
                 );
@@ -1093,6 +1147,7 @@ mod tests {
                     vec![],
                     vec![],
                     vec![],
+                    &[],
                     crate::model_picker::FreeTask::All,
                     None,
                 );
@@ -1118,12 +1173,12 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut state = ContextVizState::new();
         state.open();
-        // A real inspection: poolside at Medium is enabled-by-default with a
-        // max_tokens cap — exercises mode + wire + cap + warning lines.
-        let upstream = clawde_api::providers::free::catalog_entry("poolside");
+        // A real inspection: zai at Medium has a max_tokens cap — exercises
+        // mode + wire + cap + warning lines.
+        let upstream = clawde_api::providers::free::catalog_entry("zai");
         let insp = inspect_thinking(
-            "poolside",
-            "poolside/laguna-s-2.1",
+            "zai",
+            "glm-4.7-flash",
             Some(clawde_core::effort::EffortLevel::Medium),
             None,
             Some(20_000),
@@ -1147,6 +1202,7 @@ mod tests {
                     vec![],
                     vec![],
                     vec![],
+                    &[],
                     crate::model_picker::FreeTask::All,
                     Some(&insp),
                 );
@@ -1163,11 +1219,52 @@ mod tests {
         assert!(content.contains("Thinking"), "got: {content}");
         assert!(content.contains("Mode: enabled"), "got: {content}");
         assert!(content.contains("Max tokens cap: 8192"), "got: {content}");
-        // The poolside cap warning is listed under the section.
+        // The upstream cap warning is listed under the section.
         assert!(
             content.contains("\u{26a0}") || content.contains("clamp"),
             "warning row present: {content}"
         );
+    }
+
+    #[test]
+    fn context_viz_renders_category_breakdown() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let mut state = ContextVizState::new();
+        state.open();
+        let messages = vec![clawde_core::types::Message::user("hello from the user")];
+        terminal
+            .draw(|frame| {
+                render_context_viz(
+                    frame,
+                    &state,
+                    frame.area(),
+                    500,
+                    200_000,
+                    vec![],
+                    0.0,
+                    1,
+                    1,
+                    0,
+                    0,
+                    vec![],
+                    vec![],
+                    vec![],
+                    &messages,
+                    crate::model_picker::FreeTask::All,
+                    None,
+                );
+            })
+            .unwrap();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .clone()
+            .content()
+            .iter()
+            .map(|c| c.symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert!(content.contains("Context breakdown"), "got: {content}");
+        assert!(content.contains("Conversation history"), "got: {content}");
     }
 
     #[test]
@@ -1192,6 +1289,7 @@ mod tests {
                     vec![],
                     vec![],
                     vec![],
+                    &[],
                     crate::model_picker::FreeTask::All,
                     None,
                 );

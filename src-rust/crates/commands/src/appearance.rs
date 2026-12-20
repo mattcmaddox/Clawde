@@ -324,7 +324,7 @@ impl SlashCommand for OutputStyleCommand {
 
     async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {
         let arg = args.trim();
-        let valid_styles = available_output_style_names();
+        let valid_styles = available_output_style_names_for(ctx.config.project_dir.as_deref());
         let current = current_output_style_name(&ctx.config);
 
         if arg.is_empty() {

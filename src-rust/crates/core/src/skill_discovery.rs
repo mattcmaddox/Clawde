@@ -4,9 +4,11 @@
 //! Search priority (first match wins for a given skill name):
 //!   1. Project `.clawde/skills/` — walk up from `cwd`
 //!   2. Project `.agents/skills/`  — walk up from `cwd`
-//!   3. Global `~/.clawde/skills/`
-//!   4. Configured extra paths from `SkillsConfig.paths`
-//!   5. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
+//!   3. Project legacy `.clawde/commands/` — walk up from `cwd`
+//!   4. Global `~/.clawde/skills/`
+//!   5. Global legacy `~/.clawde/commands/`
+//!   6. Configured extra paths from `SkillsConfig.paths`
+//!   7. Git-URL repos from `SkillsConfig.urls` (cloned once, then cached)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,10 +72,20 @@ pub fn parse_skill_file(content: &str, path: &Path) -> Option<DiscoveredSkill> {
     };
 
     let name = name.unwrap_or_else(|| {
-        path.file_stem()
+        let stem = path
+            .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("unnamed")
-            .to_string()
+            .unwrap_or("unnamed");
+        // `<name>/SKILL.md` takes its name from the directory, not "SKILL".
+        if stem.eq_ignore_ascii_case("skill") {
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(stem)
+                .to_string()
+        } else {
+            stem.to_string()
+        }
     });
     let description = description.unwrap_or_else(|| "Custom skill".to_string());
 
@@ -93,9 +105,30 @@ pub fn parse_skill_file(content: &str, path: &Path) -> Option<DiscoveredSkill> {
 // Directory scanning
 // ---------------------------------------------------------------------------
 
-/// Scan a single directory for `*.md` skill files.
+/// Read one markdown skill file, logging read errors.
+fn read_skill_file(path: &Path) -> Option<DiscoveredSkill> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => parse_skill_file(&content, path),
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "skill_discovery: read failed");
+            None
+        }
+    }
+}
+
+/// Scan a skill root for `*.md` files and `<name>/SKILL.md` subdirectories.
+/// A single markdown file path is also accepted (manifest-declared skill
+/// files).
 fn scan_dir(dir: &Path) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
+    if dir.is_file() {
+        if dir.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Some(skill) = read_skill_file(dir) {
+                skills.push(skill);
+            }
+        }
+        return skills;
+    }
     if !dir.is_dir() {
         return skills;
     }
@@ -110,16 +143,19 @@ fn scan_dir(dir: &Path) -> Vec<DiscoveredSkill> {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            match std::fs::read_to_string(&path) {
-                Ok(content) => {
-                    if let Some(skill) = parse_skill_file(&content, &path) {
+        if path.is_dir() {
+            for file_name in ["SKILL.md", "skill.md"] {
+                let candidate = path.join(file_name);
+                if candidate.is_file() {
+                    if let Some(skill) = read_skill_file(&candidate) {
                         skills.push(skill);
                     }
+                    break;
                 }
-                Err(err) => {
-                    tracing::debug!(path = %path.display(), error = %err, "skill_discovery: read failed");
-                }
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            if let Some(skill) = read_skill_file(&path) {
+                skills.push(skill);
             }
         }
     }
@@ -138,6 +174,16 @@ fn scan_dir(dir: &Path) -> Vec<DiscoveredSkill> {
 pub fn discover_skills(
     cwd: &Path,
     config_skills: &crate::config::SkillsConfig,
+) -> HashMap<String, DiscoveredSkill> {
+    discover_skills_with_roots(cwd, config_skills, &[])
+}
+
+/// Like [`discover_skills`], plus `extra_roots` (for example plugin skill
+/// directories or files) scanned after configured paths and before git URLs.
+pub fn discover_skills_with_roots(
+    cwd: &Path,
+    config_skills: &crate::config::SkillsConfig,
+    extra_roots: &[PathBuf],
 ) -> HashMap<String, DiscoveredSkill> {
     let mut all: HashMap<String, DiscoveredSkill> = HashMap::new();
     let mut warn_duplicates: Vec<String> = Vec::new();
@@ -164,6 +210,9 @@ pub fn discover_skills(
         loop {
             add(scan_dir(&dir.join(".clawde").join("skills")));
             add(scan_dir(&dir.join(".agents").join("skills")));
+            // Legacy prompt-command folder: read so old commands keep working;
+            // new files belong in `.clawde/skills/`.
+            add(scan_dir(&dir.join(".clawde").join("commands")));
             match dir.parent() {
                 Some(parent) if parent != dir => dir = parent,
                 _ => break,
@@ -171,10 +220,10 @@ pub fn discover_skills(
         }
     }
 
-    // ---- 2. Global skills: <clawde home>/skills/ ---------------------------
-    add(scan_dir(
-        &crate::config::Settings::config_dir().join("skills"),
-    ));
+    // ---- 2. Global skills: <clawde home>/skills/ + legacy commands/ --------
+    let global_dir = crate::config::Settings::config_dir();
+    add(scan_dir(&global_dir.join("skills")));
+    add(scan_dir(&global_dir.join("commands")));
 
     // ---- 3. Configured extra paths ------------------------------------------
     for path_str in &config_skills.paths {
@@ -185,6 +234,11 @@ pub fn discover_skills(
             cwd.join(path)
         };
         add(scan_dir(&path));
+    }
+
+    // ---- 3b. Extra roots (plugin skills) ------------------------------------
+    for root in extra_roots {
+        add(scan_dir(root));
     }
 
     // ---- 4. Git URL skills (cached) -----------------------------------------
@@ -357,6 +411,48 @@ mod tests {
         assert!(skills.is_empty());
     }
 
+    #[test]
+    fn test_scan_dir_reads_skill_md_subdirectory() {
+        let tmp = make_temp_dir();
+        let skill_dir = tmp.path().join("nested-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        write_file(
+            &skill_dir,
+            "SKILL.md",
+            "---\ndescription: Nested\n---\nDo nested.",
+        );
+        let skills = scan_dir(tmp.path());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "nested-skill");
+        assert_eq!(skills[0].description, "Nested");
+    }
+
+    #[test]
+    fn test_discover_with_extra_roots_reads_file_and_dir() {
+        let tmp = make_temp_dir();
+        let extra = make_temp_dir();
+        let plugin_file = extra.path().join("plugin-skill.md");
+        write_file(
+            extra.path(),
+            "plugin-skill.md",
+            "---\nname: plugin-skill\n---\nPlugin.",
+        );
+        let dir_root = extra.path().join("dir-root");
+        std::fs::create_dir_all(dir_root.join("pkg")).unwrap();
+        write_file(
+            &dir_root,
+            "pkg/SKILL.md",
+            "---\ndescription: Pkg\n---\nPkg body.",
+        );
+        let discovered = discover_skills_with_roots(
+            tmp.path(),
+            &crate::config::SkillsConfig::default(),
+            &[plugin_file, dir_root.join("pkg")],
+        );
+        assert!(discovered.contains_key("plugin-skill"));
+        assert!(discovered.contains_key("pkg"));
+    }
+
     // ---- discover_skills ----------------------------------------------------
 
     #[test]
@@ -392,6 +488,44 @@ mod tests {
         };
         let discovered = discover_skills(tmp.path(), &config);
         assert!(discovered.contains_key("extra"));
+    }
+
+    #[test]
+    fn test_discover_legacy_commands_dir() {
+        let tmp = make_temp_dir();
+        let commands_dir = tmp.path().join(".clawde").join("commands");
+        std::fs::create_dir_all(&commands_dir).unwrap();
+        write_file(
+            &commands_dir,
+            "legacy-cmd.md",
+            "---\nname: legacy-cmd\ndescription: Legacy command\n---\nDo legacy.",
+        );
+
+        let discovered = discover_skills(tmp.path(), &crate::config::SkillsConfig::default());
+        assert!(discovered.contains_key("legacy-cmd"));
+        assert_eq!(discovered["legacy-cmd"].description, "Legacy command");
+    }
+
+    #[test]
+    fn test_skills_dir_shadows_legacy_commands_dir() {
+        let tmp = make_temp_dir();
+        let skills_dir = tmp.path().join(".clawde").join("skills");
+        let commands_dir = tmp.path().join(".clawde").join("commands");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::create_dir_all(&commands_dir).unwrap();
+        write_file(
+            &skills_dir,
+            "shadow-test.md",
+            "---\nname: shadow-test\ndescription: from skills\n---\nSkills.",
+        );
+        write_file(
+            &commands_dir,
+            "shadow-test.md",
+            "---\nname: shadow-test\ndescription: from commands\n---\nCommands.",
+        );
+
+        let discovered = discover_skills(tmp.path(), &crate::config::SkillsConfig::default());
+        assert_eq!(discovered["shadow-test"].description, "from skills");
     }
 
     #[test]

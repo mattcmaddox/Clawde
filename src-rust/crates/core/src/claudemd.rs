@@ -118,6 +118,12 @@ pub fn parse_frontmatter(content: &str) -> (MemoryFrontmatter, &str) {
 /// Maximum @include nesting depth.
 const MAX_INCLUDE_DEPTH: usize = 10;
 
+/// Maximum size of a memory file (top-level or @include). 64 KB fits the
+/// repository's own AGENTS.md with a little headroom while still bounding
+/// prompt growth.
+const MAX_MEMORY_FILE_BYTES: usize = 64 * 1024;
+const MAX_MEMORY_FILE_KB: usize = MAX_MEMORY_FILE_BYTES / 1024;
+
 /// Expand @include directives in content.
 /// Circular references are detected via `visited` set.
 pub fn expand_includes(
@@ -154,10 +160,10 @@ pub fn expand_includes(
             }
             if let Ok(included) = std::fs::read_to_string(&include_path) {
                 // Check max size.
-                if included.len() > 40 * 1024 {
+                if included.len() > MAX_MEMORY_FILE_BYTES {
                     result.push_str(&format!(
-                        "<!-- @include {} exceeds 40KB limit -->\n",
-                        path_str
+                        "<!-- @include {} exceeds {}KB limit -->\n",
+                        path_str, MAX_MEMORY_FILE_KB
                     ));
                     continue;
                 }
@@ -185,13 +191,15 @@ pub fn expand_includes(
 // Loading API
 // ---------------------------------------------------------------------------
 
-const MAX_FILE_SIZE: u64 = 40 * 1024; // 40 KB
-
-/// Load a single AGENTS.md file (respects MAX_FILE_SIZE, expands @includes).
+/// Load a single AGENTS.md file (respects the size limit, expands @includes).
 pub fn load_memory_file(path: &Path, scope: MemoryScope) -> Option<MemoryFileInfo> {
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_FILE_SIZE {
-        eprintln!("WARNING: {} exceeds 40KB limit, skipping", path.display());
+    if meta.len() > MAX_MEMORY_FILE_BYTES as u64 {
+        eprintln!(
+            "WARNING: {} exceeds {}KB limit, skipping",
+            path.display(),
+            MAX_MEMORY_FILE_KB
+        );
         return None;
     }
     let raw = std::fs::read_to_string(path).ok()?;
@@ -352,6 +360,21 @@ mod tests {
             .collect();
         assert_eq!(project.len(), 1);
         assert!(project[0].path.ends_with("CLAUDE.md"));
+    }
+
+    #[test]
+    fn memory_file_limit_allows_64kb_and_skips_larger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fits = tmp.path().join("fits.md");
+        std::fs::write(&fits, "a".repeat(60 * 1024)).unwrap();
+        assert!(
+            load_memory_file(&fits, MemoryScope::Project).is_some(),
+            "a file between 40 KB and 64 KB must load"
+        );
+
+        let too_big = tmp.path().join("too-big.md");
+        std::fs::write(&too_big, "a".repeat(MAX_MEMORY_FILE_BYTES + 1)).unwrap();
+        assert!(load_memory_file(&too_big, MemoryScope::Project).is_none());
     }
 
     #[test]

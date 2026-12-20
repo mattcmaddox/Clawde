@@ -337,7 +337,7 @@ pub fn extract_retry_after(resp: &reqwest::Response) -> Option<u64> {
     resp.headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
+        .and_then(crate::time_extract::extract_retry_after_header)
 }
 
 /// Parse error response with optional Retry-After header.
@@ -378,12 +378,8 @@ mod tests {
         let secs = err
             .retry_after_secs()
             .expect("a 20h54m cap must not parse as an absent hint");
-        // 20h is the unit the parser matches; the trailing 54m is not part of
-        // that token. Assert the order of magnitude, not the exact minute.
-        assert!(
-            (70_000..=73_000).contains(&secs),
-            "expected ~20h (72_000s), got {secs}s"
-        );
+        // Both components must be parsed and summed: 20h + 54m = 75,240s.
+        assert_eq!(secs, 75_240, "expected exact 20h54m, got {secs}s");
     }
 
     #[test]

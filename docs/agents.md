@@ -134,6 +134,10 @@ Define custom agents in `~/.clawde/settings.json` under the `agents` key. Custom
 | `visible` | bool | Whether to show in `/agents` output. Default: `true`. |
 | `max_turns` | number or null | Maximum agentic turns. Null means unlimited. Overrides the global turn budget. |
 | `color` | string | ANSI terminal color for display: `"cyan"`, `"magenta"`, `"green"`, `"yellow"`, `"blue"`, etc. |
+| `tools` | string array | Tool allowlist applied after the access filter. Names are case-insensitive. Empty means every tool the access tier allows. |
+| `memory_scope` | string or null | Memory scope hint. `"none"` stops project-memory injection while the agent is active. Other values (`"project"`, `"user"`, `"local"`) keep the current project store for now and carry no separate effect yet. |
+
+Markdown agent files under `.clawde/agents/` and `~/.clawde/agents/` use the same names in frontmatter (`tools`, `memory_scope`). Plugin agents appear with the source `plugin: <name>` and rank below settings and above built-ins.
 
 Use the agent with the `--agent` flag:
 

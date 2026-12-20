@@ -18,8 +18,10 @@ permissions:
 
 # Dispatched by `scripts/build.sh release` (via `gh workflow run`) after the
 # GitHub Release exists; can also be run manually from the Actions UI. The
-# static concurrency group serializes any accidental double-dispatch — the
-# second run no-ops benignly because the version is already on the registry.
+# static concurrency group serializes any accidental double-dispatch, and the
+# registry probe below makes the second run skip instead of failing: npm
+# rejects a re-publish of an existing version with EPUBLISHCONFLICT, so the
+# guard — not concurrency — is what turns the duplicate into a green no-op.
 concurrency:
   group: npm-publish
   cancel-in-progress: false
@@ -105,7 +107,28 @@ jobs:
           "
           echo "Publishing clawde@${VERSION}"
 
+      - name: Check registry for an existing publish
+        id: registry
+        env:
+          # setup-node wrote an ${NODE_AUTH_TOKEN} placeholder into .npmrc;
+          # without a value every npm invocation fails on the substitution
+          # even though reading a public version needs no auth.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          # `npm view` exits non-zero for an unpublished version, so the empty
+          # result below is the "not published yet" case, not an error.
+          EXISTING="$(npm view "clawde@${VERSION}" version 2>/dev/null || true)"
+          if [[ -n "$EXISTING" ]]; then
+            echo "::notice::clawde@${VERSION} is already published; skipping publish."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish to npm
+        if: steps.registry.outputs.published != 'true'
         working-directory: npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -57,11 +57,15 @@ impl Bucket {
     }
 }
 
-/// Per-key rate-limit state.
+/// Per-key rate-limit state. The caps are stored so a configuration change
+/// (for example a virtual key cap edited and the config reloaded) rebuilds the
+/// buckets instead of leaving the key on its first-use limits.
 #[derive(Debug)]
 struct KeyState {
     rpm: Bucket,
     tpm: Bucket,
+    rpm_limit: u32,
+    tpm_limit: u32,
 }
 
 /// Per-key rate limiter with lazy bucket allocation.
@@ -101,9 +105,9 @@ impl RateLimiter {
         self.check_with_limits(key, tokens_estimate, self.rpm_limit, self.tpm_limit)
     }
 
-    /// Check a request against per-key RPM + TPM caps. The limits apply when
-    /// the key's buckets are first allocated; a key keeps its buckets for the
-    /// lifetime of the limiter.
+    /// Check a request against per-key RPM + TPM caps. If the caps changed
+    /// since the buckets were allocated, the buckets are rebuilt with the new
+    /// capacities so a changed limit takes effect without a restart.
     pub fn check_with_limits(
         &self,
         key: &str,
@@ -115,12 +119,22 @@ impl RateLimiter {
             .keys
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let rpm_limit = rpm_limit as f64;
-        let tpm_limit = tpm_limit as f64;
+        let rpm_limit_f = rpm_limit as f64;
+        let tpm_limit_f = tpm_limit as f64;
         let state = keys.entry(key.to_string()).or_insert_with(|| KeyState {
-            rpm: Bucket::new(rpm_limit, rpm_limit),
-            tpm: Bucket::new(tpm_limit, tpm_limit),
+            rpm: Bucket::new(rpm_limit_f, rpm_limit_f),
+            tpm: Bucket::new(tpm_limit_f, tpm_limit_f),
+            rpm_limit,
+            tpm_limit,
         });
+        if state.rpm_limit != rpm_limit || state.tpm_limit != tpm_limit {
+            *state = KeyState {
+                rpm: Bucket::new(rpm_limit_f, rpm_limit_f),
+                tpm: Bucket::new(tpm_limit_f, tpm_limit_f),
+                rpm_limit,
+                tpm_limit,
+            };
+        }
         if !state.rpm.try_consume(1.0) {
             return RateLimitOutcome::RpmExhausted(state.rpm.seconds_until(1.0));
         }
@@ -274,6 +288,24 @@ mod tests {
         }
         // A key using the gateway defaults is unaffected by the scoped cap.
         assert_eq!(limiter.check("other", 10), RateLimitOutcome::Allowed);
+    }
+
+    #[test]
+    fn changed_limits_rebuild_the_buckets() {
+        let limiter = RateLimiter::new(100, 10_000);
+        assert_eq!(
+            limiter.check_with_limits("vk", 10, 1, 10_000),
+            RateLimitOutcome::Allowed
+        );
+        assert!(matches!(
+            limiter.check_with_limits("vk", 10, 1, 10_000),
+            RateLimitOutcome::RpmExhausted(_)
+        ));
+        // Raising the cap rebuilds the one-token bucket and allows the request.
+        assert_eq!(
+            limiter.check_with_limits("vk", 10, 5, 10_000),
+            RateLimitOutcome::Allowed
+        );
     }
 
     #[test]

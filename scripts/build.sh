@@ -13,7 +13,7 @@
 #   ./build.sh run                 build debug + run clawde (pass args after --)
 #   ./build.sh build-one <id>      build a single platform leg
 #   ./build.sh build-all           build every leg this machine can
-#   ./build.sh package             assemble dist/: archives + SHA256SUMS
+#   ./build.sh package             assemble dist/: archives + SHA256SUMS + SHA256SUMS.sig
 #   ./build.sh release --version vX.Y.Z [--publish-only] [--no-commit] [--dry-run]
 #   ./build.sh targets             show which cross targets are ready
 #   ./build.sh clean               remove build artifacts
@@ -217,6 +217,39 @@ require_cross() {
   (requires Docker running)"
 }
 
+# Release signing key (PKCS#8 PEM, Ed25519). Defaults to the gitignored
+# .local/ path; set CLAWDE_RELEASE_SIGNING_KEY_FILE to use another file.
+release_signing_key_path() {
+    echo "${CLAWDE_RELEASE_SIGNING_KEY_FILE:-$REPO_ROOT/.local/release-signing-key.pem}"
+}
+
+require_signing_key() {
+    local key
+    key="$(release_signing_key_path)"
+    command -v openssl >/dev/null 2>&1 || die "openssl is required to sign releases."
+    [[ -f "$key" ]] || die "release signing key not found at $key.
+  Generate one with scripts/release-keygen.sh, or set CLAWDE_RELEASE_SIGNING_KEY_FILE."
+    echo "$key"
+}
+
+sign_checksums() {
+    local key pub
+    key="$(require_signing_key)"
+    [[ -f "$DIST_DIR/SHA256SUMS" ]] || die "SHA256SUMS is missing; cannot sign it."
+    (cd "$DIST_DIR" && openssl pkeyutl -sign -inkey "$key" -rawin \
+        -in SHA256SUMS -out SHA256SUMS.sig) \
+        || die "failed to sign SHA256SUMS"
+    pub="$(mktemp)"
+    if ! openssl pkey -in "$key" -pubout -out "$pub" >/dev/null 2>&1 \
+        || ! openssl pkeyutl -verify -pubin -inkey "$pub" -rawin \
+            -in "$DIST_DIR/SHA256SUMS" -sigfile "$DIST_DIR/SHA256SUMS.sig" >/dev/null 2>&1; then
+        rm -f "$pub"
+        die "release signature failed its self-check"
+    fi
+    rm -f "$pub"
+    echo ":: SHA256SUMS.sig written"
+}
+
 archive_name() {  # $1 = id → e.g. clawde-linux-x86_64.tar.gz
     echo "$BIN_NAME-$1.tar.gz"
 }
@@ -337,6 +370,7 @@ package() {
         # Hash into a temp name first so SHA256SUMS never hashes itself.
         (cd "$DIST_DIR" && sha256sum * > .SHA256SUMS.tmp && mv .SHA256SUMS.tmp SHA256SUMS)
         echo ":: SHA256SUMS written"
+        sign_checksums
     fi
 
     echo ":: $found packaged, $missing missing"
@@ -379,6 +413,7 @@ release() {
     # ── 1. Preflight ──────────────────────────────────────────────────
     [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || die "release requires --version vMAJOR.MINOR.PATCH"
+    require_signing_key >/dev/null
     if (( publish_only )); then
         echo ":: Publishing $version from existing dist/ artifacts."
     else

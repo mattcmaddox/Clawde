@@ -6,7 +6,7 @@
 
 use crate::{CommandContext, CommandResult, SlashCommand};
 use async_trait::async_trait;
-use clawde_core::modes::{all_modes, apply_mode, find_mode};
+use clawde_core::modes::{all_modes_for_project, apply_mode, find_mode};
 
 pub struct ModeCommand;
 
@@ -82,8 +82,10 @@ impl SlashCommand for ModeCommand {
             return self.show_status(ctx);
         }
 
-        // Resolve the mode from built-ins + user-defined.
-        let modes = all_modes(&ctx.working_dir);
+        // Resolve the mode from built-ins + user-defined (global and project).
+        let project_root = clawde_core::git_utils::project_root(&ctx.working_dir);
+        let modes =
+            all_modes_for_project(&clawde_core::config::Settings::config_dir(), &project_root);
         let Some(mode) = find_mode(&modes, name) else {
             let available: Vec<&str> = modes.iter().map(|m| m.name.as_str()).collect();
             return CommandResult::Error(format!(
@@ -164,7 +166,9 @@ impl SlashCommand for ModeCommand {
 impl ModeCommand {
     fn show_status(&self, ctx: &CommandContext) -> CommandResult {
         let current = ctx.config.mode.as_deref().unwrap_or("default");
-        let modes = all_modes(&ctx.working_dir);
+        let project_root = clawde_core::git_utils::project_root(&ctx.working_dir);
+        let modes =
+            all_modes_for_project(&clawde_core::config::Settings::config_dir(), &project_root);
         let mut out = format!("Current mode: {}\n\nAvailable presets:\n", current);
         for mode in &modes {
             let marker = if mode.name == current { " *" } else { "" };
@@ -315,6 +319,35 @@ mod tests {
         // A later persistent switch cancels the pending one-turn revert.
         let _ = ModeCommand.execute("fast", &mut c).await;
         assert!(c.transient_prev_config.is_none());
+    }
+
+    #[tokio::test]
+    async fn project_custom_mode_is_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let modes_dir = dir.path().join(".clawde").join("modes");
+        std::fs::create_dir_all(&modes_dir).unwrap();
+        std::fs::write(
+            modes_dir.join("review.json"),
+            r#"{"name":"review","label":"Review","description":"Project review mode"}"#,
+        )
+        .unwrap();
+        let mut c = ctx();
+        c.working_dir = dir.path().to_path_buf();
+
+        let result = ModeCommand.execute("review", &mut c).await;
+        match result {
+            CommandResult::ConfigChangeMessage(new_cfg, msg) => {
+                assert!(msg.contains("Review"), "{msg}");
+                assert_eq!(new_cfg.mode.as_deref(), Some("review"));
+            }
+            other => panic!("expected ConfigChangeMessage, got {:?}", other),
+        }
+
+        let status = ModeCommand.execute("", &mut c).await;
+        match status {
+            CommandResult::Message(msg) => assert!(msg.contains("review"), "{msg}"),
+            other => panic!("expected Message, got {:?}", other),
+        }
     }
 
     #[test]

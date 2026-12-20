@@ -696,6 +696,8 @@ pub struct ToolContext {
     pub provider_registry: Option<std::sync::Arc<clawde_api::ProviderRegistry>>,
     /// Managed agent (manager-executor) configuration, if active.
     pub managed_agent_config: Option<clawde_core::config::ManagedAgentConfig>,
+    /// Shared run budget when managed agents or a USD cap are active.
+    pub run_budget: Option<Arc<clawde_core::RunBudget>>,
     /// Current session thinking-effort override. `run_query_loop` rebinds this
     /// from the loop's `QueryConfig` so sub-agents inherit the parent's effort.
     pub effort: Option<clawde_core::effort::EffortLevel>,
@@ -1620,6 +1622,7 @@ mod tests {
             config: Config::default(),
             provider_registry: None,
             managed_agent_config: None,
+            run_budget: None,
             effort: None,
             completion_notifier: None,
             pending_permissions: None,
@@ -2105,6 +2108,7 @@ mod tests {
             config: clawde_core::config::Config::default(),
             provider_registry: None,
             managed_agent_config: None,
+            run_budget: None,
             effort: None,
             completion_notifier: None,
             pending_permissions: None,

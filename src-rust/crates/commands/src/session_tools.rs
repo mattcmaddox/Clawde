@@ -25,105 +25,98 @@ impl SlashCommand for SkillsCommand {
         vec!["skill"]
     }
     fn description(&self) -> &str {
-        "List available skills in .clawde/commands/"
+        "List available skills in .clawde/skills/ and configured sources"
     }
 
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
-        let mut found: Vec<String> = Vec::new();
-        let dirs = [
-            ctx.working_dir.join(".clawde").join("commands"),
-            clawde_core::config::Settings::config_dir().join("commands"),
-        ];
+        // One discovery path: canonical .clawde/skills/, .agents/skills/,
+        // legacy .clawde/commands/, configured paths/URLs, plus bundled
+        // precedence handled at dispatch. Plugin skills are added below.
+        let discovered = clawde_core::discover_skills(&ctx.working_dir, &ctx.config.skills);
+        let mut rows: Vec<(String, String)> = discovered
+            .iter()
+            .map(|(name, skill)| {
+                (
+                    name.clone(),
+                    format!(
+                        "  /{} — {} ({})",
+                        name,
+                        skill.description,
+                        skill.source_path.display()
+                    ),
+                )
+            })
+            .collect();
 
-        for dir in &dirs {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.extension().is_some_and(|e| e == "md") {
-                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                            let name = stem.to_string();
-                            if !found.contains(&name) {
-                                found.push(name);
-                            }
+        // Include skills contributed by installed plugins (implicit dirs plus
+        // manifest-declared entries; entries may be files or directories).
+        if let Some(registry) = clawde_plugins::global_plugin_registry() {
+            for asset in registry.all_skill_assets() {
+                let skill_root = asset.path;
+                let mut push_skill = |name: String, path: &std::path::Path| {
+                    if !rows.iter().any(|(n, _)| n == &name) {
+                        rows.push((
+                            name.clone(),
+                            format!(
+                                "  /{} — plugin skill [plugin: {}] ({})",
+                                name,
+                                asset.plugin_name,
+                                path.display()
+                            ),
+                        ));
+                    }
+                };
+                if skill_root.is_file() {
+                    if skill_root.extension().is_some_and(|e| e == "md") {
+                        if let Some(name) = skill_root
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_string)
+                        {
+                            push_skill(name, &skill_root);
                         }
                     }
-                }
-            }
-        }
-
-        // Include skills contributed by installed plugins.
-        if let Some(registry) = clawde_plugins::global_plugin_registry() {
-            for skill_dir in registry.all_skill_paths() {
-                if let Ok(entries) = std::fs::read_dir(&skill_dir) {
+                } else if let Ok(entries) = std::fs::read_dir(&skill_root) {
                     for entry in entries.flatten() {
                         let p = entry.path();
                         // Skills can be individual .md files or subdirs with SKILL.md.
-                        if p.is_dir() {
+                        let name = if p.is_dir() {
                             if p.join("SKILL.md").exists() || p.join("skill.md").exists() {
-                                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                                    let skill_name = name.to_string();
-                                    if !found.contains(&skill_name) {
-                                        found.push(skill_name);
-                                    }
-                                }
+                                p.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                            } else {
+                                None
                             }
                         } else if p.extension().is_some_and(|e| e == "md") {
-                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                                let name = stem.to_string();
-                                if !found.contains(&name) {
-                                    found.push(name);
-                                }
-                            }
+                            p.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                        } else {
+                            None
+                        };
+                        if let Some(name) = name {
+                            push_skill(name, &skill_root);
                         }
                     }
                 }
             }
         }
 
-        // Include discovered skills from .clawde/skills/ and configured paths/URLs.
-        let discovered = clawde_core::discover_skills(&ctx.working_dir, &ctx.config.skills);
-
-        let mut output = if found.is_empty() && discovered.is_empty() {
+        if rows.is_empty() {
             return CommandResult::Message(
-                "No skills found.\nCreate .md files in .clawde/commands/ to define skills.\n\
-                 Example: .clawde/commands/review.md"
+                "No skills found.\nCreate .md files in .clawde/skills/ or ~/.clawde/skills/ to define skills.\n\
+                 Example: .clawde/skills/review.md"
                     .to_string(),
             );
-        } else if found.is_empty() {
-            String::new()
-        } else {
-            found.sort();
-            format!(
-                "Available skills ({}):\n{}",
-                found.len(),
-                found
-                    .iter()
-                    .map(|s| format!("  /{}", s))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        };
-
-        if !discovered.is_empty() {
-            let mut disc_list: Vec<(&String, &clawde_core::DiscoveredSkill)> =
-                discovered.iter().collect();
-            disc_list.sort_by_key(|(name, _)| name.as_str());
-
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(&format!("\nDiscovered skills ({}):\n", disc_list.len()));
-            for (name, skill) in disc_list {
-                output.push_str(&format!(
-                    "  /{} — {} ({})\n",
-                    name,
-                    skill.description,
-                    skill.source_path.display()
-                ));
-            }
         }
 
-        CommandResult::Message(output.trim_end().to_string())
+        rows.sort_by_key(|a| a.0.to_lowercase());
+        let mut out = format!("Available skills ({}):\n", rows.len());
+        out.push_str(
+            &rows
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        CommandResult::Message(out)
     }
 }
 

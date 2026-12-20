@@ -553,11 +553,6 @@ impl OllamaConfigDialogState {
         raw
     }
 
-    /// Compatibility alias for the pre-expansion common-options accessor.
-    pub fn common_options_map(&self) -> serde_json::Map<String, serde_json::Value> {
-        self.options_map()
-    }
-
     /// The effective-options preview rows (label, applied status) from
     /// the centralized helper — spec §Option defaults and UI priorities.
     pub fn effective_preview_rows(&self) -> Vec<(String, String)> {

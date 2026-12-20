@@ -35,7 +35,7 @@ pub struct ColorPalette {
     pub border: Color,
     /// The active model name shown in the prompt status line.
     pub model_name: Color,
-    /// Muted hint / shortcut text (e.g. "? shortcuts · Ctrl+/ keys").
+    /// Muted hint / shortcut text (e.g. "? · Ctrl+/").
     pub hint: Color,
     /// Effort-level indicator in the status line (thinking level).
     pub effort: Color,

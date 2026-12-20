@@ -11,8 +11,7 @@ use clawde_core::types::{Message, MessageContent, Role};
 pub(crate) const MODE_REMINDER_PREFIX: &str = "<system-reminder>Mode: ";
 
 /// Injected when Plan Mode ends so the model knows writes are allowed again.
-pub(crate) const PLAN_OFF_REMINDER: &str =
-    "<system-reminder>Mode: plan mode ended; read, write, and command tools are available again.</system-reminder>";
+pub(crate) const PLAN_OFF_REMINDER: &str = "<system-reminder>Mode: plan mode ended; read, write, and command tools are available again.</system-reminder>";
 
 /// Whether `text` is a mode reminder injected by this module.
 pub(crate) fn is_mode_reminder_text(text: &str) -> bool {

@@ -1,7 +1,7 @@
 {
   "threshold": 0.85,
   "judge": {
-    "rubric": "Enumerate all 11 FREE_CATALOG upstream ids in fallback priority order (github-copilot, poolside, nvidia, cerebras, google, cloudflare, groq, cline, opencode-zen, zai, openrouter). State the default model for each of the first three upstreams. Identify the last-resort Tier 4 upstream and what its note says about credits. Explain what the fallback_models field does and which two catalog entries use it. Dock points for missing, misordered, or fabricated upstream ids, wrong default models, vague answers, and refusals.",
+    "rubric": "Enumerate all 8 FREE_CATALOG upstream ids in fallback priority order (github-copilot, nvidia, google, cloudflare, groq, cline, zai, openrouter). State the default model for each of the first three upstreams. Identify the last-resort Tier 4 upstream and what its note says about credits. Explain what the fallback_models field does and which two catalog entries use it. Dock points for missing, misordered, or fabricated upstream ids, wrong default models, vague answers, and refusals.",
     "min_score": 0.15
   },
   "assert": [

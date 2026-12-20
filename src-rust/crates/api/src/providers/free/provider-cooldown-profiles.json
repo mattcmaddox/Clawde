@@ -8,14 +8,14 @@
       "max_cooldown_secs": 300,
       "respects_retry_after": true,
       "limit_scope": "per-model",
-      "notes": "RPM: 30-60, TPM: 6K-30K, per-model. Verified 2026-09-27: the free-plan limits table is keyed by MODEL ID with distinct RPM/RPD/TPM/TPD per row. IMPORTANT: 'Rate limits apply at the organization level, not individual users' — so a second Groq API key does NOT grant a second quota, it only avoids per-key auth/rate-limit bookkeeping. Headers: x-ratelimit-limit-requests (always RPD), x-ratelimit-limit-tokens (always TPM), -remaining- and -reset- variants, plus retry-after only on a 429."
+      "notes": "Updated 2026-12-18: console /settings/limits and dated Dec 14-18 reports put the free tier at 10 RPM, 100 RPD, 8K TPM and 200K TPD PER MODEL, org-wide (a second key does not add quota), cached tokens excluded, daily reset at the UTC day boundary. The public docs table still shows 30 RPM / 1K RPD; the console is the tie-breaker. Headers: x-ratelimit-limit-requests (RPD), x-ratelimit-limit-tokens (TPM), -remaining- and -reset- variants (reset values are Go-style composite durations such as 2m59.56s), plus retry-after only on a 429."
     },
     "nvidia": {
       "rate_limit_cooldown_secs": 90,
       "server_error_cooldown_secs": 60,
       "max_cooldown_secs": 600,
       "respects_retry_after": false,
-      "notes": "VERIFIED 2026-09-27 by burst probe and cross-checked against documentation. SCOPE: the limit is per ACCOUNT / per API KEY, shared across models - confirmed twice over. A concurrent burst of 60x gpt-oss-20b gave 33 ok / 27 x 429, and an immediate burst of 60x nemotron-3.5-lightning-30b-a3b on the SAME key gave 11 ok / 43 x 429, so switching models does not escape it. Third-party profiles agree: 'build.nvidia.com hosted NIM endpoints have per-account / per-API-key rate limits ... specific RPM/TPM numbers are not consistently published'. NUMBER: ~40 RPM is a widely reported DEFAULT - a whole cluster of forum threads are titled 'Request for NVIDIA Build API Rate Limit Increase (40 RPM -> 200 RPM)' - and the ~35 successes per 60s window measured here is consistent with it. But it is NOT a contract and must not be hard-coded: a moderator states the limit is 'dependent on model, use-case and the amount of current overall traffic using the same access', and NVIDIA publishes no universal RPM. Note the traffic clause - the ceiling is partly about SHARED capacity, so adding accounts does not multiply headroom the way a per-account quota would.WINDOW: a ~60s sliding window (full recovery by 65s settle, partial at 30s). HEADERS: none - a 200 carries only Nvcf-Reqid and Nvcf-Status, so there is no proactive signal and the liveness cache must stay dispatch-fed. RISK - free-credit exhaustion: 'When free-trial credits on build.nvidia.com are exhausted, requests return an authorization error rather than a throttle.' So exhaustion can surface as 401/403, which the liveness gate reads as Unauthorized and suppresses for terminal_ttl_secs. For a rotating free-credit budget the default 6h is too long; set terminal_ttl_secs here once that is observed. The free/available model list IS authoritative and is not subject to any of this: the catalog API marks PREVIEW=true and DEPRECATION, 41 free endpoints on page 0, which is what fetch_nvidia_catalog_free_models uses."
+      "notes": "Updated 2026-12-18: build.nvidia.com's catalog copy states 'Up to 40 rpm' and '10,000 requests per day'; the FAQ and third-party checks (2026-12-15/17) agree on ~40 RPM for most models and 10K/day per account, shared across models in a sliding ~60s window. Limits vary by model and traffic and are not a contract. SCOPE: per ACCOUNT / per API KEY, shared across models (verified 2026-09-27 by burst probe and confirmed again by third-party profiles); adding keys does not multiply headroom. HEADERS: none - a 200 carries only Nvcf-Reqid and Nvcf-Status, so there is no proactive signal and the liveness cache must stay dispatch-fed. RISK - free-credit exhaustion: 'When free-trial credits on build.nvidia.com are exhausted, requests return an authorization error rather than a throttle.' So exhaustion can surface as 401/403, which the liveness gate reads as Unauthorized and suppresses for terminal_ttl_secs. For a rotating free-credit budget the default 6h is too long; set terminal_ttl_secs here once that is observed. The free/available model list IS authoritative and is not subject to any of this: the catalog API marks PREVIEW=true and DEPRECATION, 41 free endpoints on page 0, which is what fetch_nvidia_catalog_free_models uses."
     },
     "cerebras": {
       "rate_limit_cooldown_secs": 120,
@@ -25,13 +25,6 @@
       "limit_scope": "per-model",
       "no_credits_is_terminal": true,
       "notes": "Verified 2026-09-27: 'Rate limits apply at the organization level, not the user level, and vary based on the model'. The Limits-by-Tier table is keyed by model id (gpt-oss-120b 5 RPM/30K uncached TPM, qwen-3.8-27b 1 RPM/5K uncached TPM), and both the uncached and total TPM buckets are per model — a 429 body says which bucket was exceeded. CAVEAT: there is NO permanently free tier any more. The 'Free Trial' is $5 of credits expiring in 30 days, and it requires a verified payment method. A 402 here means the trial expired, and auth/credit failures are always global cooldowns, so this upstream will eventually hard-fail rather than degrade."
-    },
-    "poolside": {
-      "rate_limit_cooldown_secs": 120,
-      "server_error_cooldown_secs": 60,
-      "max_cooldown_secs": 600,
-      "respects_retry_after": false,
-      "notes": "Free preview tier: 200 requests/hour (matches local_quota_for in catalog.rs). Poolside's rate-limit docs are access-gated, so limit_scope is UNVERIFIED and left at the per-key default — deliberate, because the damaging error is a wrongly-shared bucket. Verify with scripts/probes/limit-scope-probe.py before changing it."
     },
     "zai": {
       "rate_limit_cooldown_secs": 60,
@@ -83,7 +76,7 @@
       "max_cooldown_secs": 300,
       "respects_retry_after": false,
       "limit_scope": "per-model",
-      "notes": "MEASURED 2026-09-27. Each of the 6 models in the recommended-models `free` array has its OWN daily counter; one model hitting its cap does not affect the others. A cap returns 429 INFERENCE_CAP_ERROR 'Daily free limit reached on model <id>. Try again in 20h 54m'. Requires the X-CLIENT-TYPE: cline-sdk header (already sent in production) or every free id 403s with 'only available via Cline product surfaces'. Works at zero credit balance - 402 insufficient_credits is a PAID-model gate and does not block the free ones. cline-pass/* needs a ClinePass subscription (403 ENTITLEMENT_ERROR) and cline-cloud/* is unsupported."
+      "notes": "MEASURED 2026-09-27. Each of the 6 models in the recommended-models `free` array has its OWN daily counter; one model hitting its cap does not affect the others. A cap returns 429 INFERENCE_CAP_ERROR 'Daily free limit reached on model <id>. Try again in 20h 54m'. Requires the X-CLIENT-TYPE: cline-sdk header (already sent in production) or every free id 403s with 'only available via Cline product surfaces'. Works at zero credit balance - 402 insufficient_credits is a PAID-model gate and does not block the free ones. cline-pass/* needs a ClinePass subscription (403 ENTITLEMENT_ERROR) and cline-cloud/* is unsupported. Shutdown announced: hosted providers stop on 2027-01-15 and new sign-ups are closed."
     },
     "opencode-zen": {
       "rate_limit_cooldown_secs": 60,

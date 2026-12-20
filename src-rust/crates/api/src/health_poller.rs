@@ -110,8 +110,8 @@ fn current_free_provider_slot() -> &'static Mutex<Option<Arc<dyn LlmProvider>>> 
 }
 
 /// Publish the free composite the health poller should mutate. Call this on
-/// every (re)build of the free provider — startup, `/refresh`, a routing
-/// change, and any credential mutation. Pass `None` when no free provider is
+/// every (re)build of the free provider — startup, a routing change, and
+/// any credential mutation. Pass `None` when no free provider is
 /// configured so the poller leaves stale state alone.
 pub fn set_current_free_provider(provider: Option<Arc<dyn LlmProvider>>) {
     if let Ok(mut slot) = current_free_provider_slot().lock() {
@@ -174,7 +174,7 @@ pub fn last_sweep_generation() -> u64 {
 ///
 /// The free composite to mutate is not captured here: it is read from
 /// [`set_current_free_provider`] at the start of every sweep, so a rebuild
-/// that installs a new provider (credential change, routing change, `/refresh`)
+/// that installs a new provider (credential change, routing change)
 /// takes effect on the next sweep instead of leaving the poller mutating a
 /// discarded one.
 pub async fn run_health_poller(

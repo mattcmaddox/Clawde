@@ -297,6 +297,22 @@ pub fn all_styles(config_dir: &Path) -> Vec<OutputStyleDef> {
     styles
 }
 
+/// Load output styles from a single file (`.md` or `.json`) or a directory.
+pub fn load_output_styles_path(path: &Path) -> Vec<OutputStyleDef> {
+    if path.is_dir() {
+        load_output_styles_dir(path)
+    } else if path.is_file()
+        && matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("md" | "json")
+        )
+    {
+        load_style_file(path).into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Find a style by its `name` field.
 pub fn find_style<'a>(styles: &'a [OutputStyleDef], name: &str) -> Option<&'a OutputStyleDef> {
     styles.iter().find(|s| s.name == name)
@@ -317,7 +333,7 @@ pub fn find_style<'a>(styles: &'a [OutputStyleDef], name: &str) -> Option<&'a Ou
 /// `~/.clawde`) used to resolve styles and modes.
 pub fn apply_persona_knobs(config: &mut crate::Config, config_dir: &Path) {
     let style_name = config.output_style.as_deref().unwrap_or("default");
-    let styles = all_styles(config_dir);
+    let styles = all_styles_for(config_dir, config.project_dir.as_deref());
     let Some(style) = find_style(&styles, style_name) else {
         return;
     };
@@ -397,16 +413,49 @@ pub fn runtime_styles() -> Vec<OutputStyleDef> {
     RUNTIME_STYLES.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-/// Like `all_styles`, but also includes runtime-registered plugin styles.
-pub fn all_styles_with_runtime(config_dir: &Path) -> Vec<OutputStyleDef> {
-    let mut styles = all_styles(config_dir);
-    let rt = runtime_styles();
-    for s in rt {
-        if !styles.iter().any(|existing| existing.name == s.name) {
-            styles.push(s);
+/// Replace every runtime-registered style (used after a plugin reload).
+pub fn replace_runtime_styles(styles: Vec<OutputStyleDef>) {
+    if let Ok(mut list) = RUNTIME_STYLES.lock() {
+        list.clear();
+        for style in styles {
+            if !list.iter().any(|s| s.name == style.name) {
+                list.push(style);
+            }
         }
     }
+}
+
+/// Return all styles for a project in precedence order: project styles
+/// (`.clawde/output-styles/`), user styles (`<config_dir>/output-styles/`),
+/// built-ins, then runtime-registered plugin styles. First name wins.
+pub fn all_styles_for(config_dir: &Path, project_dir: Option<&Path>) -> Vec<OutputStyleDef> {
+    let mut styles: Vec<OutputStyleDef> = Vec::new();
+    let mut push = |style: OutputStyleDef| {
+        if !styles.iter().any(|existing| existing.name == style.name) {
+            styles.push(style);
+        }
+    };
+    if let Some(project) = project_dir {
+        for style in load_output_styles_dir(&project.join(".clawde").join("output-styles")) {
+            push(style);
+        }
+    }
+    for style in load_output_styles_dir(&config_dir.join("output-styles")) {
+        push(style);
+    }
+    for style in builtin_styles() {
+        push(style);
+    }
+    for style in runtime_styles() {
+        push(style);
+    }
     styles
+}
+
+/// Like `all_styles`, but also includes runtime-registered plugin styles (no
+/// project directory).
+pub fn all_styles_with_runtime(config_dir: &Path) -> Vec<OutputStyleDef> {
+    all_styles_for(config_dir, None)
 }
 
 /// Like `find_style`, but also searches runtime-registered plugin styles.
@@ -590,6 +639,36 @@ mod tests {
         let styles = all_styles(dir.path());
         assert!(styles.iter().any(|s| s.name == "default"));
         assert!(styles.iter().any(|s| s.name == "concise"));
+    }
+
+    #[test]
+    fn all_styles_for_prefers_project_then_user_over_builtin() {
+        let config_dir = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let user_styles = config_dir.path().join("output-styles");
+        let project_styles = project.path().join(".clawde").join("output-styles");
+        std::fs::create_dir_all(&user_styles).unwrap();
+        std::fs::create_dir_all(&project_styles).unwrap();
+        std::fs::write(
+            user_styles.join("pirate.md"),
+            "# User Pirate\nUser.\n\nUser prompt.",
+        )
+        .unwrap();
+        std::fs::write(
+            project_styles.join("pirate.md"),
+            "# Project Pirate\nProject.\n\nProject prompt.",
+        )
+        .unwrap();
+        std::fs::write(
+            project_styles.join("concise.md"),
+            "# Project Concise\nProject.\n\nProject concise prompt.",
+        )
+        .unwrap();
+        let styles = all_styles_for(config_dir.path(), Some(project.path()));
+        let pirate = find_style(&styles, "pirate").expect("pirate style");
+        assert_eq!(pirate.label, "Project Pirate");
+        let concise = find_style(&styles, "concise").expect("concise style");
+        assert_eq!(concise.label, "Project Concise");
     }
 
     #[test]

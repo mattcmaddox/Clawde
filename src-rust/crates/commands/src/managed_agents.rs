@@ -203,6 +203,12 @@ impl SlashCommand for ManagedAgentsCommand {
                         preset_name: Some(p.name.to_string()),
                         executor_isolation: false,
                     };
+                    if let Err(e) = clawde_core::BudgetPolicy::validate_managed_config(&new_cfg) {
+                        return CommandResult::Error(format!(
+                            "Invalid budget configuration: {}",
+                            e
+                        ));
+                    }
                     let name = p.name.to_string();
                     if let Err(e) = save_settings_mutation(|settings| {
                         settings.managed_agents = Some(new_cfg.clone());
@@ -308,6 +314,9 @@ impl SlashCommand for ManagedAgentsCommand {
                 ));
             }
 
+            if let Err(e) = clawde_core::BudgetPolicy::validate_managed_config(&cfg) {
+                return CommandResult::Error(format!("Invalid budget configuration: {}", e));
+            }
             if let Err(e) = save_settings_mutation(|settings| {
                 settings.managed_agents = Some(cfg.clone());
                 settings.config.managed_agents = Some(cfg.clone());
@@ -335,7 +344,21 @@ impl SlashCommand for ManagedAgentsCommand {
                         }
                         Some(c) => c,
                     };
-                    cfg.total_budget_usd = if amount <= 0.0 { None } else { Some(amount) };
+                    if !amount.is_finite() {
+                        return CommandResult::Error(format!("Invalid amount: '{}'", amount_str));
+                    }
+                    if amount < 0.0 {
+                        return CommandResult::Error(
+                            "Budget must be a positive amount (use 0 to clear).".to_string(),
+                        );
+                    }
+                    cfg.total_budget_usd = if amount == 0.0 { None } else { Some(amount) };
+                    if let Err(e) = clawde_core::BudgetPolicy::validate_managed_config(&cfg) {
+                        return CommandResult::Error(format!(
+                            "Invalid budget configuration: {}",
+                            e
+                        ));
+                    }
                     if let Err(e) = save_settings_mutation(|settings| {
                         settings.managed_agents = Some(cfg.clone());
                         settings.config.managed_agents = Some(cfg.clone());
@@ -367,6 +390,9 @@ impl SlashCommand for ManagedAgentsCommand {
                 return CommandResult::Error(
                     "manager_model and executor_model must be set before enabling.".to_string(),
                 );
+            }
+            if let Err(e) = clawde_core::BudgetPolicy::validate_managed_config(&cfg) {
+                return CommandResult::Error(format!("Invalid budget configuration: {}", e));
             }
             cfg.enabled = true;
             if let Err(e) = save_settings_mutation(|settings| {

@@ -20,11 +20,13 @@
 
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use clawde_core::key_ring::{KeyRing, KeyStatus};
+use clawde_core::key_ring::{KeyLease, KeyRing, KeyStatus};
 use clawde_core::provider_id::ProviderId;
 use futures::{Stream, StreamExt};
 
@@ -34,8 +36,9 @@ use crate::provider_types::{
     ProviderCapabilities, ProviderRequest, ProviderResponse, ProviderStatus, RateLimitObservation,
     StreamEvent, SystemPromptStyle,
 };
-use crate::providers::free::ProviderProfiles;
+use crate::providers::free::{local_quota_for, LocalQuota, ProviderProfiles};
 use crate::time_extract::estimate_cooldown;
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // Error classification
@@ -169,16 +172,55 @@ impl KeyCapacityObservation {
     }
 }
 
+/// Per-key local budget accounting for providers with an explicitly declared
+/// request/token quota. This is a soft demotion signal (matching the free
+/// chain's CapacityState): local counts never hard-skip a key, and fresh
+/// response headers from the provider take precedence.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct KeyLocalUsage {
+    #[serde(default)]
+    request_window_started_unix: u64,
+    #[serde(default)]
+    requests_used: u64,
+    #[serde(default)]
+    token_window_started_unix: u64,
+    #[serde(default)]
+    tokens_used: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct KeyBudgetSnapshot {
+    key: String,
+    local_usage: KeyLocalUsage,
+}
+
 #[derive(Debug)]
 struct KeyCapacityState {
     observations: Vec<Option<KeyCapacityObservation>>,
+    local_usage: Vec<Option<KeyLocalUsage>>,
+    /// Key strings in ring-slot order, used to match persisted budget usage
+    /// across restarts if keys are reordered or added.
+    keys: Vec<String>,
+    persist_path: Option<PathBuf>,
 }
 
 impl KeyCapacityState {
     fn new(key_count: usize) -> Self {
         Self {
             observations: vec![None; key_count],
+            local_usage: vec![None; key_count],
+            keys: Vec::new(),
+            persist_path: None,
         }
+    }
+
+    fn with_persistence(mut self, keys: Vec<String>, persist_path: Option<PathBuf>) -> Self {
+        self.keys = keys;
+        self.persist_path = persist_path;
+        if let Some(path) = self.persist_path.clone() {
+            self.load_from_file(&path);
+        }
+        self
     }
 
     fn observe(&mut self, key_idx: usize, observation: RateLimitObservation) {
@@ -189,19 +231,149 @@ impl KeyCapacityState {
         }
     }
 
-    fn rank(&self, key_idx: usize) -> u8 {
+    fn local_utilization(&self, key_idx: usize, quota: Option<LocalQuota>) -> Option<f32> {
+        let usage = self.local_usage.get(key_idx).copied().flatten()?;
+        let now = current_unix_secs();
+        let mut utilization: Option<f32> = None;
+        if let Some(window) = quota.and_then(|quota| quota.requests) {
+            if window.limit > 0
+                && usage.request_window_started_unix != 0
+                && now.saturating_sub(usage.request_window_started_unix) < window.window_secs
+            {
+                utilization = Some(usage.requests_used as f32 / window.limit as f32);
+            }
+        }
+        if let Some(window) = quota.and_then(|quota| quota.tokens) {
+            if window.limit > 0
+                && usage.token_window_started_unix != 0
+                && now.saturating_sub(usage.token_window_started_unix) < window.window_secs
+            {
+                let token_utilization = usage.tokens_used as f32 / window.limit as f32;
+                utilization = Some(
+                    utilization.map_or(token_utilization, |value| value.max(token_utilization)),
+                );
+            }
+        }
+        utilization.filter(|value| value.is_finite())
+    }
+
+    /// Record locally counted request/token usage for one key. Fresh provider
+    /// headers still win in [`Self::rank_for`]; this estimate is the fallback
+    /// for providers that do not report remaining budget on every response.
+    fn record_usage(
+        &mut self,
+        key_idx: usize,
+        quota: Option<LocalQuota>,
+        requests: u64,
+        tokens: u64,
+    ) {
+        let Some(quota) = quota else {
+            return;
+        };
+        if quota.requests.is_none() && quota.tokens.is_none() {
+            return;
+        }
+        if (requests == 0 && tokens == 0) || key_idx >= self.local_usage.len() {
+            return;
+        }
+        let now = current_unix_secs();
+        let mut usage = self.local_usage[key_idx].unwrap_or_default();
+        if let Some(window) = quota.requests {
+            if usage.request_window_started_unix == 0
+                || now.saturating_sub(usage.request_window_started_unix) >= window.window_secs
+            {
+                usage.request_window_started_unix = now;
+                usage.requests_used = 0;
+            }
+            usage.requests_used = usage.requests_used.saturating_add(requests);
+        }
+        if let Some(window) = quota.tokens {
+            if usage.token_window_started_unix == 0
+                || now.saturating_sub(usage.token_window_started_unix) >= window.window_secs
+            {
+                usage.token_window_started_unix = now;
+                usage.tokens_used = 0;
+            }
+            usage.tokens_used = usage.tokens_used.saturating_add(tokens);
+        }
+        self.local_usage[key_idx] = Some(usage);
+        self.save();
+    }
+
+    fn rank_for(&self, key_idx: usize, quota: Option<LocalQuota>) -> u8 {
         let used = self
             .observations
             .get(key_idx)
             .copied()
             .flatten()
             .filter(|observation| observation.is_fresh())
-            .map_or(0.0, KeyCapacityObservation::utilization);
+            .map(KeyCapacityObservation::utilization)
+            .or_else(|| self.local_utilization(key_idx, quota))
+            .unwrap_or(0.0);
         match used {
             used if used >= 0.95 => 3,
             used if used >= 0.80 => 2,
             used if used >= 0.60 => 1,
             _ => 0,
+        }
+    }
+
+    fn load_from_file(&mut self, path: &std::path::Path) {
+        let Ok(json) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(entries) = serde_json::from_str::<Vec<KeyBudgetSnapshot>>(&json) else {
+            return;
+        };
+        for entry in entries {
+            if let Some(idx) = self.keys.iter().position(|key| key == &entry.key) {
+                if let Some(slot) = self.local_usage.get_mut(idx) {
+                    *slot = Some(entry.local_usage);
+                }
+            }
+        }
+    }
+
+    fn save(&self) {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let Some(path) = self.persist_path.as_ref() else {
+            return;
+        };
+        let entries: Vec<KeyBudgetSnapshot> = self
+            .local_usage
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, usage)| {
+                let usage = (*usage)?;
+                let key = self.keys.get(idx)?.clone();
+                Some(KeyBudgetSnapshot {
+                    key,
+                    local_usage: usage,
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let Ok(json) = serde_json::to_string_pretty(&entries) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let seq = SAVE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), seq));
+        if std::fs::write(&tmp, json).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -219,6 +391,22 @@ fn current_unix_secs() -> u64 {
 
 /// Factory function type that builds a provider instance from an API key.
 pub type ProviderFactory = Arc<dyn Fn(&str) -> Arc<dyn LlmProvider> + Send + Sync>;
+
+/// Stream wrapper that keeps the selected key's in-flight lease alive until
+/// the response stream ends or is dropped. Releasing the lease at header time
+/// would let concurrent requests pile onto a key that is still streaming.
+struct LeasedStream {
+    inner: Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>,
+    _lease: KeyLease,
+}
+
+impl Stream for LeasedStream {
+    type Item = Result<StreamEvent, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
 
 /// Wraps API keys with automatic rotation on exhaustion.
 ///
@@ -244,6 +432,9 @@ pub struct KeyRotatingProvider {
     /// Cooldown profiles used to decide whether a rate-limit exhaustion is
     /// model-scoped (per-model TPM/RPM buckets) or global to the key.
     profiles: ProviderProfiles,
+    /// Explicit local quota for this upstream, when one is declared in the
+    /// catalog. Drives per-key budget demotion and persistence.
+    local_quota: Option<LocalQuota>,
 }
 
 impl KeyRotatingProvider {
@@ -260,6 +451,7 @@ impl KeyRotatingProvider {
     ) -> Self {
         let pid = provider_id.into();
         let key_count = keys.len();
+        let local_quota = local_quota_for(&pid);
         Self {
             provider_id: ProviderId::new(&pid),
             provider_name: provider_name.into(),
@@ -269,6 +461,7 @@ impl KeyRotatingProvider {
             state_path: None,
             skip_recovery_loop: false,
             profiles: ProviderProfiles::load(),
+            local_quota,
         }
     }
 
@@ -286,7 +479,10 @@ impl KeyRotatingProvider {
     ) -> Self {
         let pid: String = provider_id.into();
         let key_count = keys.len();
+        let keys_for_budget = keys.clone();
+        let local_quota = local_quota_for(&pid);
         let state_path = KeyRing::default_state_path(&pid);
+        let budget_path = state_path.with_file_name(format!("{pid}.budget.json"));
         let ring = Arc::new(Mutex::new(KeyRing::new(pid.clone(), keys)));
         // Restore persisted cooldown state so that a 12-hour cooldown
         // doesn't reset just because the user restarted the app.
@@ -296,11 +492,15 @@ impl KeyRotatingProvider {
             provider_id: ProviderId::new(&pid),
             provider_name: provider_name.into(),
             ring,
-            key_capacity: Arc::new(Mutex::new(KeyCapacityState::new(key_count))),
+            key_capacity: Arc::new(Mutex::new(
+                KeyCapacityState::new(key_count)
+                    .with_persistence(keys_for_budget, Some(budget_path)),
+            )),
             build_provider: Arc::new(build_provider),
             state_path: Some(state_path),
             skip_recovery_loop: false,
             profiles: ProviderProfiles::load(),
+            local_quota,
         }
     }
 
@@ -340,17 +540,20 @@ impl KeyRotatingProvider {
 
     /// Model-aware key selection: keys cooled only for a different model
     /// remain eligible. An empty `model` degrades to the conservative
-    /// any-model selection (any cooldown blocks).
+    /// any-model selection (any cooldown blocks). Selection prefers the
+    /// least-busy key (fewest in-flight leases), and the returned [`KeyLease`]
+    /// holds that slot busy until the attempt or stream ends.
     fn next_available_provider_for_model(
         &self,
         model: &str,
-    ) -> Option<(usize, Arc<dyn LlmProvider>)> {
+    ) -> Option<(usize, KeyLease, Arc<dyn LlmProvider>)> {
+        let local_quota = self.local_quota;
         let ranks = self
             .key_capacity
             .lock()
             .map(|state| {
                 (0..state.observations.len())
-                    .map(|idx| state.rank(idx))
+                    .map(|idx| state.rank_for(idx, local_quota))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -360,7 +563,11 @@ impl KeyRotatingProvider {
         } else {
             ring.next_available_for_model_by(model, |idx| ranks.get(idx).copied().unwrap_or(0))
         };
-        selection.map(|(idx, key)| (idx, (self.build_provider)(key)))
+        let (idx, key) = selection?;
+        let provider = (self.build_provider)(key);
+        ring.acquire_lease(idx);
+        let lease = KeyLease::new(Arc::clone(&self.ring), idx);
+        Some((idx, lease, provider))
     }
 
     /// Get the next available key, build a provider, and call `try_provider`.
@@ -378,7 +585,7 @@ impl KeyRotatingProvider {
         try_provider: F,
     ) -> Result<T, ProviderError>
     where
-        F: Fn(usize, Arc<dyn LlmProvider>) -> Fut,
+        F: Fn(usize, Arc<dyn LlmProvider>, KeyLease) -> Fut,
         Fut: std::future::Future<Output = Result<T, ProviderError>>,
     {
         let mut retry_count: u32 = 0;
@@ -388,7 +595,7 @@ impl KeyRotatingProvider {
             // Get the next available key (lock scope ends before any .await).
             let provider = self.next_available_provider_for_model(model);
 
-            let (active_idx, provider) = match provider {
+            let (active_idx, lease, provider) = match provider {
                 Some(selection) => selection,
                 None => {
                     // All keys exhausted (for this model). Read the current
@@ -453,7 +660,7 @@ impl KeyRotatingProvider {
                 }
             };
 
-            match try_provider(active_idx, provider).await {
+            match try_provider(active_idx, provider, lease).await {
                 Ok(response) => return Ok(response),
                 Err(err) => {
                     let Some(signal) = classify_exhaust(&err) else {
@@ -575,18 +782,24 @@ impl LlmProvider for KeyRotatingProvider {
         request: ProviderRequest,
     ) -> Result<ProviderResponse, ProviderError> {
         let key_capacity = Arc::clone(&self.key_capacity);
+        let local_quota = self.local_quota;
         let model = request.model.clone();
-        self.try_with_rotation(&model, |key_idx, provider| {
+        self.try_with_rotation(&model, |key_idx, provider, lease| {
             let req = request.clone();
             let key_capacity = Arc::clone(&key_capacity);
             async move {
+                let _lease = lease;
+                if let Ok(mut state) = key_capacity.lock() {
+                    state.record_usage(key_idx, local_quota, 1, 0);
+                }
                 let mut response = provider.create_message(req).await?;
-                if let Some(mut observation) = response.rate_limit {
-                    observation.key_idx = Some(key_idx);
-                    if let Ok(mut state) = key_capacity.lock() {
+                if let Ok(mut state) = key_capacity.lock() {
+                    if let Some(mut observation) = response.rate_limit {
+                        observation.key_idx = Some(key_idx);
                         state.observe(key_idx, observation);
+                        response.rate_limit = Some(observation);
                     }
-                    response.rate_limit = Some(observation);
+                    state.record_usage(key_idx, local_quota, 0, response.usage.total());
                 }
                 Ok(response)
             }
@@ -600,13 +813,53 @@ impl LlmProvider for KeyRotatingProvider {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>, ProviderError>
     {
         let key_capacity = Arc::clone(&self.key_capacity);
+        let local_quota = self.local_quota;
         let model = request.model.clone();
-        self.try_with_rotation(&model, |key_idx, provider| {
+        self.try_with_rotation(&model, |key_idx, provider, lease| {
             let req = request.clone();
             let key_capacity = Arc::clone(&key_capacity);
             async move {
+                if let Ok(mut state) = key_capacity.lock() {
+                    state.record_usage(key_idx, local_quota, 1, 0);
+                }
                 let stream = provider.create_message_stream(req).await?;
+                let capacity_for_stream = Arc::clone(&key_capacity);
+                let mut pending_tokens = 0u64;
                 let stream = stream.map(move |result| {
+                    if let Ok(event) = &result {
+                        match event {
+                            StreamEvent::RateLimitHeaders {
+                                tokens_pct_used,
+                                requests_pct_used,
+                                retry_after_secs,
+                                reset_at_unix,
+                                ..
+                            } => {
+                                let observation = RateLimitObservation {
+                                    key_idx: Some(key_idx),
+                                    tokens_pct_used: Some(*tokens_pct_used),
+                                    requests_pct_used: Some(*requests_pct_used),
+                                    retry_after_secs: *retry_after_secs,
+                                    reset_at_unix: *reset_at_unix,
+                                };
+                                if let Ok(mut state) = capacity_for_stream.lock() {
+                                    state.observe(key_idx, observation);
+                                }
+                            }
+                            StreamEvent::MessageDelta {
+                                usage: Some(usage), ..
+                            } => {
+                                pending_tokens = usage.total();
+                            }
+                            StreamEvent::MessageStop => {
+                                if let Ok(mut state) = capacity_for_stream.lock() {
+                                    state.record_usage(key_idx, local_quota, 0, pending_tokens);
+                                }
+                                pending_tokens = 0;
+                            }
+                            _ => {}
+                        }
+                    }
                     result.map(|event| match event {
                         StreamEvent::RateLimitHeaders {
                             provider_id,
@@ -615,30 +868,22 @@ impl LlmProvider for KeyRotatingProvider {
                             retry_after_secs,
                             reset_at_unix,
                             ..
-                        } => {
-                            let observation = RateLimitObservation {
-                                key_idx: Some(key_idx),
-                                tokens_pct_used: Some(tokens_pct_used),
-                                requests_pct_used: Some(requests_pct_used),
-                                retry_after_secs,
-                                reset_at_unix,
-                            };
-                            if let Ok(mut state) = key_capacity.lock() {
-                                state.observe(key_idx, observation);
-                            }
-                            StreamEvent::RateLimitHeaders {
-                                provider_id,
-                                tokens_pct_used,
-                                requests_pct_used,
-                                retry_after_secs,
-                                reset_at_unix,
-                                key_idx: Some(key_idx),
-                            }
-                        }
+                        } => StreamEvent::RateLimitHeaders {
+                            provider_id,
+                            tokens_pct_used,
+                            requests_pct_used,
+                            retry_after_secs,
+                            reset_at_unix,
+                            key_idx: Some(key_idx),
+                        },
                         other => other,
                     })
                 });
-                Ok(Box::pin(stream)
+                let leased = LeasedStream {
+                    inner: Box::pin(stream),
+                    _lease: lease,
+                };
+                Ok(Box::pin(leased)
                     as Pin<
                         Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>,
                     >)
@@ -1175,6 +1420,57 @@ mod tests {
     }
 
     #[test]
+    fn local_budget_usage_demotes_key_and_headers_take_precedence() {
+        let mut state = KeyCapacityState::new(2);
+        let quota = LocalQuota::requests(2, 60);
+        state.record_usage(0, Some(quota), 1, 0);
+        assert_eq!(
+            state.rank_for(0, Some(quota)),
+            0,
+            "one of two used is neutral"
+        );
+        state.record_usage(0, Some(quota), 1, 0);
+        assert_eq!(state.rank_for(0, Some(quota)), 3, "at the cap is critical");
+        assert_eq!(
+            state.rank_for(1, Some(quota)),
+            0,
+            "untouched key stays normal"
+        );
+        // Fresh provider headers win over the local estimate.
+        state.observe(
+            0,
+            RateLimitObservation {
+                key_idx: Some(0),
+                tokens_pct_used: Some(0.10),
+                requests_pct_used: None,
+                retry_after_secs: None,
+                reset_at_unix: None,
+            },
+        );
+        assert_eq!(state.rank_for(0, Some(quota)), 0);
+        // A zero-quota request records nothing.
+        state.record_usage(1, None, 5, 500);
+        assert!(state.local_usage[1].is_none());
+    }
+
+    #[test]
+    fn local_budget_usage_persists_and_restores_by_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mock.budget.json");
+        let quota = LocalQuota::requests(4, 60);
+        let keys = vec!["key0".to_string(), "key1".to_string()];
+        {
+            let mut state =
+                KeyCapacityState::new(2).with_persistence(keys.clone(), Some(path.clone()));
+            state.record_usage(1, Some(quota), 4, 0);
+            assert!(path.exists(), "budget state must be written");
+        }
+        let restored = KeyCapacityState::new(2).with_persistence(keys, Some(path));
+        assert_eq!(restored.rank_for(0, Some(quota)), 0);
+        assert_eq!(restored.rank_for(1, Some(quota)), 3);
+    }
+
+    #[test]
     fn key_capacity_reset_expiry_restores_normal_rank() {
         let mut state = KeyCapacityState::new(1);
         state.observe(
@@ -1187,7 +1483,11 @@ mod tests {
                 reset_at_unix: Some(current_unix_secs().saturating_sub(1)),
             },
         );
-        assert_eq!(state.rank(0), 0, "expired reset must not demote the key");
+        assert_eq!(
+            state.rank_for(0, None),
+            0,
+            "expired reset must not demote the key"
+        );
     }
 
     #[tokio::test]
@@ -1610,6 +1910,67 @@ mod tests {
             seen_models: None,
             rpm_budget: None,
         })
+    }
+
+    #[tokio::test]
+    async fn least_busy_selection_avoids_a_key_with_an_in_flight_request() {
+        let counters = Arc::new(vec![
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ]);
+        let build = {
+            let counters = counters.clone();
+            move |key: &str| {
+                let delay = if key == "key0" {
+                    Duration::from_millis(80)
+                } else {
+                    Duration::ZERO
+                };
+                build_delayed_mock_provider(key, None, &counters, delay)
+            }
+        };
+        let provider = Arc::new(KeyRotatingProvider::new(
+            "mock",
+            "Mock",
+            vec!["key0".into(), "key1".into()],
+            build,
+        ));
+
+        // Request 1 selects key0 and holds its lease for the whole response.
+        let first = {
+            let provider = provider.clone();
+            tokio::spawn(async move { provider.create_message(dummy_request()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Request 2 selects key1, completes, and advances the cursor to key0.
+        provider
+            .create_message(dummy_request())
+            .await
+            .expect("second request");
+        assert_eq!(counters[1].load(Ordering::SeqCst), 1);
+
+        // Request 3 arrives while key0 is still busy. Round-robin alone would
+        // pick key0 again; least-busy selection must pick the idle key1.
+        provider
+            .create_message(dummy_request())
+            .await
+            .expect("third request");
+        first.await.expect("join").expect("first request");
+
+        assert_eq!(
+            counters[0].load(Ordering::SeqCst),
+            1,
+            "key0 served only the first request"
+        );
+        assert_eq!(
+            counters[1].load(Ordering::SeqCst),
+            2,
+            "key1 served the requests that arrived while key0 was busy"
+        );
+        let ring = provider.ring().lock().unwrap();
+        assert_eq!(ring.in_flight(0), 0);
+        assert_eq!(ring.in_flight(1), 0);
     }
 
     #[tokio::test]

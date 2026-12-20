@@ -884,6 +884,7 @@ mod tests {
 
     #[test]
     fn ollama_options_report_uses_server_reported_defaults() {
+        let _home = crate::keys::tests::TestHome::new();
         let host = "http://ollama-report-test.example:11434";
         let model = "report-test:model";
         clawde_core::config::record_ollama_model_defaults(

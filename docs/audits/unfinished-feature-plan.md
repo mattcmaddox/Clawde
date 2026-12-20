@@ -50,9 +50,8 @@ Legend:
 |---|---|---|
 | `query/src/correction_detector.rs` | `process_correction` | Full correction-turn processor (extract + save + *act*) |
 | `query/src/context_refresh.rs` | `watch_file`, `check_for_changes`, `process_context_refresh` | External-edit detection / context refresh loop |
-| `query/src/verify.rs` | `run_verify_after_edit` | Execute-and-verify continuation helper |
 | `query/src/compact.rs` | `compact_with_memory_extraction`; micro-compact effort override (`summarise_head(..., None, ...)`) | Compact with memory extraction; wire real QueryConfig effort |
-| `query/src/coordinator.rs` | `filter_tools_for_mode` | Mode-aware tool filtering (natural home for `advanced()`) |
+| `query/src/coordinator.rs` | `filter_tools_for_mode` | Mode-aware tool filtering; progressive disclosure lives in `query/src/tool_discovery.rs::advertised_tool_names`, not here |
 | `query/src/session_memory.rs` | `should_extract_with_state`, (helper) | Confidence-gated memory extraction |
 | `tools/src/lib.rs` | `clear_session_shell_state`, `session_shadow`, `clear_session_shadow` | Session-end teardown / rollback wrappers (dead wrappers over live core fns) |
 | `core/src/auto_mode.rs` | `auto_approves_bash`, `auto_approves_edits`, `is_plan_mode`, `activate_bypass` | Auto-approve-mode helpers (live mode enum, dead helper fns) |
@@ -68,10 +67,10 @@ Legend:
 
 | Location | TODO | Blocker |
 |---|---|---|
-| `tools/src/lib.rs ~921` `advanced()` | On-demand tool disclosure (progressive disclosure) | In-flight active-tool-set refactor |
+| `tools/src/lib.rs` `advanced()` | **Wired (2026-12-18):** advanced tools are omitted on the first request (`deferAdvancedTools` defaults true via `query/src/tool_discovery.rs::advertised_tool_names`) and exposed through `ToolSearch`; `advanced()` metadata is live. | No longer deferred |
 | `Cargo.toml:38` | `wreq` pinned to rc line | No stable (non-rc) upstream release |
 | `tools/src/repl_tool.rs:46` | REPL interpreter session teardown | No session-end hook wired yet |
-| `crates/core/Cargo.toml` feature table | **Corrected 2026-10-13:** the names this row weighed (`verification_agent`, `agent_memory_snapshot`, `extract_memories`) gated no code anywhere, so there was nothing to ship, and `default = ["ultraplan"]` was a flag whose gate had been dropped long before. The table now declares only names that gate real code (`voice`, `cached_microcompact`, `dev_full`), enforced by `scripts/audits/feature-gate-scan.py`. | No product decision needed — see §2.6 |
+| `crates/core/Cargo.toml` feature table | **Corrected 2026-10-13:** the names this row weighed (`verification_agent`, `agent_memory_snapshot`, `extract_memories`) gated no code anywhere, so there was nothing to ship, and `default = ["ultraplan"]` was a flag whose gate had been dropped long before. The table now declares only names that gate real code (`voice`, `dev_full`), enforced by `scripts/audits/feature-gate-scan.py`. The unreachable `cached_microcompact` feature and `core/src/context_collapse.rs` were removed on 2026-12-18. | No product decision needed — see §2.6 |
 
 ### 5. Already-wired / non-issues
 
@@ -79,6 +78,8 @@ Legend:
 - TUI tab-status OSC 21337 (`stash@{0}`) — **already on main**; stash is stale, safe to drop.
 - `session_branching`, `token_budget` (TUI uses its own `u32`, not the `core` type), `auto_dream`,
   `ShadowSnapshot` (used by `/undo /revert /checkpoints`) — all live.
+- Auto-verify after edit is opt-in `verify.auto_test_after_edit` (default false), wired via `verify::run_tests_after_edit` after successful edit batches; `run_verify_after_edit` was removed.
+- Progressive tool disclosure is wired: `deferAdvancedTools` defaults true (`QueryConfig::defer_advanced_tools`), `query/src/tool_discovery.rs::advertised_tool_names` filters advanced built-ins, and `ToolSearch` activates them in later requests.
 
 ---
 
@@ -133,27 +134,13 @@ tight" guidance more aggressively. Low priority — the current whole-file refre
   `tools/src/lib.rs`, and drains + kills `REPL_SESSIONS` for the ending session per the existing
   `repl_tool.rs:44` note. This unblocks `clear_session_*` and REPL teardown at once.
 
-### 2.5 Progressive disclosure for tools: finish `advanced()` (Phase 2, blocked)
+### 2.5 Progressive disclosure for tools: wired (2026-12-18)
 
-- Goal (matches Anthropic *Equipping Agents / progressive disclosure*): omit `advanced()` tools
-  from the initial `tools` array; surface them via a lightweight "available on request" hint and
-  load on demand through the existing `ToolSearch` / `coordinator::filter_tools_for_mode`.
-- **Blocker:** the active-tool-set tracking refactor in `run_query_loop`. Do not force — land the
-  tracking first, then make `all_tools()` callers filter on `advanced()`.
-- **Design note:** two-level disclosure (metadata hint in prompt always; body/tool-definition
-  loaded only when relevant) is the established pattern. Keep `bundled_skills.rs` aligned — skills
-  already use the same two-level shape (`SKILL.md` frontmatter then body), so unify the mechanism.
+- **Done:** `QueryConfig::defer_advanced_tools` defaults true (`deferAdvancedTools` in settings), and `query/src/tool_discovery.rs::advertised_tool_names` omits `advanced()` tools from the first request until `ToolSearch` discovers them in the transcript. `tools/src/lib.rs::advanced` is live and covered by tests. This is separate from the still-unused `coordinator::filter_tools_for_mode`.
 
-### 2.6 Auto-verify after edit (smallest-scope execution gap)
+### 2.6 Auto-verify after edit: wired as opt-in (2026-12-18)
 
-- `run_verify_after_edit` is implemented but never invoked from the loop. Wire it as an opt-in
-  (feature-flag-gated via the existing `verification_agent` gate) continuation policy alongside
-  the existing verify/decide machinery. Research basis: reflection loops — a separate rubric-check
-  pass improves reliability; Clawde's existing `verify.rs` / `verify_container.rs` already models this.
-- **Correction (2026-10-13):** there was no `verification_agent` gate to use — the flag name
-  existed in `Cargo.toml` with zero `cfg` sites, so the auto-verify wiring was never blocked on a
-  flag, only on the decision. Auto-verify now runs as `auto_test_after_edit`; the scaffold named
-  here (`run_verify_after_edit`) no longer exists.
+- `verify.auto_test_after_edit` (default false) is checked in `run_query_loop` after a successful edit batch and calls `verify::run_tests_after_edit`; failures are fed back to the model. It runs tests only, not whole-project lint. The old `run_verify_after_edit` scaffold is removed.
 
 ---
 
@@ -209,8 +196,8 @@ kept and is the supported path for anyone self-managing flags.
 | **Redundant duplicates** | ✅ REMOVED: `process_correction`, `context_refresh::{watch_file, check_for_changes, process_context_refresh, get_modified_files}`. |
 | **Cloud modules (Part 3)** | ✅ REMOVED per user decision. |
 | **Orphaned file** | ✅ REMOVED `spinner_verbs_backup.rs`. |
-| **auto-verify (2.6)** | ⏸ Not wired — `run_verify_after_edit` remains a scaffold (its `verification_agent` flag gated no code and was removed 2026-10-13, so the only thing missing was the decision). |
-| **`advanced()` progressive disclosure (2.5)** | ⏸ Blocked on active-tool-set refactor — do not force. |
+| **auto-verify (2.6)** | ✅ WIRED (opt-in): `verify.auto_test_after_edit` defaults false; `run_query_loop` calls `verify::run_tests_after_edit` after successful edit batches. `run_verify_after_edit` was removed. |
+| **`advanced()` progressive disclosure (2.5)** | ✅ WIRED: `deferAdvancedTools` defaults true; `query/src/tool_discovery.rs::advertised_tool_names` omits advanced tools until `ToolSearch` activates them. |
 
 All removals verified with `cargo check --workspace` (clean), query test targets, and the
 workspace dead-code guard.
@@ -220,8 +207,9 @@ workspace dead-code guard.
 - Remaining `#[allow(dead_code)]` items (e.g. `auto_mode` predicates, `message_utils`,
   `memdir` helpers) are reserved helper-API surface the project's dead-code guard deliberately
   keeps by design — left as-is.
-- `advanced()` and auto-verify are the only genuinely-deferred feature items; both hinge on
-  external decisions (the refactor / the verification_agent flag).## Part 4 — Already-removed code
+- `advanced()` progressive disclosure and auto-verify are now wired; see the completion table above. `coordinator::filter_tools_for_mode` remains unused.
+
+## Part 4 — Already-removed code
 
 **Remote/cloud surface (removed per user decision, 2026-08-28):**
 - `core/src/settings_sync.rs`

@@ -26,12 +26,8 @@ edition.workspace = true
 # returns an error instead of accessing hardware.
 voice = ["dep:cpal"]
 
-# Cached micro-compaction: the `cached_microcompact` cfg sites live in
-# src/context_collapse.rs.
-cached_microcompact = []
-
 # Full dev build — every gated feature in this crate.
-dev_full = ["voice", "cached_microcompact"]
+dev_full = ["voice"]
 
 [dependencies]
 tokio = { workspace = true }

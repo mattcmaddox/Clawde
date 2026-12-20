@@ -87,6 +87,7 @@ pub async fn handle(
         config: session_config.clone(),
         provider_registry: Some(runtime.provider_registry.clone()),
         managed_agent_config: session_config.managed_agents.clone(),
+        run_budget: None,
         // Effort is rebound per turn by run_query_loop from the QueryConfig.
         effort: None,
         completion_notifier: None,

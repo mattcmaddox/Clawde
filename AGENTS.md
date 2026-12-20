@@ -337,8 +337,7 @@ exist; use them and do not route around them:
   where a test needs one.
 - **runtime state** — `Settings::state_dir()` is the root for the files the app
   both reads and writes: `free-state/` (tool-dialect tally, discovery caches),
-  `empty-cooldown-state/`, `telemetry-state/`, `capacity-state/`,
-  `key-ring-state/`, and the global followup files (`followup_history.json`,
+  `empty-cooldown-state/`, `telemetry-state/`,   `capacity-state/`, `key-ring-state/`, `session-memory-state/`, and the global followup files (`followup_history.json`,
   `followup_usage.json`, `followups.md`) reached through
   `crates/core/src/followup_history.rs::global_followup_dir`. It falls back to
   `test_scratch_home()` exactly like settings, because these files are loaded
@@ -551,8 +550,12 @@ scripts/build.sh release --version vX.Y.Z
 This stamps the version (`scripts/bump-version.py`, a clean `X.Y.Z` — no `+N`),
 commits + pushes the bump, builds every platform leg this machine can (the two
 Linux legs, natively and cross via Docker), packages archives + `SHA256SUMS`
-into `dist/`, publishes a GitHub Release via `gh release create`, and
-dispatches the npm publish workflow. Use `--dry-run` to preview without
+and its Ed25519 signature `SHA256SUMS.sig` into `dist/`, publishes a GitHub
+Release via `gh release create`, and dispatches the npm publish workflow. The
+signing key is a PKCS#8 PEM file at `CLAWDE_RELEASE_SIGNING_KEY_FILE` or the
+gitignored `.local/release-signing-key.pem`; `clawde upgrade` verifies the
+signature against `RELEASE_SIGNING_PUBLIC_KEYS` in
+`src-rust/crates/cli/src/upgrade.rs`. Use `--dry-run` to preview without
 side effects. Versioning is forward-only — every fix cuts a new version; tags
 are never force-moved.
 
@@ -618,20 +621,19 @@ If the user's instructions conflict with the rules above, ask for confirmation t
 ```
 Level 1: FreeProvider (across providers) — order is FREE_CATALOG order
   ├── upstream[0]:  GitHub Copilot
-  ├── upstream[1]:  Poolside
-  ├── upstream[2]:  NVIDIA NIM
-  ├── upstream[3]:  Google Gemini
-  ├── upstream[4]:  Cloudflare Workers AI
-  ├── upstream[5]:  Groq
-  ├── upstream[6]:  Cline
-  ├── upstream[7]:  Z.AI
-  └── upstream[8]:  OpenRouter
+  ├── upstream[1]:  NVIDIA NIM
+  ├── upstream[2]:  Google Gemini
+  ├── upstream[3]:  Cloudflare Workers AI
+  ├── upstream[4]:  Groq
+  ├── upstream[5]:  Cline
+  ├── upstream[6]:  Z.AI
+  └── upstream[7]:  OpenRouter
 
 Level 2: KeyRotatingProvider (within each upstream, 2+ keys)
   └── key[0], key[1], key[2], ...  (round-robins on exhaustion)
 ```
 
-The list above is a snapshot (2026-12-15). `FREE_CATALOG` in
+The list above is a snapshot (2026-12-18). `FREE_CATALOG` in
 `crates/api/src/providers/free/catalog.rs` is authoritative; when it changes,
 change this diagram in the same commit.
 
@@ -842,10 +844,10 @@ unreadable. Compaction keeps the newest `KEEP_RECENT_IMAGES` messages' images
 works, and the token estimators charge an image
 `IMAGE_TOKEN_EQUIVALENT_CHARS` instead of a handful of characters.
 
-Six catalog upstreams accept images: `github-copilot` and `google` by their
-`vision` flag, and `groq`, `nvidia`, `zai` and `openrouter` through
-`vision_model_for` (a text-only default, so `attempt_plan` swaps the wire
-model). The probe stands in for Google, which is the only one whose request
+Seven catalog upstreams accept images: `github-copilot`, `google` and
+`cloudflare` by their `vision` flag, and `groq`, `nvidia`, `zai` and
+`openrouter` through `vision_model_for` (a text-only default, so
+`attempt_plan` swaps the wire model). The probe stands in for Google, which is the only one whose request
 shaping is its own module: `github-copilot` fixes its endpoint inside the
 provider, so a loopback mock cannot reach it, and the `vision_model_for`
 substitution rides the OpenAI-compatible transport that
@@ -898,17 +900,18 @@ resurrect a stale cooldown if the identical string is re-added.
   every sweep rewrites `state_dir()/key-ring-state/<upstream>.json` with zero
   cooldowns even when nothing was benched. The file existing is not evidence of
   a bench.
-- Cost: for the auth-lax upstreams (nvidia, openrouter, poolside)
-  `probe_upstream_key` **skips the models GET entirely** and takes the whole
-  verdict from a 1-token chat confirm — that is the only route which can prove
-  the key there, and every verdict the GET could have produced is one the
-  confirm produces too. So a key costs ONE request, sent at
-  `fallback_models.first()` (nvidia: `openai/gpt-oss-20b`), never the upstream's
-  default model. cloudflare is the same shape through its own account-scoped
-  chat probe; every other upstream costs one models GET.
-  `auth_lax_probe_shortcut_has_a_chat_confirm_for_every_id` pins the pairing —
-  an auth-lax upstream without a `chat_probe_for` entry would report a valid key
-  as `Transient("No chat probe")`.
+- Cost: for the auth-lax upstreams (nvidia, openrouter, cloudflare)
+  `probe_upstream_key` **skips the models GET entirely** because those models
+  endpoints return 200 even for garbage keys. NVIDIA takes the verdict from a
+  1-token chat confirm sent at `fallback_models.first()`
+  (`nvidia/nemotron-3-ultra-550b-a55b`), never the upstream's default model.
+  Cloudflare uses its own account-scoped chat probe. OpenRouter calls
+  `GET /api/v1/key` (auth plus the free-model daily quota) so the health sweep
+  spends no inference requests against its 50/day free quota; its chat confirm
+  burned ~288/day at the default 300s poll. Every other upstream costs one
+  models GET. `auth_lax_probe_shortcut_has_a_chat_confirm_for_every_id` pins
+  the NVIDIA pairing — an auth-lax upstream without a `chat_probe_for` entry
+  would report a valid key as `Transient("No chat probe")`.
 
 ### Thread Safety
 
@@ -928,10 +931,10 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
 
 ### Chain Assembly (`build_free_provider`)
 
-- `FREE_CATALOG` in `crates/api/src/providers/free/catalog.rs` defines the upstreams by priority (9 as of 2026-12-15)
+- `FREE_CATALOG` in `crates/api/src/providers/free/catalog.rs` defines the upstreams by priority (8 as of 2026-12-18)
 - Each `FreeUpstream` has: id, title, key_url, default_model, fallback_models, model_family, note, specialty, usage, tool_calling, vision, thinking, context_window, max_tokens_cap, quick_task_lane, training_policy, privacy_source, privacy_verified. The last three are the dated training-policy metadata; `providers.free.options.routing.privacy_filter = "no-training"` (or gateway `X-Clawde-Privacy: no-training`) hard-filters free plans to `no-training`/`local` rows only, and a request hint can never loosen the configured filter.
-- `quick_task_lane` marks a constrained free tier (poolside's preview, groq's
-  token cap): fine for a short turn, wrong to *lead* a long agentic run. The
+- `quick_task_lane` marks a constrained free tier (groq's 100 requests/day per
+  model): fine for a short turn, wrong to *lead* a long agentic run. The
   Katban attempts ladder fills its rungs with ordinary upstreams first and
   these after them (demoted, never dropped — a keyed set of only these still
   runs, and an explicit `attempts-upstreams` list still wins verbatim).
@@ -940,8 +943,15 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
 - Cloudflare: OpenAI-compat endpoint embeds the account ID in the URL path,
   so its stored key is the composite `ACCOUNT_ID:API_TOKEN`; key validation
   uses the chat probe (the `/ai/v1/models` endpoint returns 405 for GET)
-- Groq: free tier is fast but token-capped (100-200K TPD on strong models,
-  12K TPM) — a quick-task lane, not a daily driver
+- Groq: free tier is fast but tightly capped — 10 RPM, 100 requests/day,
+  8K TPM and 200K TPD per model, organization-wide, dated 2026-12-18 (the
+  console `/settings/limits` page is current; the public docs table is stale).
+  A quick-task lane, not a daily driver.
+- NVIDIA: published free ceilings are "up to 40 rpm" and "10,000 requests per
+  day" per account, shared across models in a ~60s sliding window, with no
+  rate-limit headers and limits that vary by model/traffic.
+- Cline: hosted providers shut down on 2027-01-15 and new sign-ups are closed;
+  keep the free entry for existing keys until then.
 - OpenCode Zen is not in this catalog: Console serves its free models only to
   the OpenCode client. It is registered as a paid Console provider
   (`OPENCODE_API_KEY`, `x-opencode-session`); see `docs/providers.md`. OpenCode
@@ -952,6 +962,7 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
   are removed, not commented out: GitHub Models (2026-07-30), Hugging Face,
   Cohere, Mistral (2026-10-05 — the free tier for direct API inference was
   disabled upstream), SambaNova (2026-10-11 — its free tier is gone, so no
-  permanently usable free endpoint remains), and Cerebras (2026-12-15 — its
-  free tier ended and became a card-gated trial; the paid/trial provider
-  factory stays) are no longer in the catalog.
+  permanently usable free endpoint remains), Poolside (2026-10-31 — hosted
+  inference shut down; the direct factory was removed 2026-12-18), and
+  Cerebras (2026-12-15 — its free tier ended and became a card-gated trial;
+  the paid/trial factory stays) are no longer in the catalog.

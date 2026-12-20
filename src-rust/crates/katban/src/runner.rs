@@ -397,14 +397,12 @@ fn family_ranked(
         }
     }
     primary.extend(secondary);
-    // Constrained lanes last. A card is a long agentic run: poolside's free
-    // preview (200 requests/hour) and groq's token cap are workable rungs but
-    // wrong *lead* rungs, and leading with one spends rung 0 discovering the
-    // throttle (measured live 2026-10-13 — every card's first rung was poolside
-    // and every one of them died on `free-mode upstreams exhausted`). Stable
-    // partition: catalog order still holds inside each group, and an
-    // all-constrained keyed set still produces a full ladder, just in its
-    // original order.
+    // Constrained lanes last. A card is a long agentic run: groq's token cap
+    // (100 requests/day, 200K TPD per model as of 2026-12-18) is a workable
+    // rung but a wrong *lead* rung, and leading with one spends rung 0
+    // discovering the throttle. Stable partition: catalog order still holds
+    // inside each group, and an all-constrained keyed set still produces a
+    // full ladder, just in its original order.
     let (ordinary, constrained): (Vec<_>, Vec<_>) = primary
         .into_iter()
         .partition(|entry| !entry.quick_task_lane);
@@ -3032,11 +3030,10 @@ mod tests {
 
     #[test]
     fn ladder_pins_quick_task_lanes_never_lead() {
-        // The live board that produced this rule: poolside is catalog #1, it is
-        // the highest-priority keyed entry, and its free preview (200
-        // requests/hour) ran dry on every card's first rung. A card is a long
-        // agentic run, so the ladder leads with an ordinary upstream instead.
-        let keyed: HashSet<String> = ["poolside", "nvidia", "cerebras", "google", "zai"]
+        // Groq's constrained free tier (100 requests/day per model) is keyed
+        // alongside ordinary upstreams. A card is a long agentic run, so the
+        // ladder leads with an ordinary upstream instead.
+        let keyed: HashSet<String> = ["groq", "nvidia", "cerebras", "google", "zai"]
             .into_iter()
             .map(str::to_string)
             .collect();
@@ -3044,31 +3041,28 @@ mod tests {
         let ups: Vec<&str> = pins.iter().map(|p| p.upstream.as_str()).collect();
         assert_eq!(ups.first(), Some(&"nvidia"), "lead rung: {ups:?}");
         assert!(
-            !ups.contains(&"poolside"),
+            !ups.contains(&"groq"),
             "a constrained lane must not take a rung while ordinary ones are keyed: {ups:?}"
         );
         // With a rung for every keyed upstream it still appears — demoted, not
         // dropped.
         let pins = ladder_pins(5, &[], &keyed, &HashSet::new());
         let ups: Vec<&str> = pins.iter().map(|p| p.upstream.as_str()).collect();
-        assert_eq!(ups.last(), Some(&"poolside"), "demoted to last: {ups:?}");
+        assert_eq!(ups.last(), Some(&"groq"), "demoted to last: {ups:?}");
 
-        // A keyed set of only constrained lanes still produces a full ladder,
-        // in catalog order (never an empty pin list).
-        let only_constrained: HashSet<String> = ["poolside", "groq"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        // A keyed set of only constrained lanes still produces a full ladder
+        // (never an empty pin list).
+        let only_constrained: HashSet<String> = ["groq"].into_iter().map(str::to_string).collect();
         let pins = ladder_pins(2, &[], &only_constrained, &HashSet::new());
         let ups: Vec<&str> = pins.iter().map(|p| p.upstream.as_str()).collect();
-        assert_eq!(ups, vec!["poolside", "groq"], "all-constrained runs as-is");
+        assert_eq!(ups, vec!["groq"], "all-constrained runs as-is");
 
         // An admin list still wins verbatim (§4.2): explicit intent is not
         // second-guessed by the lane ranking.
-        let list = vec!["poolside".to_string(), "zai".to_string()];
+        let list = vec!["groq".to_string(), "zai".to_string()];
         let pins = ladder_pins(2, &list, &HashSet::new(), &HashSet::new());
         let ups: Vec<&str> = pins.iter().map(|p| p.upstream.as_str()).collect();
-        assert_eq!(ups, vec!["poolside", "zai"]);
+        assert_eq!(ups, vec!["groq", "zai"]);
     }
 
     #[test]

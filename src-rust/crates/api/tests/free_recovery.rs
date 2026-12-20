@@ -31,7 +31,7 @@ type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>>
 /// successful dispatch writes to the process-global last-route telemetry
 /// slot. Run them one at a time so a test's store→take window can never be
 /// interleaved with another test's store — CI flaked exactly that way: our
-/// `upstream_id == "poolside"` guard matched a *foreign* poolside route
+/// `upstream_id == "openrouter"` guard matched a *foreign* openrouter route
 /// (zero reasoning tokens) stored by a concurrent test between our dispatch
 /// and our `take_free_last_route()`.
 ///
@@ -75,7 +75,7 @@ impl Chain {
         let second = MockServer::new(second);
         let entries = vec![
             mock_entry("groq", &first.base_url, "groq/mock-model"),
-            mock_entry("poolside", &second.base_url, "poolside/mock-model"),
+            mock_entry("openrouter", &second.base_url, "openrouter/mock-model"),
         ];
         let provider = FreeProvider::with_routing(
             entries,
@@ -192,7 +192,7 @@ async fn server_error_before_first_byte_falls_through() {
             r#"{"error":{"message":"mock 500"}}"#,
         )],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", "hello from poolside"),
+            frames: text_stream("openrouter/mock-model", "hello from openrouter"),
         }],
     );
 
@@ -204,14 +204,14 @@ async fn server_error_before_first_byte_falls_through() {
     let (events, error) = collect(stream).await;
 
     assert!(error.is_none(), "unexpected error: {error:?}");
-    assert_eq!(attribution(&events), Some("poolside"));
-    assert_eq!(text(&events), "hello from poolside");
+    assert_eq!(attribution(&events), Some("openrouter"));
+    assert_eq!(text(&events), "hello from openrouter");
 
     let (first, second) = chain.requests();
     assert_eq!(first.len(), 1, "first upstream must be attempted once");
     assert_eq!(second.len(), 1, "second upstream must serve the request");
     assert_request(&first[0], "groq/mock-model");
-    assert_request(&second[0], "poolside/mock-model");
+    assert_request(&second[0], "openrouter/mock-model");
 }
 
 #[tokio::test]
@@ -224,7 +224,7 @@ async fn rate_limit_before_first_byte_falls_through() {
             r#"{"error":{"message":"mock 429"}}"#,
         )],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", "recovered after rate limit"),
+            frames: text_stream("openrouter/mock-model", "recovered after rate limit"),
         }],
     );
 
@@ -236,7 +236,7 @@ async fn rate_limit_before_first_byte_falls_through() {
     let (events, error) = collect(stream).await;
 
     assert!(error.is_none());
-    assert_eq!(attribution(&events), Some("poolside"));
+    assert_eq!(attribution(&events), Some("openrouter"));
     assert_eq!(text(&events), "recovered after rate limit");
     assert_eq!(chain.requests().1.len(), 1);
 }
@@ -253,7 +253,7 @@ async fn auth_failure_before_first_byte_falls_through() {
             r#"{"error":{"message":"mock bad key"}}"#,
         )],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", "valid key answered"),
+            frames: text_stream("openrouter/mock-model", "valid key answered"),
         }],
     );
 
@@ -265,7 +265,7 @@ async fn auth_failure_before_first_byte_falls_through() {
     let (events, error) = collect(stream).await;
 
     assert!(error.is_none());
-    assert_eq!(attribution(&events), Some("poolside"));
+    assert_eq!(attribution(&events), Some("openrouter"));
     assert_eq!(text(&events), "valid key answered");
 }
 
@@ -279,7 +279,7 @@ async fn context_overflow_before_first_byte_falls_through() {
             r#"{"error":{"message":"mock overflow"}}"#,
         )],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", "larger context answered"),
+            frames: text_stream("openrouter/mock-model", "larger context answered"),
         }],
     );
 
@@ -291,7 +291,7 @@ async fn context_overflow_before_first_byte_falls_through() {
     let (events, error) = collect(stream).await;
 
     assert!(error.is_none());
-    assert_eq!(attribution(&events), Some("poolside"));
+    assert_eq!(attribution(&events), Some("openrouter"));
     assert_eq!(text(&events), "larger context answered");
 }
 
@@ -315,7 +315,7 @@ async fn malformed_request_falls_through_to_the_next_upstream() {
             r#"{"error":{"message":"bad request","type":"invalid_request_error"}}"#,
         )],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", "answered by the next upstream"),
+            frames: text_stream("openrouter/mock-model", "answered by the next upstream"),
         }],
     );
 
@@ -326,7 +326,7 @@ async fn malformed_request_falls_through_to_the_next_upstream() {
         .expect("chain falls through to the healthy upstream");
     let (events, error) = collect(stream).await;
     assert!(error.is_none());
-    assert_eq!(attribution(&events), Some("poolside"));
+    assert_eq!(attribution(&events), Some("openrouter"));
     assert_eq!(text(&events), "answered by the next upstream");
 
     // The rejected first upstream was tried once; the healthy one served it.
@@ -356,7 +356,7 @@ async fn mid_stream_truncation_continues_without_replaying() {
             ],
         }],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", "continues here."),
+            frames: text_stream("openrouter/mock-model", "continues here."),
         }],
     );
 
@@ -382,7 +382,7 @@ async fn mid_stream_truncation_continues_without_replaying() {
     });
     assert_eq!(
         served,
-        Some("poolside"),
+        Some("openrouter"),
         "the surviving upstream serves the continuation"
     );
 
@@ -456,7 +456,7 @@ async fn mid_stream_continuation_replaying_prefix_counts_as_duplicate_visible() 
             // already-visible prefix must be counted, even though the prefix
             // itself is filtered out of the event stream.
             frames: text_stream(
-                "poolside/mock-model",
+                "openrouter/mock-model",
                 "partial visible output continues here.",
             ),
         }],
@@ -498,7 +498,7 @@ async fn non_streaming_server_error_falls_through() {
         vec![json_response(
             200,
             "OK",
-            r#"{"id":"cmpl-hf","model":"poolside/mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"non-streaming answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"reasoning_tokens":1,"total_tokens":3}}"#,
+            r#"{"id":"cmpl-hf","model":"openrouter/mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"non-streaming answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"reasoning_tokens":1,"total_tokens":3}}"#,
         )],
     );
 
@@ -542,8 +542,8 @@ async fn non_streaming_server_error_falls_through() {
     let last = clawde_api::providers::free::take_free_last_route()
         .expect("successful dispatch records telemetry");
     assert!(!last.upstream_id.is_empty());
-    if last.upstream_id == "poolside" {
-        assert_eq!(last.model, "poolside/mock-model");
+    if last.upstream_id == "openrouter" {
+        assert_eq!(last.model, "openrouter/mock-model");
         assert_eq!(last.usage.reasoning_tokens, 1);
     }
 }
@@ -629,7 +629,7 @@ async fn tool_decline_refusal_hidden_and_switches_upstream() {
             frames: text_stream("groq/mock-model", REFUSAL_TEXT),
         }],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", FALLBACK_ANSWER),
+            frames: text_stream("openrouter/mock-model", FALLBACK_ANSWER),
         }],
     );
 
@@ -668,7 +668,7 @@ async fn tool_decline_refusal_hidden_and_switches_upstream() {
     );
     assert_eq!(
         attributions.last().copied(),
-        Some("poolside"),
+        Some("openrouter"),
         "the surviving upstream trails"
     );
 
@@ -692,7 +692,7 @@ async fn tool_request_real_answer_not_discarded() {
             frames: text_stream("groq/mock-model", NORMAL_ANSWER),
         }],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", "must never be used"),
+            frames: text_stream("openrouter/mock-model", "must never be used"),
         }],
     );
 
@@ -735,7 +735,7 @@ async fn tool_buffered_mid_stream_truncation_switches_without_leak() {
             ],
         }],
         vec![ScriptedResponse::SseStream {
-            frames: text_stream("poolside/mock-model", FALLBACK_ANSWER),
+            frames: text_stream("openrouter/mock-model", FALLBACK_ANSWER),
         }],
     );
 
@@ -841,10 +841,7 @@ async fn streaming_body_parsed_retry_hint_survives_without_a_retry_after_header(
     match error {
         Some(ProviderError::RateLimited { retry_after, .. }) => {
             let secs = retry_after.expect("body reset time must survive without a header");
-            assert!(
-                (70_000..=73_000).contains(&secs),
-                "expected ~20h (72_000s), got {secs}s"
-            );
+            assert_eq!(secs, 75_240, "expected exact 20h54m, got {secs}s");
         }
         other => panic!("expected RateLimited carrying the body hint, got {other:?}"),
     }
@@ -867,10 +864,7 @@ async fn non_streaming_body_parsed_retry_hint_survives_without_a_retry_after_hea
     match error {
         ProviderError::RateLimited { retry_after, .. } => {
             let secs = retry_after.expect("body reset time must survive without a header");
-            assert!(
-                (70_000..=73_000).contains(&secs),
-                "expected ~20h (72_000s), got {secs}s"
-            );
+            assert_eq!(secs, 75_240, "expected exact 20h54m, got {secs}s");
         }
         other => panic!("expected RateLimited carrying the body hint, got {other:?}"),
     }

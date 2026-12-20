@@ -74,6 +74,13 @@ pub(crate) mod test_support;
 // Message transform layer — concrete transformers (Phase 4).
 pub mod transformers;
 
+/// Appended as a user turn when a mid-stream interruption must be resumed
+/// instead of replayed. The streamed prefix is carried as the preceding
+/// assistant turn, so the model continues from it without repeating output the
+/// user already saw. Shared by FreeProvider's stream continuation and the
+/// query loop's provider-stream recovery.
+pub const STREAM_CONTINUATION_INSTRUCTION: &str = "Your previous response was interrupted mid-stream. Continue from exactly where it left off and do not repeat or restate what you already wrote.";
+
 // ---------------------------------------------------------------------------
 // Public re-exports
 // ---------------------------------------------------------------------------
@@ -1824,7 +1831,7 @@ mod tests {
         let mut acc = StreamAccumulator::new();
         acc.on_event(&streaming::AnthropicStreamEvent::MessageStart {
             id: "m1".into(),
-            model: "poolside/laguna-s-2.1".into(),
+            model: "nvidia/nemotron-3.5-lightning-30b-a3b".into(),
             usage: UsageInfo::default(),
         });
         acc.on_event(&streaming::AnthropicStreamEvent::MessageDelta {

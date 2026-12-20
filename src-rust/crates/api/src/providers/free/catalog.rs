@@ -46,10 +46,11 @@ impl LocalQuota {
 /// out of this estimator.
 pub(crate) fn local_quota_for(id: &str) -> Option<LocalQuota> {
     match id {
-        // Catalog usage hint: 1K requests/day.
-        "groq" => Some(LocalQuota::requests(1_000, 24 * 60 * 60)),
-        // Poolside free tier: 200 requests/hour.
-        "poolside" => Some(LocalQuota::requests(200, 60 * 60)),
+        // Free tier: 100 requests/day, reported per model and reset at the UTC
+        // day boundary (2026-12-18; docs still show the old 1K/day). The local
+        // estimator counts all models together on a rolling window from first
+        // use, so this is deliberately on the conservative side.
+        "groq" => Some(LocalQuota::requests(100, 24 * 60 * 60)),
         _ => None,
     }
 }
@@ -209,32 +210,6 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
     },
     // Tier 1: Best-quality open-weight models
     FreeUpstream {
-        id: "poolside",
-        title: "Poolside",
-        key_url: "poolside.ai",
-        default_model: "poolside/laguna-s-2.1",
-        model_family: "laguna-s-2.1",
-        note: "Laguna S 2.1 (118B MoE, 256K ctx) — free in Preview",
-        tool_calling: true,
-        vision: false,
-        thinking: false,
-        max_tokens_cap: Some(8_192),
-        context_window: 262_144,
-        fallback_models: &[],
-        specialty: "coding specialist",
-        usage: "free preview · 256K",
-        // Measured on a live board (2026-10-13): every card's lead rung landed
-        // on poolside and every one of them died on the chain-level
-        // `free-mode upstreams exhausted`, so the ladder spent its first rung
-        // discovering the 200-requests/hour preview was throttled. It is still
-        // a strong coding model and a fine later rung.
-        quick_task_lane: true,
-        // Terms of Use §4: content may train models unless the user opts out.
-        training_policy: DataTrainingPolicy::Configurable,
-        privacy_source: "https://poolside.ai/legal/eula",
-        privacy_verified: "2026-12-15",
-    },
-    FreeUpstream {
         id: "nvidia",
         title: "NVIDIA NIM",
         key_url: "build.nvidia.com",
@@ -245,17 +220,21 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         // key. Proxy-router lists Lightning at 256K context.
         default_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
         model_family: "nemotron-lightning",
-        note: "Nemotron 3.5 Lightning 30B — free endpoint (catalog PREVIEW)",
+        note: "Nemotron 3.5 Lightning 30B — free endpoint, up to 40 RPM / 10K req/day",
         tool_calling: true,
         vision: false,
         thinking: true,
         max_tokens_cap: Some(8_192),
         context_window: 262_144,
         specialty: "strong generalist",
-        // NVIDIA publishes no per-model rate numbers for this endpoint and the
-        // chat API returns no limit headers, so a request count here would be a
-        // guess. "Free" is the only claim the catalog API actually backs.
-        usage: "free endpoint",
+        // NVIDIA's build catalog copy states "Up to 40 rpm" and "10,000
+        // requests per day"; the FAQ and third-party checks (2026-12-15/17)
+        // agree on ~40 RPM for most models and 10K/day per account, shared
+        // across models in a sliding ~60s window. Limits vary by model and
+        // traffic and the chat API returns no rate-limit headers, so treat
+        // these as ceilings, not guarantees. Local accounting is intentionally
+        // absent: one window cannot model 40 RPM and 10K/day together.
+        usage: "40 RPM · 10K/day",
         // The lightning worker is the fast lane and is routinely
         // capacity-starved (503 "ResourceExhausted" or 25-75s responses vs the
         // 30s upstream timeout). Fall back to a current same-key sibling
@@ -271,6 +250,9 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
     // Cerebras is intentionally absent: its free tier ended (freellm 2026-12-05,
     // freelm 2026-12-07; FreeRide documents a card-gated $5/30-day trial).
     // The provider stays as a paid/trial factory outside FREE_CATALOG.
+    // Poolside is intentionally absent: its hosted inference shut down on
+    // 2026-10-31 (inference.poolside.ai retired), so there is no endpoint left
+    // to route. Its direct provider factory was removed in the same change.
     // Tier 2: Very good models (some currently rate-limited)
     FreeUpstream {
         id: "google",
@@ -325,12 +307,17 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         key_url: "console.groq.com/keys",
         default_model: "openai/gpt-oss-120b",
         model_family: "gpt-oss-120b",
-        note: "GPT-OSS 120B · Qwen3.8 27B (vision) — 1K req/day",
+        note: "GPT-OSS 120B · Qwen3.8 27B (vision) — 10 RPM, 100 req/day per model",
         tool_calling: true,
         vision: false,
         thinking: true,
         specialty: "large context",
-        usage: "1K req/day",
+        // Dated Dec 14-18 reports and the console /settings/limits page put
+        // the free tier at 10 RPM, 100 RPD, 8K TPM and 200K TPD per model,
+        // org-wide, with cached tokens excluded and a UTC daily reset. The
+        // public docs table still shows 30 RPM / 1K RPD; the console is the
+        // tie-breaker.
+        usage: "10 RPM · 100 req/day",
         // The groq() factory's own quirks clamp max_tokens to 512 and total
         // to 8.5K (free-tier TPM budget); leave the catalog cap unset so the
         // provider's authoritative tuning is the only clamp applied.
@@ -370,7 +357,10 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         // pool rotates, so re-probe before trusting any id here.
         default_model: "cline-free/minimax-m3.1-flash",
         model_family: "minimax-m3.1-flash",
-        note: "live free-model API — per-model daily caps, auto-discovers at startup",
+        // Cline is shutting its hosted provider down on 2027-01-15 and has
+        // closed new sign-ups; the free endpoint stays in the catalog for
+        // existing keys until then.
+        note: "live free-model API — per-model daily caps, shutting down 2027-01-15",
         tool_calling: true,
         vision: false,
         thinking: true,
@@ -548,9 +538,7 @@ mod vision_model_tests {
             );
         }
         // A text-only upstream must stay text-only.
-        assert!(!catalog_entry("poolside")
-            .expect("poolside")
-            .supports_images());
+        assert!(!catalog_entry("cline").expect("cline").supports_images());
     }
 
     #[test]
@@ -584,7 +572,7 @@ mod vision_model_tests {
             assert_eq!(policy(id), DataTrainingPolicy::NoTraining, "{id}");
             assert!(policy(id).allows_no_training(), "{id}");
         }
-        for id in ["github-copilot", "poolside", "openrouter"] {
+        for id in ["github-copilot", "openrouter"] {
             assert_eq!(policy(id), DataTrainingPolicy::Configurable, "{id}");
             assert!(!policy(id).allows_no_training(), "{id}");
         }
@@ -607,7 +595,7 @@ mod vision_model_tests {
         // Cerebras free tier ended (card-gated trial); the provider stays as a
         // paid/trial factory but must not sit in the free chain.
         assert!(catalog_entry("cerebras").is_none());
-        for retired in ["mistral", "sambanova", "huggingface", "cohere"] {
+        for retired in ["poolside", "mistral", "sambanova", "huggingface", "cohere"] {
             assert!(catalog_entry(retired).is_none(), "{retired} must stay out");
         }
         let google = catalog_entry("google").expect("google row");
@@ -741,8 +729,8 @@ mod tests {
     #[test]
     fn free_last_route_store_take_roundtrip() {
         let route = FreeLastRoute {
-            upstream_id: "poolside".to_string(),
-            model: "poolside/laguna-3".to_string(),
+            upstream_id: "nvidia".to_string(),
+            model: "nvidia/nemotron-3.5-lightning-30b-a3b".to_string(),
             usage: clawde_core::types::UsageInfo {
                 input_tokens: 10,
                 output_tokens: 500,
@@ -757,8 +745,8 @@ mod tests {
         for _ in 0..3 {
             store_free_last_route(route.clone());
             if let Some(taken) = take_free_last_route() {
-                if taken.upstream_id == "poolside" {
-                    assert_eq!(taken.model, "poolside/laguna-3");
+                if taken.upstream_id == "nvidia" {
+                    assert_eq!(taken.model, "nvidia/nemotron-3.5-lightning-30b-a3b");
                     assert_eq!(taken.usage.reasoning_tokens, 480);
                     return;
                 }

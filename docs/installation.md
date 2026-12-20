@@ -212,7 +212,6 @@ sudo pacman -S alsa-lib openssl
 | Feature | Crate(s) | Description |
 |---------|----------|-------------|
 | `voice` | `clawde-cli` (default), `clawde-tui`, `clawde-core` | Microphone input / voice prompting. On by default; drop it with `--no-default-features` where the ALSA headers are unavailable. |
-| `cached_microcompact` | `clawde-core`, `clawde-tui` | Cached micro-compaction (`context_collapse.rs`). |
 | `token_budget` | `clawde-tui` | Token-budget accounting in the TUI. |
 | `computer-use` | `clawde-tools` | Screenshot capture and mouse/keyboard control; gates `ComputerUseTool` and its `enigo`/`xcap`/`image` dependencies. |
 | `dev_full` | `clawde-cli`, `clawde-tui`, `clawde-core` | Every gated feature reachable from the binary, `voice` included. |
