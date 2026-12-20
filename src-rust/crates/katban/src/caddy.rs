@@ -9,6 +9,8 @@
 
 use crate::config::SiteConfig;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MANAGED_START: &str = "# ---- KATBAN-MANAGED (do not edit by hand) ----";
 pub const MANAGED_END: &str = "# ---- END KATBAN-MANAGED ----";
@@ -35,6 +37,23 @@ pub fn site_kind(site: &SiteConfig) -> SiteKind {
     }
 }
 
+fn quote_caddy_string(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 pub fn render_block(site: &SiteConfig, kind: &SiteKind) -> String {
     let host = site
         .public_subdomain
@@ -44,7 +63,7 @@ pub fn render_block(site: &SiteConfig, kind: &SiteKind) -> String {
         SiteKind::Static { root } => {
             format!(
                 "{host} {{\n    encode gzip\n    root * {}\n    file_server\n}}",
-                root.display()
+                quote_caddy_string(&root.display().to_string())
             )
         }
         SiteKind::Live { port } => {
@@ -99,12 +118,59 @@ pub fn render_config(
 /// Write a file atomically (temp + rename) so a reload never observes a
 /// half-written config — same discipline the spec requires for `katban.conf`.
 pub fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    write_atomic_with_mode(path, contents, 0o644)
+}
+
+/// Write a private data file atomically with owner-only permissions (0600).
+pub fn write_atomic_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    write_atomic_with_mode(path, contents, 0o600)
+}
+
+fn write_atomic_with_mode(path: &Path, contents: &str, mode: u32) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("conf.tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)?;
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("write");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        stamp,
+        counter
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options.open(&tmp)?;
+        use std::io::Write;
+        file.write_all(contents.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -360,9 +426,24 @@ mod tests {
     fn locked_site_renders_static_block() {
         let s = site("demo", Some("demo.example.com"), true);
         let block = render_block(&s, &site_kind(&s));
-        assert!(block.contains("root * /srv/demo"));
+        assert!(block.contains("root * \"/srv/demo\""));
         assert!(block.contains("file_server"));
         assert!(!block.contains("reverse_proxy"));
+    }
+
+    #[test]
+    fn static_root_is_quoted_and_escaped() {
+        let mut s = site("demo", None, true);
+        s.root = PathBuf::from("/srv/a b\" {evil}\nfile_server");
+        let block = render_block(&s, &site_kind(&s));
+        assert!(block.contains("root * \"/srv/a b\\\" {evil}\\nfile_server\""));
+        assert_eq!(
+            block
+                .lines()
+                .filter(|line| *line == "    file_server")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -438,6 +519,22 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp file left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_atomic_write_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("links.json");
+        write_atomic_private(&path, "{}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "private write left a temp file behind");
     }
 
     #[test]

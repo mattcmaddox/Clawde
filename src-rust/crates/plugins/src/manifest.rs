@@ -364,10 +364,8 @@ fn normalize_manifest_json(mut v: serde_json::Value) -> serde_json::Value {
 
     // Promote `mcpServers` (TS camelCase object) → `mcp_servers` (array).
     if let Some(mcp) = obj.remove("mcpServers") {
-        if mcp.is_object() {
-            let arr: Vec<serde_json::Value> = mcp
-                .as_object()
-                .unwrap()
+        if let Some(mcp_obj) = mcp.as_object() {
+            let arr: Vec<serde_json::Value> = mcp_obj
                 .iter()
                 .map(|(k, srv)| {
                     let mut entry = srv.clone();
@@ -385,10 +383,8 @@ fn normalize_manifest_json(mut v: serde_json::Value) -> serde_json::Value {
 
     // Promote `lspServers` (TS camelCase object) → `lsp_servers` (array).
     if let Some(lsp) = obj.remove("lspServers") {
-        if lsp.is_object() {
-            let arr: Vec<serde_json::Value> = lsp
-                .as_object()
-                .unwrap()
+        if let Some(lsp_obj) = lsp.as_object() {
+            let arr: Vec<serde_json::Value> = lsp_obj
                 .iter()
                 .map(|(k, srv)| {
                     let mut entry = srv.clone();
@@ -420,11 +416,10 @@ fn normalize_manifest_json(mut v: serde_json::Value) -> serde_json::Value {
 
     // `commands` in TS can be a single string or array — normalise to array.
     if let Some(cmds) = obj.get("commands") {
-        if cmds.is_string() {
-            let s = cmds.as_str().unwrap().to_string();
+        if let Some(s) = cmds.as_str() {
             obj.insert(
                 "commands".to_string(),
-                serde_json::Value::Array(vec![serde_json::Value::String(s)]),
+                serde_json::Value::Array(vec![serde_json::Value::String(s.to_string())]),
             );
         }
     }
@@ -432,11 +427,10 @@ fn normalize_manifest_json(mut v: serde_json::Value) -> serde_json::Value {
     // Same for `agents`, `skills`, `output_styles`.
     for key in &["agents", "skills", "output_styles"] {
         if let Some(val) = obj.get(*key) {
-            if val.is_string() {
-                let s = val.as_str().unwrap().to_string();
+            if let Some(s) = val.as_str() {
                 obj.insert(
                     key.to_string(),
-                    serde_json::Value::Array(vec![serde_json::Value::String(s)]),
+                    serde_json::Value::Array(vec![serde_json::Value::String(s.to_string())]),
                 );
             }
         }

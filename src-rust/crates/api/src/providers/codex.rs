@@ -93,7 +93,10 @@ impl CodexProvider {
     async fn access_token(&self) -> Result<String, ProviderError> {
         // Check expiry under the lock; clone what we need; release.
         let (token, needs_refresh, refresh_token) = {
-            let guard = self.tokens.lock().unwrap();
+            let guard = self
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let expired = Self::is_expired(&guard);
             (
                 guard.access_token.clone(),
@@ -193,7 +196,10 @@ impl CodexProvider {
 
         // Persist and cache the refreshed tokens.
         let mut updated = {
-            let guard = self.tokens.lock().unwrap();
+            let guard = self
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.clone()
         };
         updated.access_token = new_access.clone();
@@ -207,7 +213,10 @@ impl CodexProvider {
         }
 
         {
-            let mut guard = self.tokens.lock().unwrap();
+            let mut guard = self
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *guard = updated;
         }
 
@@ -236,7 +245,11 @@ impl CodexProvider {
     }
 
     fn account_id(&self) -> Option<String> {
-        self.tokens.lock().unwrap().account_id.clone()
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .account_id
+            .clone()
     }
 
     fn system_prompt_to_text(request: &ProviderRequest) -> String {
@@ -936,7 +949,10 @@ impl LlmProvider for CodexProvider {
 
     async fn health_check(&self) -> Result<ProviderStatus, ProviderError> {
         // Validate that a non-expired token exists without making a network call.
-        let guard = self.tokens.lock().unwrap();
+        let guard = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.access_token.is_empty() {
             return Ok(ProviderStatus::Unavailable {
                 reason: "no Codex access token — run /connect to authenticate".to_string(),

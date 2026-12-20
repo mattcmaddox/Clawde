@@ -230,6 +230,7 @@ impl BridgeConfig {
     /// Mirrors `validateBridgeId()` in `bridgeApi.ts`.
     pub fn validate_id<'a>(id: &'a str, label: &str) -> anyhow::Result<&'a str> {
         static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        // Static pattern; compilation cannot fail at runtime.
         let re = RE.get_or_init(|| regex::Regex::new(r"^[a-zA-Z0-9_-]+$").unwrap());
         if id.is_empty() || !re.is_match(id) {
             anyhow::bail!("Invalid {}: contains unsafe characters", label);
@@ -405,6 +406,7 @@ impl BridgeSession {
     /// Create a new bridge session; generates a fresh UUID for `session_id`.
     pub fn new(config: BridgeConfig) -> Self {
         let session_id = uuid::Uuid::new_v4().to_string();
+        // Static client configuration.
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent(format!("claude-code-rust/{}", env!("CARGO_PKG_VERSION")))

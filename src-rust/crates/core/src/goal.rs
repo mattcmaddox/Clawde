@@ -224,6 +224,9 @@ impl GoalStore {
         }
 
         let now = Self::now_ms();
+        let now_db = i64::try_from(now).unwrap_or(i64::MAX);
+        let token_budget_db = token_budget.map(|budget| i64::try_from(budget).unwrap_or(i64::MAX));
+        let session_tokens_db = i64::try_from(session_tokens).unwrap_or(i64::MAX);
         let id = uuid_v4();
 
         // Remove any pre-existing goal for this session first.
@@ -238,7 +241,14 @@ impl GoalStore {
                   tokens_used, last_session_tokens, low_progress_streak,
                   time_used_secs, turns_used, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, 'active', ?4, 0, ?5, 0, 0, 0, ?6, ?6)",
-                rusqlite::params![id, session_id, objective, token_budget, session_tokens, now],
+                rusqlite::params![
+                    id,
+                    session_id,
+                    objective,
+                    token_budget_db,
+                    session_tokens_db,
+                    now_db
+                ],
             )
             .map_err(|e| GoalError::Db(e.to_string()))?;
 
@@ -275,7 +285,9 @@ impl GoalStore {
                         session_id: row.get(1)?,
                         objective: row.get(2)?,
                         status: GoalStatus::from_str(&status_str).unwrap_or(GoalStatus::Paused),
-                        token_budget: row.get(4)?,
+                        token_budget: row
+                            .get::<_, Option<i64>>(4)?
+                            .and_then(|value| u64::try_from(value).ok()),
                         tokens_used: row.get::<_, i64>(5)? as u64,
                         last_session_tokens: row.get::<_, i64>(6)? as u64,
                         low_progress_streak: row.get::<_, i64>(7)? as u32,
@@ -297,7 +309,7 @@ impl GoalStore {
 
     /// Update the status of the goal for a session.
     pub fn set_status(&self, session_id: &str, status: GoalStatus) -> Result<(), GoalError> {
-        let now = Self::now_ms();
+        let now = i64::try_from(Self::now_ms()).unwrap_or(i64::MAX);
         self.conn
             .execute(
                 "UPDATE goals SET status = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
@@ -317,7 +329,8 @@ impl GoalStore {
 
     /// Record one completed turn: increment turns_used, add elapsed seconds.
     pub fn record_turn(&self, session_id: &str, elapsed_secs: u64) -> Result<(), GoalError> {
-        let now = Self::now_ms();
+        let now = i64::try_from(Self::now_ms()).unwrap_or(i64::MAX);
+        let elapsed_secs = i64::try_from(elapsed_secs).unwrap_or(i64::MAX);
         self.conn
             .execute(
                 "UPDATE goals
@@ -342,7 +355,7 @@ impl GoalStore {
         session_id: &str,
         session_total: u64,
     ) -> Result<(), GoalError> {
-        let now = Self::now_ms();
+        let now = i64::try_from(Self::now_ms()).unwrap_or(i64::MAX);
         let session_total = i64::try_from(session_total).unwrap_or(i64::MAX);
         self.conn
             .execute(
@@ -361,7 +374,7 @@ impl GoalStore {
     /// `/goal resume` so tokens spent while the goal was paused are not
     /// attributed to the goal.
     pub fn rebaseline_tokens(&self, session_id: &str, session_total: u64) -> Result<(), GoalError> {
-        let now = Self::now_ms();
+        let now = i64::try_from(Self::now_ms()).unwrap_or(i64::MAX);
         let session_total = i64::try_from(session_total).unwrap_or(i64::MAX);
         self.conn
             .execute(
@@ -376,7 +389,7 @@ impl GoalStore {
 
     /// Persist the consecutive low-progress streak for the no-progress guard.
     pub fn set_low_progress_streak(&self, session_id: &str, streak: u32) -> Result<(), GoalError> {
-        let now = Self::now_ms();
+        let now = i64::try_from(Self::now_ms()).unwrap_or(i64::MAX);
         self.conn
             .execute(
                 "UPDATE goals

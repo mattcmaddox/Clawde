@@ -68,10 +68,15 @@ pub fn install_signal_handlers(cancel: CancellationToken) {
     #[cfg(unix)]
     tokio::spawn(async move {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
-        sigterm.recv().await;
-        tracing::info!("gateway: received SIGTERM, shutting down");
-        cancel.cancel();
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+                tracing::info!("gateway: received SIGTERM, shutting down");
+                cancel.cancel();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "gateway: failed to register SIGTERM handler");
+            }
+        }
     });
 }

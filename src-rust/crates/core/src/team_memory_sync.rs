@@ -96,8 +96,11 @@ pub fn validate_memory_path(path: &str) -> Result<()> {
     // Windows-style absolute path: e.g. "C:" or "c:"
     if path.len() >= 2 {
         let mut chars = path.chars();
-        let first = chars.next().unwrap();
-        if first.is_ascii_alphabetic() && chars.next() == Some(':') {
+        if chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && chars.next() == Some(':')
+        {
             anyhow::bail!("Absolute Windows paths not allowed: {:?}", path);
         }
     }
@@ -355,11 +358,10 @@ impl TeamMemorySync {
                         continue; // Skip files that are too large
                     }
 
-                    let key = path
-                        .strip_prefix(&self.team_dir)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/");
+                    let Ok(relative) = path.strip_prefix(&self.team_dir) else {
+                        continue;
+                    };
+                    let key = relative.to_string_lossy().replace('\\', "/");
 
                     let checksum = content_checksum(&content);
                     entries.push(TeamMemoryEntry {

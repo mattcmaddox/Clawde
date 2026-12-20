@@ -24,13 +24,13 @@ use tokio_stream::wrappers::ReceiverStream;
 
 pub struct RmcpNotificationClient {
     notifications_tx: mpsc::UnboundedSender<Value>,
-    client_info: rmcp_model::ClientInfo,
+    client_info: rmcp_model::ClientConfig,
 }
 
 impl RmcpNotificationClient {
     pub fn new(
         notifications_tx: mpsc::UnboundedSender<Value>,
-        client_info: rmcp_model::ClientInfo,
+        client_info: rmcp_model::ClientConfig,
     ) -> Self {
         Self {
             notifications_tx,
@@ -84,7 +84,7 @@ impl ClientHandler for RmcpNotificationClient {
         self.send_notification("notifications/prompts/list_changed", Some(json!({})));
     }
 
-    fn get_info(&self) -> rmcp_model::ClientInfo {
+    fn get_info(&self) -> rmcp_model::ClientConfig {
         self.client_info.clone()
     }
 }
@@ -201,7 +201,7 @@ impl RmcpClientBackend {
     async fn connect_with_transport<T, E, A>(
         config: &clawde_core::config::McpServerConfig,
         transport: T,
-        client_info: rmcp_model::ClientInfo,
+        client_info: rmcp_model::ClientConfig,
         transport_label: &str,
     ) -> anyhow::Result<Self>
     where
@@ -231,12 +231,12 @@ impl RmcpClientBackend {
     }
 }
 
-fn build_client_info(protocol_version: rmcp_model::ProtocolVersion) -> rmcp_model::ClientInfo {
-    let mut client_info = rmcp_model::ClientInfo::default();
+fn build_client_info(protocol_version: rmcp_model::ProtocolVersion) -> rmcp_model::ClientConfig {
+    let mut client_info = rmcp_model::ClientConfig::default();
     client_info.protocol_version = protocol_version;
-    client_info.capabilities.roots = Some(rmcp_model::RootsCapabilities {
-        list_changed: Some(false),
-    });
+    let mut roots = rmcp_model::RootsCapabilities::default();
+    roots.list_changed = Some(false);
+    client_info.capabilities.roots = Some(roots);
     client_info.client_info = rmcp_model::Implementation::new(
         clawde_core::constants::APP_NAME,
         clawde_core::constants::APP_VERSION,
@@ -329,11 +329,13 @@ impl LegacySseRmcpTransport {
             let result = transport::process_sse_response(response, |event, data| {
                 if matches!(event, Some("endpoint")) {
                     let endpoint = transport::resolve_legacy_endpoint(&sse_url, data)?;
-                    *post_endpoint.lock().expect("endpoint mutex poisoned") =
+                    *post_endpoint
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some(endpoint.clone());
                     if let Some(tx) = endpoint_tx_for_task
                         .lock()
-                        .expect("endpoint sender mutex poisoned")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take()
                     {
                         let _ = tx.send(Ok(endpoint));
@@ -355,14 +357,14 @@ impl LegacySseRmcpTransport {
                 tracing::warn!(server = %server_name, error = %e, "Legacy SSE stream closed with error");
                 if let Some(tx) = endpoint_tx_for_task
                     .lock()
-                    .expect("endpoint sender mutex poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
                 {
                     let _ = tx.send(Err(anyhow::anyhow!(e.to_string())));
                 }
             } else if let Some(tx) = endpoint_tx_for_task
                 .lock()
-                .expect("endpoint sender mutex poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
             {
                 let _ = tx.send(Err(anyhow::anyhow!(
@@ -372,7 +374,7 @@ impl LegacySseRmcpTransport {
         });
         self.background_tasks
             .lock()
-            .expect("task mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(task);
 
         let endpoint = tokio::time::timeout(std::time::Duration::from_secs(10), endpoint_rx)
@@ -389,7 +391,10 @@ impl LegacySseRmcpTransport {
                     self.server_name
                 )
             })??;
-        *self.post_endpoint.lock().expect("endpoint mutex poisoned") = Some(endpoint);
+        *self
+            .post_endpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(endpoint);
         Ok(())
     }
 }
@@ -399,7 +404,10 @@ impl Drop for LegacySseRmcpTransport {
         // Some upper-layer paths drop the backend instead of calling close()
         // explicitly. Abort the listener tasks again here so legacy SSE does
         // not outlive the connection teardown.
-        let mut tasks = self.background_tasks.lock().expect("task mutex poisoned");
+        let mut tasks = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for handle in tasks.drain(..) {
             handle.abort();
         }
@@ -416,7 +424,7 @@ impl rmcp::transport::Transport<RoleClient> for LegacySseRmcpTransport {
         let endpoint = self
             .post_endpoint
             .lock()
-            .expect("endpoint mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let client = self.client.clone();
         let auth_token = self.auth_token.clone();
@@ -470,7 +478,9 @@ impl rmcp::transport::Transport<RoleClient> for LegacySseRmcpTransport {
     fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
         let background_tasks = Arc::clone(&self.background_tasks);
         async move {
-            let mut tasks = background_tasks.lock().expect("task mutex poisoned");
+            let mut tasks = background_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for handle in tasks.drain(..) {
                 handle.abort();
             }
@@ -531,7 +541,7 @@ async fn handle_legacy_sse_http_response(
         });
         background_tasks
             .lock()
-            .expect("task mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(task);
         return Ok(());
     }
@@ -640,6 +650,10 @@ impl McpClientBackend for RmcpClientBackend {
         Ok(convert_get_prompt_result(result))
     }
 
+    // Legacy servers implement resource updates with resources/subscribe and
+    // resources/unsubscribe. Peer::listen replaces those requests only for
+    // protocol version 2026-07-28 and later.
+    #[allow(deprecated)]
     async fn subscribe_resource(&self, uri: &str) -> anyhow::Result<()> {
         self.peer
             .subscribe(rmcp_model::SubscribeRequestParams::new(uri.to_string()))
@@ -647,6 +661,7 @@ impl McpClientBackend for RmcpClientBackend {
             .map_err(|e| anyhow::anyhow!("rmcp subscribe '{}' failed: {}", uri, e))
     }
 
+    #[allow(deprecated)]
     async fn unsubscribe_resource(&self, uri: &str) -> anyhow::Result<()> {
         self.peer
             .unsubscribe(rmcp_model::UnsubscribeRequestParams::new(uri.to_string()))
@@ -685,9 +700,9 @@ async fn build_snapshot(
 
     let (server_info_value, capabilities, instructions) = match server_info {
         Some(info) => (
-            Some(ServerInfo {
-                name: info.server_info.name.clone(),
-                version: info.server_info.version.clone(),
+            info.server_info.as_ref().map(|implementation| ServerInfo {
+                name: implementation.name.clone(),
+                version: implementation.version.clone(),
             }),
             convert_server_capabilities(info.capabilities.clone()),
             info.instructions.clone(),
@@ -817,31 +832,39 @@ fn convert_resource_contents(resource: rmcp_model::ResourceContents) -> Resource
             text: None,
             blob: Some(blob),
         },
+        _ => ResourceContents {
+            uri: String::new(),
+            mime_type: None,
+            text: None,
+            blob: None,
+        },
     }
 }
 
 fn convert_prompt_message(message: rmcp_model::PromptMessage) -> PromptMessage {
     PromptMessage {
         role: match message.role {
-            rmcp_model::PromptMessageRole::User => "user".to_string(),
-            rmcp_model::PromptMessageRole::Assistant => "assistant".to_string(),
+            rmcp_model::Role::User => "user".to_string(),
+            rmcp_model::Role::Assistant => "assistant".to_string(),
         },
         content: match message.content {
-            rmcp_model::PromptMessageContent::Text { text } => PromptMessageContent::Text { text },
-            rmcp_model::PromptMessageContent::Image { image } => PromptMessageContent::Image {
-                data: image.data.clone(),
-                mime_type: image.mime_type.clone(),
+            rmcp_model::ContentBlock::Text(text) => PromptMessageContent::Text { text: text.text },
+            rmcp_model::ContentBlock::Image(image) => PromptMessageContent::Image {
+                data: image.data,
+                mime_type: image.mime_type,
             },
-            rmcp_model::PromptMessageContent::Resource { resource } => {
-                PromptMessageContent::Resource {
-                    resource: serde_json::to_value(resource).unwrap_or(Value::Null),
-                }
-            }
-            rmcp_model::PromptMessageContent::ResourceLink { link } => {
-                PromptMessageContent::Resource {
-                    resource: serde_json::to_value(link).unwrap_or(Value::Null),
-                }
-            }
+            rmcp_model::ContentBlock::Resource(resource) => PromptMessageContent::Resource {
+                resource: serde_json::to_value(resource.resource).unwrap_or(Value::Null),
+            },
+            rmcp_model::ContentBlock::ResourceLink(link) => PromptMessageContent::Resource {
+                resource: serde_json::to_value(link).unwrap_or(Value::Null),
+            },
+            rmcp_model::ContentBlock::Audio(audio) => PromptMessageContent::Text {
+                text: format!("[Audio: {} | base64 bytes omitted]", audio.mime_type),
+            },
+            _ => PromptMessageContent::Text {
+                text: "[Unsupported content block omitted]".to_string(),
+            },
         },
     }
 }
@@ -864,17 +887,17 @@ fn convert_call_tool_result(result: rmcp_model::CallToolResult) -> CallToolResul
     }
 }
 
-fn convert_content(content: rmcp_model::Content) -> McpContent {
-    match content.raw {
-        rmcp_model::RawContent::Text(text) => McpContent::Text { text: text.text },
-        rmcp_model::RawContent::Image(image) => McpContent::Image {
-            data: image.data.clone(),
-            mime_type: image.mime_type.clone(),
+fn convert_content(content: rmcp_model::ContentBlock) -> McpContent {
+    match content {
+        rmcp_model::ContentBlock::Text(text) => McpContent::Text { text: text.text },
+        rmcp_model::ContentBlock::Image(image) => McpContent::Image {
+            data: image.data,
+            mime_type: image.mime_type,
         },
-        rmcp_model::RawContent::Resource(resource) => McpContent::Resource {
+        rmcp_model::ContentBlock::Resource(resource) => McpContent::Resource {
             resource: convert_resource_contents(resource.resource),
         },
-        rmcp_model::RawContent::ResourceLink(link) => McpContent::Resource {
+        rmcp_model::ContentBlock::ResourceLink(link) => McpContent::Resource {
             resource: ResourceContents {
                 uri: link.uri,
                 mime_type: link.mime_type,
@@ -882,8 +905,11 @@ fn convert_content(content: rmcp_model::Content) -> McpContent {
                 blob: None,
             },
         },
-        rmcp_model::RawContent::Audio(audio) => McpContent::Text {
+        rmcp_model::ContentBlock::Audio(audio) => McpContent::Text {
             text: format!("[Audio: {} | base64 bytes omitted]", audio.mime_type),
+        },
+        _ => McpContent::Text {
+            text: "[Unsupported content block omitted]".to_string(),
         },
     }
 }

@@ -1291,7 +1291,7 @@ impl NamedCommand for UnloadCommand {
             Err(e) if requested.is_some() && e.contains("not currently loaded") => {
                 CommandResult::Message(format!(
                     "Model '{}' is not currently loaded.",
-                    requested.unwrap()
+                    requested.as_deref().unwrap_or_default()
                 ))
             }
             Err(e) => CommandResult::Error(e),

@@ -415,12 +415,9 @@ fn shape_thinking_for_upstream(req: &mut ProviderRequest, entry: &FreeEntry) {
     // than promoting `null` to an empty object.
     let mut scratch = serde_json::Map::new();
     let uses_scratch = !req.provider_options.is_object();
-    let options = if uses_scratch {
-        &mut scratch
-    } else {
-        req.provider_options
-            .as_object_mut()
-            .expect("checked is_object above")
+    let options = match req.provider_options.as_object_mut() {
+        Some(options) => options,
+        None => &mut scratch,
     };
     // max_tokens is already clamped to the entry's cap by every dispatch
     // site before this runs, so Google's thinkingBudget clamp sees the

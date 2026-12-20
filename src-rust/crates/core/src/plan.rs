@@ -550,7 +550,12 @@ impl PlanProgress {
                 PlanStateError::InvalidIdentifier,
             ));
         };
-        let parent = path.parent().expect("plan path always has a parent");
+        let Some(parent) = path.parent() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                PlanStateError::InvalidIdentifier,
+            ));
+        };
         std::fs::create_dir_all(parent)?;
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let temp = parent.join(format!(".{}.tmp-{}", self.task_id, std::process::id()));

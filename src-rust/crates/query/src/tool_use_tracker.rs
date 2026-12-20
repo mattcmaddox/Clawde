@@ -120,7 +120,10 @@ impl ToolUseTracker {
             provider: provider.to_string(),
             model: model.to_string(),
         };
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stats = guard.entry(key).or_default();
         stats.attempts += 1;
         if tools_were_used {
@@ -137,7 +140,10 @@ impl ToolUseTracker {
             provider: provider.to_string(),
             model: model.to_string(),
         };
-        let guard = self.inner.lock().unwrap();
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .get(&key)
             .is_some_and(|s| s.is_tool_use_unreliable(UNRELIABLE_THRESHOLD, MIN_ATTEMPTS))
@@ -149,13 +155,19 @@ impl ToolUseTracker {
             provider: provider.to_string(),
             model: model.to_string(),
         };
-        let guard = self.inner.lock().unwrap();
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(&key).and_then(|s| s.success_rate(MIN_ATTEMPTS))
     }
 
     /// Snapshot of all tracked models (for diagnostics / `/stats`).
     pub fn snapshot(&self) -> HashMap<ModelKey, ModelToolStats> {
-        self.inner.lock().unwrap().clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

@@ -24,6 +24,8 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 nix = { workspace = true }
+ring = "0.17"
+subtle = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

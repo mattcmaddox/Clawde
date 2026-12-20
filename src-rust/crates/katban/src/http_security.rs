@@ -29,6 +29,45 @@ pub fn is_loopback_host(host: &str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
+/// The scheme of an absolute origin URL, when it carries an explicit http(s)
+/// scheme. `None` for a bare host or an opaque origin.
+pub fn origin_scheme(value: &str) -> Option<&'static str> {
+    if value
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        Some("https")
+    } else if value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+/// The scheme the request reached the server on. Behind caddy the proxy sets
+/// `X-Forwarded-Proto`; a direct loopback/LAN request is plain HTTP.
+pub fn request_scheme(headers: &HeaderMap) -> &'static str {
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
+    if is_https {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    left.as_bytes().ct_eq(right.as_bytes()).into()
+}
+
 pub fn origin_parts(value: &str) -> (String, Option<u16>) {
     let without_scheme = value
         .strip_prefix("http://")
@@ -136,8 +175,16 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
         _ => headers
             .get("x-forwarded-for")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next().map(str::trim))
-            .filter(|value| !value.is_empty())
+            // Proxies append the peer they received the request from, so the
+            // right-most entry is the one the proxy itself observed. Taking
+            // the left-most would let a client pre-seed a spoofed address in
+            // the header it sends to caddy.
+            .and_then(|value| {
+                value
+                    .rsplit(',')
+                    .map(str::trim)
+                    .find(|part| !part.is_empty())
+            })
             .map(str::to_string)
             .unwrap_or_else(|| LOOPBACK_BUCKET.to_string()),
     }
@@ -183,6 +230,30 @@ mod tests {
         // pasting `host:port` must resolve to the same bucket as the bare host.
         assert_eq!(lockout_bucket("1.2.3.4:8789"), "1.2.3.4");
         assert_eq!(lockout_bucket("[2001:db8::1]:8789"), "2001:db8::1");
+    }
+
+    #[test]
+    fn forwarded_for_uses_the_proxy_appended_address() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.99, 203.0.113.7".parse().unwrap(),
+        );
+        let peer: Option<SocketAddr> = "127.0.0.1:45000".parse().ok();
+        assert_eq!(client_ip(&headers, peer), "203.0.113.7");
+    }
+
+    #[test]
+    fn origin_and_request_scheme_helpers_agree() {
+        assert_eq!(origin_scheme("https://chat.example.com"), Some("https"));
+        assert_eq!(origin_scheme("http://chat.example.com"), Some("http"));
+        assert_eq!(origin_scheme("chat.example.com"), None);
+        let mut headers = HeaderMap::new();
+        assert_eq!(request_scheme(&headers), "http");
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert_eq!(request_scheme(&headers), "https");
+        headers.insert("x-forwarded-proto", "http, https".parse().unwrap());
+        assert_eq!(request_scheme(&headers), "http");
     }
 
     #[test]

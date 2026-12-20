@@ -244,10 +244,19 @@ impl VoiceRecorder {
         // Instead, spin up a dedicated OS thread with its own single-threaded tokio
         // runtime so the stream stays local to that thread throughout its lifetime.
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("voice thread runtime");
+            {
+                Ok(rt) => rt,
+                Err(error) => {
+                    let _ = event_tx.try_send(VoiceEvent::Error(format!(
+                        "voice runtime unavailable: {error}"
+                    )));
+                    is_recording.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
             rt.block_on(async move {
                 match record_and_transcribe(is_recording, event_tx.clone(), config).await {
                     Ok(()) => {}
@@ -469,7 +478,9 @@ async fn record_audio(
             &config,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
                 // Mix down to mono if needed
-                let mut s = samples_clone.lock().unwrap();
+                let mut s = samples_clone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if channels == 1 {
                     s.extend_from_slice(data);
                 } else {
@@ -499,7 +510,10 @@ async fn record_audio(
     }
 
     drop(stream);
-    let audio = samples.lock().unwrap().clone();
+    let audio = samples
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     Ok((audio, sample_rate))
 }
 

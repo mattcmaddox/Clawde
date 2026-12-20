@@ -783,7 +783,10 @@ impl AuthStore {
         let observed_hash = Self::file_hash(&raw);
         match serde_json::from_str::<AuthStore>(&raw) {
             Ok(store) => {
-                *store.loaded_file_hash.lock().unwrap() = Some(observed_hash);
+                *store
+                    .loaded_file_hash
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observed_hash);
                 // Do not mutate or persist during load. Callers that construct
                 // the free provider invoke the explicit migration method before
                 // building the chain, so loading remains side-effect free.
@@ -929,7 +932,11 @@ impl AuthStore {
         let current_hash = std::fs::read_to_string(&path)
             .ok()
             .map(|raw| Self::file_hash(&raw));
-        let expected_hash = self.loaded_file_hash.lock().unwrap().clone();
+        let expected_hash = self
+            .loaded_file_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let changed = match (expected_hash.as_ref(), current_hash.as_ref()) {
             (None, None) => current_exists,
             (Some(expected), Some(current)) => expected != current,
@@ -992,7 +999,11 @@ impl AuthStore {
             if std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
             } else {
-                *self.loaded_file_hash.lock().unwrap() = Some(Self::file_hash(&json));
+                *self
+                    .loaded_file_hash
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(Self::file_hash(&json));
             }
         }
     }

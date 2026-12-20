@@ -840,9 +840,10 @@ pub mod client {
         pub fn subscribe_to_notifications(
             &self,
         ) -> BoxStream<'static, anyhow::Result<serde_json::Value>> {
-            self.backend()
-                .expect("MCP client backend missing")
-                .subscribe_to_notifications()
+            match self.backend() {
+                Ok(backend) => backend.subscribe_to_notifications(),
+                Err(error) => futures::stream::once(futures::future::ready(Err(error))).boxed(),
+            }
         }
 
         // ---- Notification dispatch ----------------------------------------
@@ -1303,7 +1304,7 @@ impl McpManager {
         let refreshed = self
             .tool_snapshots
             .read()
-            .expect("MCP tool snapshot lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (server_name, client) in &self.clients {
             let tools = refreshed
                 .get(server_name)
@@ -1348,7 +1349,7 @@ impl McpManager {
             let mut snapshots = self
                 .tool_snapshots
                 .write()
-                .expect("MCP tool snapshot lock poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             snapshots.insert(server_name.to_string(), tools);
         }
         Ok(self.tool_registry_revision.fetch_add(1, Ordering::AcqRel) + 1)

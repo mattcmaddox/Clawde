@@ -64,9 +64,12 @@ pub(crate) fn merge_google_options(body: &mut Value, provider_options: &Value) {
     let generation_config = body_obj
         .entry("generationConfig".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    let generation_config_obj = generation_config
-        .as_object_mut()
-        .expect("generationConfig must be an object");
+    if !generation_config.is_object() {
+        *generation_config = Value::Object(Map::new());
+    }
+    let Some(generation_config_obj) = generation_config.as_object_mut() else {
+        return;
+    };
     let mut root_entries: Vec<(String, Value)> = Vec::new();
 
     for (key, value) in options_obj {

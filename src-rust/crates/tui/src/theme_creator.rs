@@ -426,7 +426,11 @@ static HUE_ORDER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 fn hue_order() -> &'static [u8] {
     HUE_ORDER.get_or_init(|| {
         let mut idxs: Vec<u8> = (0..=255).collect();
-        idxs.sort_by(|&a, &b| hue_sort_key(a).partial_cmp(&hue_sort_key(b)).unwrap());
+        idxs.sort_by(|&a, &b| {
+            hue_sort_key(a)
+                .partial_cmp(&hue_sort_key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         idxs
     })
 }

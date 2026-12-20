@@ -122,6 +122,7 @@ impl EffectiveGatewayConfig {
 
 impl Default for EffectiveGatewayConfig {
     fn default() -> Self {
+        // The built-in default config is static and always valid.
         Self::from_settings(&GatewayConfig::default(), None)
             .expect("default gateway config is valid")
     }

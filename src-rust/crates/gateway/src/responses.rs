@@ -347,12 +347,17 @@ impl ResponsesItemBuilder {
                     self.msg = Some(msg);
                     out.extend(evts);
                 }
-                let (item_id, output_index, has_part) = {
-                    let msg = self.msg.as_mut().expect("message opened");
-                    (msg.item_id.clone(), msg.output_index, msg.has_part)
+                let Some((item_id, output_index, has_part)) = self
+                    .msg
+                    .as_ref()
+                    .map(|msg| (msg.item_id.clone(), msg.output_index, msg.has_part))
+                else {
+                    return out;
                 };
                 if !has_part {
-                    self.msg.as_mut().expect("message opened").has_part = true;
+                    if let Some(msg) = self.msg.as_mut() {
+                        msg.has_part = true;
+                    }
                     out.push(self.event(
                         "response.content_part.added",
                         json!({
@@ -372,11 +377,9 @@ impl ResponsesItemBuilder {
                         "delta": text,
                     }),
                 ));
-                self.msg
-                    .as_mut()
-                    .expect("message opened")
-                    .text
-                    .push_str(text);
+                if let Some(msg) = self.msg.as_mut() {
+                    msg.text.push_str(text);
+                }
                 out
             }
             LoopEvent::ThinkingDelta { thinking } => {
@@ -386,12 +389,17 @@ impl ResponsesItemBuilder {
                     self.reasoning = Some(reason);
                     out.extend(evts);
                 }
-                let (item_id, output_index, has_part) = {
-                    let reason = self.reasoning.as_mut().expect("reasoning opened");
-                    (reason.item_id.clone(), reason.output_index, reason.has_part)
+                let Some((item_id, output_index, has_part)) = self
+                    .reasoning
+                    .as_ref()
+                    .map(|reason| (reason.item_id.clone(), reason.output_index, reason.has_part))
+                else {
+                    return out;
                 };
                 if !has_part {
-                    self.reasoning.as_mut().expect("reasoning opened").has_part = true;
+                    if let Some(reason) = self.reasoning.as_mut() {
+                        reason.has_part = true;
+                    }
                     out.push(self.event(
                         "response.content_part.added",
                         json!({
@@ -413,12 +421,13 @@ impl ResponsesItemBuilder {
                 ));
                 // Bounded accumulation (D3): keep the first `budget` bytes on a
                 // char boundary; mark truncated so the close appends a marker.
-                let reason = self.reasoning.as_mut().expect("reasoning opened");
-                let remaining = THINKING_TEXT_BUDGET.saturating_sub(reason.text.len());
-                let take = thinking.floor_char_boundary(remaining);
-                reason.text.push_str(&thinking[..take]);
-                if take < thinking.len() {
-                    reason.truncated = true;
+                if let Some(reason) = self.reasoning.as_mut() {
+                    let remaining = THINKING_TEXT_BUDGET.saturating_sub(reason.text.len());
+                    let take = thinking.floor_char_boundary(remaining);
+                    reason.text.push_str(&thinking[..take]);
+                    if take < thinking.len() {
+                        reason.truncated = true;
+                    }
                 }
                 out
             }

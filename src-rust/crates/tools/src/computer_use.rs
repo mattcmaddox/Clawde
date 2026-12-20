@@ -195,7 +195,7 @@ async fn execute_action(_params: ComputerUseInput) -> ToolResult {
 
 #[cfg(feature = "computer-use")]
 async fn execute_action(params: ComputerUseInput) -> ToolResult {
-    use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+    use enigo::{Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 
     match params.action.as_str() {
         // ── Screenshot ───────────────────────────────────────────────────
@@ -523,7 +523,7 @@ fn press_key_sequence(
     enigo: &mut enigo::Enigo,
     sequence: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use enigo::{Direction, Key, Keyboard};
+    use enigo::{Direction, Keyboard};
 
     let parts: Vec<&str> = sequence
         .split('+')
@@ -630,7 +630,9 @@ fn parse_key(s: &str) -> Result<enigo::Key, Box<dyn std::error::Error + Send + S
 
         // Single unicode character
         other if other.chars().count() == 1 => {
-            let ch = other.chars().next().unwrap();
+            let Some(ch) = other.chars().next() else {
+                return Err(format!("Unknown key name: '{}'", other).into());
+            };
             Key::Unicode(ch)
         }
 

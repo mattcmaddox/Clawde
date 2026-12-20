@@ -3172,10 +3172,15 @@ impl App {
 
         let msg = match blocks.len() {
             0 => return,
-            1 => match blocks.pop().unwrap() {
-                ContentBlock::Text { text } => Message::assistant(text),
-                block => Message::assistant_blocks(vec![block]),
-            },
+            1 => {
+                let Some(block) = blocks.pop() else {
+                    return;
+                };
+                match block {
+                    ContentBlock::Text { text } => Message::assistant(text),
+                    block => Message::assistant_blocks(vec![block]),
+                }
+            }
             _ => Message::assistant_blocks(blocks),
         };
 
@@ -9423,8 +9428,9 @@ impl App {
                         && c.is_ascii_digit()
                         && c.to_digit(10).is_some_and(|d| (1..=7).contains(&d)) =>
                 {
-                    self.model_picker
-                        .task_jump(c.to_digit(10).unwrap() as usize);
+                    if let Some(digit) = c.to_digit(10) {
+                        self.model_picker.task_jump(digit as usize);
+                    }
                     self.persist_free_task_sort();
                 }
                 KeyCode::Enter => {
@@ -12781,15 +12787,17 @@ impl App {
                 self.permission_request = None;
             }
             KeyCode::Up => {
-                let pr = self.permission_request.as_mut().unwrap();
-                if pr.selected_option > 0 {
-                    pr.selected_option -= 1;
+                if let Some(pr) = self.permission_request.as_mut() {
+                    if pr.selected_option > 0 {
+                        pr.selected_option -= 1;
+                    }
                 }
             }
             KeyCode::Down => {
-                let pr = self.permission_request.as_mut().unwrap();
-                if pr.selected_option + 1 < pr.options.len() {
-                    pr.selected_option += 1;
+                if let Some(pr) = self.permission_request.as_mut() {
+                    if pr.selected_option + 1 < pr.options.len() {
+                        pr.selected_option += 1;
+                    }
                 }
             }
             KeyCode::PageUp => {
@@ -14039,8 +14047,9 @@ impl App {
                     {
                         let clicked_index = (row - inner_y) as usize;
                         if clicked_index < items.len() {
-                            self.context_menu_state.as_mut().unwrap().selected_index =
-                                clicked_index;
+                            if let Some(state) = self.context_menu_state.as_mut() {
+                                state.selected_index = clicked_index;
+                            }
                             self.execute_context_menu_item();
                             return;
                         }

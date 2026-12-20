@@ -196,7 +196,9 @@ fn soonest_chain_recovery(
     cooldown: &Mutex<CooldownState>,
     candidates: &[(usize, String, u64)],
 ) -> Option<(usize, String, u64)> {
-    let mut cd = cooldown.lock().unwrap();
+    let mut cd = cooldown
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cd.prune_expired();
     let mut best: Option<(usize, String, u64)> = None;
     let mut consider = |idx: usize, model: String, secs: u64| {
@@ -425,7 +427,10 @@ impl FreeProvider {
     /// Calculate adaptive timeout based on latency history.
     /// Uses p95 latency * 2, bounded between 10s and 120s.
     fn adaptive_timeout(&self, idx: usize) -> std::time::Duration {
-        let lat = self.latencies.lock().unwrap();
+        let lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let p95 = lat.percentile_latency(idx, 0.95);
         let avg = lat.avg_latency(idx);
 
@@ -476,7 +481,7 @@ impl FreeProvider {
                 let success_rate = self
                     .latencies
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .success_rate(idx)
                     .unwrap_or(0.5);
                 (success_rate * 1000.0) as u64 // Convert to integer for comparison
@@ -766,7 +771,10 @@ impl FreeProvider {
             // clean lanes ahead; this only biases ordering, it never drops a
             // lane (it stays available as a fallback).
             if has_tools {
-                let dialect = self.tool_dialect.lock().unwrap();
+                let dialect = self
+                    .tool_dialect
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // Two ranks, not a bool: a lane that fabricates tool results
                 // outranks one that merely writes calls as prose, so the worst
                 // behaviour sorts last.
@@ -834,7 +842,10 @@ impl FreeProvider {
                     }
                 }
             }
-            let capacity = self.capacity.lock().unwrap();
+            let capacity = self
+                .capacity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             plan.sort_by_key(|(idx, _)| {
                 capacity.rank(*idx, local_quota_for(self.chain[*idx].upstream.id))
             });
@@ -1168,7 +1179,10 @@ impl FreeProvider {
             }
         }
         if preferred.len() > 1 {
-            let lat = self.latencies.lock().unwrap();
+            let lat = self
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             preferred.sort_by(|a, b| {
                 Self::preferred_order_key(&lat, *a, task)
                     .partial_cmp(&Self::preferred_order_key(&lat, *b, task))
@@ -1374,7 +1388,10 @@ impl FreeProvider {
     /// latency (lowest first). For pinned routes, the pinned upstream is
     /// always first, then the rest are sorted by latency.
     fn attempt_plan_latency(&self, route: &Route) -> Vec<(usize, String)> {
-        let latencies = self.latencies.lock().unwrap();
+        let latencies = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match route {
             Route::Auto => {
                 // sort_by is stable, so each upstream's fallback rows (same
@@ -1592,7 +1609,10 @@ impl FreeProvider {
     /// whether the circuit breaker is enabled, so that 5xx and empty-completion
     /// cooldowns are effective even without a configured circuit breaker.
     fn is_in_cooldown(&self, idx: usize) -> bool {
-        let mut cd = self.cooldown.lock().unwrap();
+        let mut cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cd.prune_expired();
         cd.is_in_cooldown(idx) || cd.is_in_empty_cooldown(idx)
     }
@@ -1623,7 +1643,10 @@ impl FreeProvider {
     fn record_success(&self, idx: usize, task: TaskType, elapsed: std::time::Duration) {
         // Reset circuit breaker failure counter for this upstream.
         if self.circuit_breaker_enabled() {
-            let mut cd = self.cooldown.lock().unwrap();
+            let mut cd = self
+                .cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cd.record_success(idx);
         }
         // Record latency sample + success counters (spec §8.6 success rate,
@@ -1631,7 +1654,10 @@ impl FreeProvider {
         // latency sample only when latency tracking is enabled.
         let max_samples = self.max_latency_samples();
         let snapshot = {
-            let mut lat = self.latencies.lock().unwrap();
+            let mut lat = self
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lat.record_success(idx);
             lat.clear_failure_reason(idx);
             lat.record_task_success(idx, task);
@@ -1647,7 +1673,10 @@ impl FreeProvider {
     /// explain a degraded success rate. Called at every failure site with the
     /// upstream-prefixed reason (e.g. `groq: [groq] Rate limited`).
     fn record_failure_reason(&self, idx: usize, reason: String) {
-        let mut lat = self.latencies.lock().unwrap();
+        let mut lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         lat.record_failure_reason(idx, reason);
     }
 
@@ -1969,7 +1998,10 @@ impl FreeProvider {
         // Always count the failure for the success-rate views — the circuit
         // breaker below is an optional extra layer.
         let snapshot = {
-            let mut lat = self.latencies.lock().unwrap();
+            let mut lat = self
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lat.record_failure(idx);
             lat.record_task_failure(idx, task);
             lat.snapshot()
@@ -1978,7 +2010,10 @@ impl FreeProvider {
         if !self.circuit_breaker_enabled() {
             return;
         }
-        let mut cd = self.cooldown.lock().unwrap();
+        let mut cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cd.prune_expired();
         if cd.record_failure(idx) {
             tracing::info!(
@@ -2032,7 +2067,10 @@ impl FreeProvider {
         if secs == 0 {
             return;
         }
-        let mut cd = self.cooldown.lock().unwrap();
+        let mut cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cd.prune_expired();
         cd.apply_upstream_cooldown(idx, secs);
         tracing::warn!(
@@ -2511,7 +2549,10 @@ struct RetryingFreeStream {
 impl RetryingFreeStream {
     /// Calculate adaptive timeout based on latency history.
     fn adaptive_timeout(&self, idx: usize) -> std::time::Duration {
-        let lat = self.latencies.lock().unwrap();
+        let lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let p95 = lat.percentile_latency(idx, 0.95);
         let avg = lat.avg_latency(idx);
 
@@ -2918,7 +2959,7 @@ impl RetryingFreeStream {
                 let success_rate = self
                     .latencies
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .success_rate(idx)
                     .unwrap_or(0.5);
                 (success_rate * 1000.0) as u64
@@ -2946,7 +2987,10 @@ impl RetryingFreeStream {
     /// dispatched. Mirrors [`FreeProvider::plan_has_servable_entry`] for the
     /// stream's own plan deque.
     fn has_servable_plan_entry(&self) -> bool {
-        let mut cd = self.cooldown.lock().unwrap();
+        let mut cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cd.prune_expired();
         self.remaining_plan
             .iter()
@@ -3157,12 +3201,10 @@ impl RetryingFreeStream {
         clamp_max_tokens_for(&mut req, entry);
         shape_thinking_for_upstream(&mut req, entry);
         let input_tokens = FreeProvider::estimate_request_tokens(&self.request);
-        self.capacity.lock().unwrap().record_local_usage(
-            idx,
-            local_quota_for(entry.upstream.id),
-            1,
-            input_tokens,
-        );
+        self.capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
         let timeout = self.adaptive_timeout(idx);
         let provider = entry.provider.clone();
 
@@ -3188,22 +3230,31 @@ impl RetryingFreeStream {
     }
 
     fn record_success(&self, idx: usize, elapsed: std::time::Duration) {
-        let mut cd = self.cooldown.lock().unwrap();
+        let mut cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cd.record_success(idx);
         drop(cd);
         let output_tokens = ((self.attempt_text.chars().count()
             + self.attempt_thinking.chars().count())
         .saturating_add(3)
             / 4) as u64;
-        self.capacity.lock().unwrap().record_local_usage(
-            idx,
-            local_quota_for(self.chain[idx].upstream.id),
-            0,
-            output_tokens,
-        );
+        self.capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_local_usage(
+                idx,
+                local_quota_for(self.chain[idx].upstream.id),
+                0,
+                output_tokens,
+            );
         let max_samples = self.routing.latency.as_ref().map_or(0, |l| l.max_samples);
         let snapshot = {
-            let mut lat = self.latencies.lock().unwrap();
+            let mut lat = self
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lat.record_success(idx);
             lat.clear_failure_reason(idx);
             lat.record_task_success(idx, self.task);
@@ -3228,7 +3279,10 @@ impl RetryingFreeStream {
         // Always count the failure for the success-rate views (aggregate and
         // per-task) — the circuit breaker below is an optional extra layer.
         let snapshot = {
-            let mut lat = self.latencies.lock().unwrap();
+            let mut lat = self
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lat.record_failure(idx);
             lat.record_task_failure(idx, self.task);
             lat.snapshot()
@@ -3240,14 +3294,20 @@ impl RetryingFreeStream {
             .as_ref()
             .is_some_and(|c| c.max_fails > 0)
         {
-            let mut cd = self.cooldown.lock().unwrap();
+            let mut cd = self
+                .cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cd.prune_expired();
             cd.record_failure(idx);
         }
     }
 
     fn record_empty(&self, idx: usize) -> bool {
-        let mut cd = self.cooldown.lock().unwrap();
+        let mut cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cd.prune_expired();
         cd.record_empty(
             idx,
@@ -3278,7 +3338,10 @@ impl RetryingFreeStream {
         if secs == 0 {
             return;
         }
-        let mut cd = self.cooldown.lock().unwrap();
+        let mut cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cd.prune_expired();
         cd.apply_upstream_cooldown(idx, secs);
     }
@@ -3361,7 +3424,7 @@ impl RetryingFreeStream {
                 let ttft = start.elapsed().as_secs_f64();
                 self.latencies
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .record_ttft(self.current_idx, ttft, max_samples);
             }
         }
@@ -3383,25 +3446,43 @@ impl RetryingFreeStream {
         }
         let idx = self.current_idx;
         if self.attempt_tool_count > 0 {
-            self.tool_dialect.lock().unwrap().record(idx, false); // structured
-            self.tool_dialect.lock().unwrap().save();
+            self.tool_dialect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(idx, false); // structured
+            self.tool_dialect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .save();
             return;
         }
         if super::tool_gate::text_has_non_native_tool_call(&self.attempt_text) {
-            self.tool_dialect.lock().unwrap().record(idx, true); // prose
-            self.tool_dialect.lock().unwrap().save();
+            self.tool_dialect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(idx, true); // prose
+            self.tool_dialect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .save();
             return;
         }
         // No tool call at all. If the answer narrates having read, searched or
         // verified something, it is claiming work it never did — strictly
         // worse than prose, and invisible to the dialect signal above.
         if super::tool_gate::text_claims_unbacked_action(&self.attempt_text) {
-            self.tool_dialect.lock().unwrap().record_unbacked(idx);
+            self.tool_dialect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_unbacked(idx);
         }
         // Persist immediately: the whole point of the tally is to survive into
         // the next process, and waiting for a graceful exit would lose
         // everything learned in a session that ended any other way.
-        self.tool_dialect.lock().unwrap().save();
+        self.tool_dialect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .save();
     }
 
     /// Credit a successful dispatch to the current upstream at the completion
@@ -3438,7 +3519,10 @@ impl RetryingFreeStream {
             return false;
         }
         while let Some((idx, model)) = self.remaining_plan.pop_front() {
-            let mut cd = self.cooldown.lock().unwrap();
+            let mut cd = self
+                .cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cd.prune_expired();
             let in_cooldown = cd.is_in_cooldown(idx) || cd.is_in_empty_cooldown(idx);
             if in_cooldown {
@@ -3446,7 +3530,7 @@ impl RetryingFreeStream {
                 let reason = format!("{}: (skipped — in cooldown)", uid);
                 self.latencies
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .record_failure_reason(idx, reason.clone());
                 self.upstream_errors.push(reason);
                 continue;
@@ -3460,12 +3544,10 @@ impl RetryingFreeStream {
             clamp_max_tokens_for(&mut req, entry);
             shape_thinking_for_upstream(&mut req, entry);
             let input_tokens = FreeProvider::estimate_request_tokens(&self.request);
-            self.capacity.lock().unwrap().record_local_usage(
-                idx,
-                local_quota_for(entry.upstream.id),
-                1,
-                input_tokens,
-            );
+            self.capacity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
             let timeout = self.adaptive_timeout(idx);
             let provider = entry.provider.clone();
 
@@ -3502,7 +3584,7 @@ impl RetryingFreeStream {
         let reason = format!("{}: switching from empty completion", uid);
         self.latencies
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_failure_reason(prev_chain_idx, reason.clone());
         // Empty completions are transient — retry same upstream before
         // advancing to the next provider.
@@ -3648,7 +3730,7 @@ impl Stream for RetryingFreeStream {
                             let reason = format_upstream_error(uid, &err);
                             self.latencies
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .record_failure_reason(self.current_idx, reason.clone());
                             self.exhaustion.note_failure(uid, &err);
                             // Rate limits fail over to another provider while
@@ -3677,7 +3759,7 @@ impl Stream for RetryingFreeStream {
                         let reason = format!("{}: timeout", uid);
                         self.latencies
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record_failure_reason(self.current_idx, reason.clone());
                         self.exhaustion.note_failure_without_error(uid);
                         // Timeouts are transient — retry same upstream
@@ -3718,7 +3800,10 @@ impl Stream for RetryingFreeStream {
                     if start.elapsed().as_secs() >= self.routing.first_byte_timeout_secs {
                         // Find the next plan entry not in cooldown.
                         while let Some((idx, model)) = self.remaining_plan.pop_front() {
-                            let mut cd = self.cooldown.lock().unwrap();
+                            let mut cd = self
+                                .cooldown
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             cd.prune_expired();
                             let in_cooldown =
                                 cd.is_in_cooldown(idx) || cd.is_in_empty_cooldown(idx);
@@ -3728,7 +3813,7 @@ impl Stream for RetryingFreeStream {
                                 let reason = format!("{}: (skipped — in cooldown)", uid);
                                 self.latencies
                                     .lock()
-                                    .unwrap()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .record_failure_reason(idx, reason.clone());
                                 self.upstream_errors.push(reason);
                                 continue;
@@ -3786,10 +3871,13 @@ impl Stream for RetryingFreeStream {
                         self.maybe_cooldown_upstream_for_5xx(self.parallel_idx, &err);
                         let uid = self.chain[self.parallel_idx].upstream.id;
                         self.exhaustion.note_failure(uid, &err);
-                        self.latencies.lock().unwrap().record_failure_reason(
-                            self.parallel_idx,
-                            format_upstream_error(uid, &err),
-                        );
+                        self.latencies
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record_failure_reason(
+                                self.parallel_idx,
+                                format_upstream_error(uid, &err),
+                            );
                     }
                     Poll::Ready(Err(_)) => {
                         self.parallel_starting = None;
@@ -3798,7 +3886,7 @@ impl Stream for RetryingFreeStream {
                         self.exhaustion.note_failure_without_error(uid);
                         self.latencies
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record_failure_reason(self.parallel_idx, format!("{}: timeout", uid));
                     }
                     Poll::Pending => {} // still in-flight
@@ -3910,14 +3998,17 @@ impl Stream for RetryingFreeStream {
                             key_idx,
                             ..
                         } => {
-                            self.capacity.lock().unwrap().observe_for_key(
-                                self.current_idx,
-                                *key_idx,
-                                Some(*tokens_pct_used),
-                                Some(*requests_pct_used),
-                                *retry_after_secs,
-                                *reset_at_unix,
-                            );
+                            self.capacity
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .observe_for_key(
+                                    self.current_idx,
+                                    *key_idx,
+                                    Some(*tokens_pct_used),
+                                    Some(*requests_pct_used),
+                                    *retry_after_secs,
+                                    *reset_at_unix,
+                                );
                         }
                         _ => {}
                     }
@@ -3988,7 +4079,7 @@ impl Stream for RetryingFreeStream {
                             let reason = format!("{}: refused task (declined to use tools)", uid);
                             self.latencies
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .record_failure_reason(self.current_idx, reason.clone());
                             self.exhaustion.note_failure_without_error(uid);
                             self.upstream_errors.push(reason);
@@ -4138,7 +4229,7 @@ impl Stream for RetryingFreeStream {
                     let reason = format_upstream_error(uid, &err);
                     self.latencies
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .record_failure_reason(self.current_idx, reason.clone());
                     self.current = None;
                     // Discard any withheld (uncommitted) partial output so a
@@ -4214,7 +4305,7 @@ impl Stream for RetryingFreeStream {
                             let reason = format!("{}: refused task (declined to use tools)", uid);
                             self.latencies
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .record_failure_reason(self.current_idx, reason.clone());
                             self.exhaustion.note_failure_without_error(uid);
                             self.upstream_errors.push(reason);
@@ -4403,12 +4494,10 @@ impl LlmProvider for FreeProvider {
             shape_thinking_for_upstream(&mut req, entry);
 
             let input_tokens = Self::estimate_request_tokens(&request);
-            self.capacity.lock().unwrap().record_local_usage(
-                idx,
-                local_quota_for(entry.upstream.id),
-                1,
-                input_tokens,
-            );
+            self.capacity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
             attempts_made = attempts_made.saturating_add(1);
             let start = Instant::now();
             let timeout = self.adaptive_timeout(idx);
@@ -4419,24 +4508,30 @@ impl LlmProvider for FreeProvider {
                     let estimated_input = Self::estimate_request_tokens(&request);
                     let observed_input = resp.usage.total_input();
                     let additional_input = observed_input.saturating_sub(estimated_input);
-                    self.capacity.lock().unwrap().record_local_usage(
-                        idx,
-                        local_quota_for(entry.upstream.id),
-                        0,
-                        additional_input.saturating_add(resp.usage.output_tokens),
-                    );
+                    self.capacity
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record_local_usage(
+                            idx,
+                            local_quota_for(entry.upstream.id),
+                            0,
+                            additional_input.saturating_add(resp.usage.output_tokens),
+                        );
                     // Mirror the streaming path's dispatch accounting: the
                     // request itself was already counted at dispatch, so a
                     // success records only extra tokens here.
                     if let Some(observation) = resp.rate_limit {
-                        self.capacity.lock().unwrap().observe_for_key(
-                            idx,
-                            observation.key_idx,
-                            observation.tokens_pct_used,
-                            observation.requests_pct_used,
-                            observation.retry_after_secs,
-                            observation.reset_at_unix,
-                        );
+                        self.capacity
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .observe_for_key(
+                                idx,
+                                observation.key_idx,
+                                observation.tokens_pct_used,
+                                observation.requests_pct_used,
+                                observation.retry_after_secs,
+                                observation.reset_at_unix,
+                            );
                     }
                     self.record_success(idx, task, start.elapsed());
                     if matches!(route, Route::Auto) {
@@ -4706,12 +4801,10 @@ impl LlmProvider for FreeProvider {
             shape_thinking_for_upstream(&mut req, entry);
 
             let input_tokens = Self::estimate_request_tokens(&request);
-            self.capacity.lock().unwrap().record_local_usage(
-                idx,
-                local_quota_for(entry.upstream.id),
-                1,
-                input_tokens,
-            );
+            self.capacity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
             attempts_made = attempts_made.saturating_add(1);
             let attempt_started = Instant::now();
             let timeout = self.adaptive_timeout(idx);
@@ -5130,7 +5223,10 @@ impl LlmProvider for FreeProvider {
     /// registry's [`ProviderRegistry::empty_cooldown_summaries`] — which
     /// queries through `Arc<dyn LlmProvider>` — actually sees the data.
     fn upstream_empty_cooldowns(&self) -> Vec<(String, u32, Option<u64>)> {
-        let cd = self.cooldown.lock().unwrap();
+        let cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.chain
             .iter()
             .enumerate()
@@ -5163,7 +5259,10 @@ impl LlmProvider for FreeProvider {
     }
 
     fn upstream_capacity(&self) -> Vec<crate::provider::UpstreamCapacityStatus> {
-        let capacity = self.capacity.lock().unwrap();
+        let capacity = self
+            .capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.chain
             .iter()
             .enumerate()
@@ -5176,7 +5275,10 @@ impl LlmProvider for FreeProvider {
         // routing dialog's model-performance view (spec §8.6). `None` when
         // the upstream has no samples yet (`avg_latency`'s f64::MAX sentinel
         // for empty windows). Locked once, never across an await.
-        let lat = self.latencies.lock().unwrap();
+        let lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.chain
             .iter()
             .enumerate()
@@ -5195,7 +5297,10 @@ impl LlmProvider for FreeProvider {
         // dialog's model-performance view (spec §8.6). `None` when the
         // upstream has no recorded dispatches. Locked once, never across an
         // await.
-        let lat = self.latencies.lock().unwrap();
+        let lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.chain
             .iter()
             .enumerate()
@@ -5207,7 +5312,10 @@ impl LlmProvider for FreeProvider {
         // Last recorded failure reason per upstream, for `/keys health`
         // (e.g. `groq: [groq] Rate limited`). Locked once, never across an
         // await.
-        let lat = self.latencies.lock().unwrap();
+        let lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let reasons = lat.last_failure_reasons();
         self.chain
             .iter()
@@ -5226,7 +5334,10 @@ impl LlmProvider for FreeProvider {
         // each upstream's rate FOR that task instead of the aggregate. Only
         // tasks with recorded dispatches are included. Locked once, never
         // across an await.
-        let lat = self.latencies.lock().unwrap();
+        let lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.chain
             .iter()
             .enumerate()
@@ -5249,7 +5360,10 @@ impl LlmProvider for FreeProvider {
         // reliable once `MIN_SUCCESS_RATE_SAMPLES` dispatches exist, and the
         // routing dialog's perf view uses the same gate to tier its ranking.
         // Locked once, never across an await.
-        let lat = self.latencies.lock().unwrap();
+        let lat = self
+            .latencies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.chain
             .iter()
             .enumerate()
@@ -5277,7 +5391,10 @@ impl LlmProvider for FreeProvider {
     fn upstream_cooldowns(&self) -> Vec<(String, String, Option<u64>)> {
         // Both cooldown kinds: "5xx" (server-error / circuit-breaker) and
         // "empty" (empty-completion). Locked once, never across an await.
-        let cd = self.cooldown.lock().unwrap();
+        let cd = self
+            .cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
         for (idx, entry) in self.chain.iter().enumerate() {
             if let Some(secs) = cd.cooldown_remaining_secs(idx) {
@@ -5902,7 +6019,10 @@ mod tests {
                 }
             }
             {
-                let mut left = self.rate_limit_calls.lock().unwrap();
+                let mut left = self
+                    .rate_limit_calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *left > 0 {
                     *left -= 1;
                     return Err(ProviderError::RateLimited {
@@ -6526,13 +6646,18 @@ mod tests {
         // identical model string, proving rotation happened below the plan.
         assert_eq!(resp.model, "openai/gpt-oss-120b");
         assert_eq!(
-            *nvidia_models.lock().unwrap(),
+            *nvidia_models
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             vec!["openai/gpt-oss-120b", "openai/gpt-oss-120b"],
             "key0 then key1, both on the identical pinned model"
         );
         // The hand-off was silent: groq was never consulted, so no model switch.
         assert!(
-            groq_attempted.lock().unwrap().is_empty(),
+            groq_attempted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
             "same-provider rotation must not fall through to another upstream"
         );
     }
@@ -6661,7 +6786,10 @@ mod tests {
             false,
         );
         {
-            let mut capacity = provider.capacity.lock().unwrap();
+            let mut capacity = provider
+                .capacity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             capacity.observe_for_key(0, None, None, Some(0.98), None, None);
         }
 
@@ -6689,7 +6817,10 @@ mod tests {
             false,
         );
         {
-            let mut capacity = provider.capacity.lock().unwrap();
+            let mut capacity = provider
+                .capacity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let quota = local_quota_for("groq").expect("declared Groq quota");
             capacity.record_local_usage(0, Some(quota), 100, 200_000);
         }
@@ -6848,7 +6979,10 @@ mod tests {
         );
         // Record latencies: groq is fast, cerebras slow, poolside unknown.
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lat.record(1, 0.3, 10); // groq
             lat.record(2, 5.0, 10); // cerebras
         }
@@ -7091,8 +7225,17 @@ mod tests {
             .create_message(dummy_request("free/auto"))
             .await
             .expect("groq answers");
-        assert!(nvidia_calls.lock().unwrap().is_empty());
-        assert_eq!(groq_calls.lock().unwrap().len(), 1);
+        assert!(nvidia_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
+        assert_eq!(
+            groq_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
 
         let mut strict_req = dummy_request("free/nvidia/openai/gpt-120b");
         strict_req.strict_route = true;
@@ -7105,8 +7248,17 @@ mod tests {
             message.contains("privacy filter 'no-training' excludes the pinned upstream nvidia"),
             "{message}"
         );
-        assert!(nvidia_calls.lock().unwrap().is_empty());
-        assert_eq!(groq_calls.lock().unwrap().len(), 1);
+        assert!(nvidia_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
+        assert_eq!(
+            groq_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
 
         let blocked = FreeProvider::with_routing(
             vec![entry("nvidia", true)],
@@ -7480,7 +7632,10 @@ mod tests {
         // Fast: groq has the lower observed latency, so it leads despite
         // catalog order and the Sequential config.
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lat.record(0, 5.0, 10);
             lat.record(1, 0.5, 10);
         }
@@ -7494,7 +7649,10 @@ mod tests {
 
         // Spread: zai has no recorded dispatches, so it leads.
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             lat.record_failure(0);
             lat.record_failure(0);
             lat.record_failure(1);
@@ -7663,9 +7821,21 @@ mod tests {
             .create_message(request.clone())
             .await
             .expect("non-strict pin falls through");
-        assert_eq!(poolside_log.lock().unwrap().len(), 1);
-        groq_log.lock().unwrap().clear();
-        poolside_log.lock().unwrap().clear();
+        assert_eq!(
+            poolside_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+        groq_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        poolside_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
 
         // Strict: only groq's canonical wire model is attempted. Poolside is
         // never called and the aggregate error names the exhaustion.
@@ -7679,11 +7849,17 @@ mod tests {
             "got: {err}"
         );
         assert_eq!(
-            groq_log.lock().unwrap().as_slice(),
+            groq_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
             &["openai/gpt-oss-120b".to_string()],
             "strict dispatch uses the canonical wire model, not the pin prefix"
         );
-        assert!(poolside_log.lock().unwrap().is_empty());
+        assert!(poolside_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
     }
 
     #[tokio::test]
@@ -7737,7 +7913,9 @@ mod tests {
         while let Some(event) = stream.next().await {
             event.expect("strict pinned stream completes");
         }
-        let recorded = seen.lock().unwrap();
+        let recorded = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].model, "openai/gpt-oss-120b");
     }
@@ -7830,7 +8008,10 @@ mod tests {
             false,
         );
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for _ in 0..3 {
                 lat.record_success(0); // lane-b: 100%
                 lat.record(0, 5.0, 10);
@@ -7856,7 +8037,10 @@ mod tests {
             false,
         );
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for _ in 0..3 {
                 lat.record_success(0);
                 lat.record(0, 5.0, 10);
@@ -7894,7 +8078,10 @@ mod tests {
             false,
         );
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for _ in 0..3 {
                 lat.record_success(0);
                 lat.record_failure(1);
@@ -7910,7 +8097,10 @@ mod tests {
         // Two more dispatches per upstream clear the confidence threshold, and
         // the reliable upstream now leads.
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for _ in 0..2 {
                 lat.record_success(0);
                 lat.record_failure(1);
@@ -7933,7 +8123,10 @@ mod tests {
             false,
         );
         {
-            let mut lat = provider.latencies.lock().unwrap();
+            let mut lat = provider
+                .latencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for _ in 0..5 {
                 lat.record_success(0);
                 lat.record(0, 9.0, 10);
@@ -8199,7 +8392,10 @@ mod tests {
         assert_eq!(baseline[0].0, 1, "groq leads before the gate");
         // Record three prose tool answers from groq (idx 1) -> prose-prone.
         {
-            let mut d = provider.tool_dialect.lock().unwrap();
+            let mut d = provider
+                .tool_dialect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for _ in 0..3 {
                 d.record(1, true);
             }
@@ -8244,7 +8440,10 @@ mod tests {
         // The penalty is a window, not a blacklist: an expired entry is pruned
         // on read, so the lane returns to its normal rank.
         {
-            let mut store = provider.tool_caps.lock().unwrap();
+            let mut store = provider
+                .tool_caps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (_, expires) in store.iter_mut() {
                 *expires = 0;
             }
@@ -9298,7 +9497,9 @@ mod tests {
 
         // The continuation request carries only the text prefix — never the
         // dropped tool call, which would otherwise be re-issued and run twice.
-        let reqs = requests.lock().unwrap();
+        let reqs = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = reqs.last().expect("the healthy upstream was dispatched");
         assert!(
             last.messages.iter().any(|m| matches!(
@@ -9503,7 +9704,9 @@ mod tests {
             "the continuation is announced out-of-band so the seam is visible"
         );
 
-        let reqs = requests.lock().unwrap();
+        let reqs = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = reqs.last().expect("the healthy upstream was dispatched");
         assert!(
             last.messages.iter().any(|m| matches!(
@@ -9719,7 +9922,10 @@ mod tests {
         // Both upstreams fail — the round errors, but the ORDER of attempts
         // is what this test asserts.
         let _err = provider.create_message(req).await.unwrap_err();
-        let attempts: Vec<String> = log.lock().unwrap().clone();
+        let attempts: Vec<String> = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let groq_model = catalog_entry("groq").unwrap().default_model;
         let hf_model = "poolside";
         assert_eq!(attempts.len(), 2, "both upstreams attempted");
@@ -9755,7 +9961,10 @@ mod tests {
             .create_message(req)
             .await
             .expect("should fall back to poolside");
-        let attempts: Vec<String> = log.lock().unwrap().clone();
+        let attempts: Vec<String> = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let hf_model = "poolside";
         assert_eq!(attempts.len(), 2, "groq tried before poolside");
         assert_eq!(resp.model, hf_model);
@@ -9994,7 +10203,10 @@ mod tests {
             .create_message(image_request("free/auto"))
             .await
             .expect("vision-capable upstream should serve the image request");
-        let attempts: Vec<String> = log.lock().unwrap().clone();
+        let attempts: Vec<String> = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let google_model = catalog_entry("google").unwrap().default_model;
         assert_eq!(attempts.len(), 1, "only the vision upstream is attempted");
         assert_eq!(resp.model, google_model);
@@ -10168,7 +10380,10 @@ mod tests {
             .create_message(req)
             .await
             .expect("enabled fallback should handle the request");
-        let attempts: Vec<String> = log.lock().unwrap().clone();
+        let attempts: Vec<String> = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let hf_model = "poolside";
         assert_eq!(attempts, vec![hf_model.to_string()]);
         assert_eq!(response.model, hf_model);
@@ -10187,7 +10402,9 @@ mod tests {
         let mut req = dummy_request("free/auto");
         req.max_tokens = 16_384;
         provider.create_message(req).await.expect("should succeed");
-        let seen = *recorder.lock().unwrap();
+        let seen = *recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(
             seen,
             Some(8_192),
@@ -10291,7 +10508,10 @@ mod tests {
         // recording path lives on RetryingFreeStream. `record_empty` returns
         // `just_cooled`, i.e. true only when the threshold is crossed.
         {
-            let mut cd = provider.cooldown.lock().unwrap();
+            let mut cd = provider
+                .cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
                 !cd.record_empty(1, 3, 60),
                 "first empty must not trip the cooldown"
@@ -10645,16 +10865,27 @@ mod tests {
             300,
             Some("Invalid API key (HTTP 401)".to_string())
         ));
-        let recorded = recorder.lock().unwrap();
+        let recorded = recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(recorded.len(), 1, "exactly one forwarding expected");
         assert_eq!(recorded[0], (Some("cerebras".to_string()), 2, 300));
         drop(recorded);
-        recorder.lock().unwrap().clear();
+        recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
 
         // Unknown upstream / missing id → not forwarded, returns false.
         assert!(!provider.mark_key_exhausted(Some("nope"), 0, 1, None));
         assert!(!provider.mark_key_exhausted(None, 0, 1, None));
-        assert!(recorder.lock().unwrap().is_empty(), "no extra forwards");
+        assert!(
+            recorder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "no extra forwards"
+        );
     }
 
     // -------------------------------------------------------------------
@@ -12353,12 +12584,16 @@ mod hedge_tests {
         let provider =
             FreeProvider::with_routing(vec![test_entry("nvidia")], RoutingConfig::default(), false);
         let primary = provider.chain[0].upstream.default_model.to_string();
-        provider.liveness.lock().unwrap().push(LivenessRecord {
-            upstream_id: "nvidia".into(),
-            model: primary.clone(),
-            state: Liveness::Quarantined { until_unix: 1 },
-            observed_at_unix: 1,
-        });
+        provider
+            .liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(LivenessRecord {
+                upstream_id: "nvidia".into(),
+                model: primary.clone(),
+                state: Liveness::Quarantined { until_unix: 1 },
+                observed_at_unix: 1,
+            });
         assert!(
             provider
                 .model_quarantine_remaining_secs("nvidia", &primary)

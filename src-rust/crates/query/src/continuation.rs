@@ -701,7 +701,10 @@ impl SemanticVerifyPolicy {
 
     /// Clone of the latest verdict report (peek; does not consume).
     pub fn last_report(&self) -> Option<SemanticVerifyReport> {
-        self.last_report.lock().unwrap().clone()
+        self.last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether a fresh-executor fixer is configured for this policy.
@@ -785,7 +788,10 @@ impl SemanticVerifyPolicy {
     }
 
     fn response_decision(&self, response: SemanticVerifyResponse) -> ContinuationDecision {
-        *self.last_report.lock().unwrap() = Some(SemanticVerifyReport {
+        *self
+            .last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SemanticVerifyReport {
             verdict: response.verdict,
             summary: response.summary.clone(),
             findings: response.findings.clone(),
@@ -1095,8 +1101,15 @@ impl ContinuationPolicy for SemanticAfterVerifyPolicy {
             // Clear any previous round before deterministic preflight. A prior
             // semantic pass must never authorize the goal after this round
             // exits early due to a failed or unavailable deterministic gate.
-            self.semantic.last_report.lock().unwrap().take();
-            *self.semantic_note.lock().unwrap() = None;
+            self.semantic
+                .last_report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            *self
+                .semantic_note
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.semantic.reset_attempts();
             let deterministic = self.deterministic.decide(ctx);
             if deterministic.is_continue() {
@@ -1134,7 +1147,11 @@ impl ContinuationPolicy for SemanticAfterVerifyPolicy {
                         let fixed = self.semantic_fix_loop(ctx).await;
                         if let ContinuationDecision::Stop { note: Some(note) } = fixed {
                             if self.semantic.last_report().is_none() {
-                                *self.semantic_note.lock().unwrap() = Some(note);
+                                *self
+                                    .semantic_note
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(note);
                             }
                         }
                     } else {
@@ -1146,7 +1163,11 @@ impl ContinuationPolicy for SemanticAfterVerifyPolicy {
                         let decision = self.semantic.decide_async(ctx).await;
                         if let ContinuationDecision::Stop { note: Some(note) } = decision {
                             if self.semantic.last_report().is_none() {
-                                *self.semantic_note.lock().unwrap() = Some(note);
+                                *self
+                                    .semantic_note
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(note);
                             }
                         }
                     }
@@ -1172,7 +1193,10 @@ impl ContinuationPolicy for SemanticAfterVerifyPolicy {
     }
 
     fn semantic_note(&self) -> Option<String> {
-        self.semantic_note.lock().unwrap().take()
+        self.semantic_note
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn will_run_checks(&self, ctx: &TurnEndContext<'_>) -> bool {
@@ -1190,8 +1214,15 @@ impl ContinuationPolicy for SemanticAfterVerifyPolicy {
             // A `fixable` verdict never spawns the G5 fixer nor re-enters the
             // loop — its fix request is surfaced as a terminal note, and any
             // decline stays observable through `semantic_note`.
-            self.semantic.last_report.lock().unwrap().take();
-            *self.semantic_note.lock().unwrap() = None;
+            self.semantic
+                .last_report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            *self
+                .semantic_note
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.semantic.reset_attempts();
             let deterministic = self.deterministic.decide(ctx);
             if deterministic.is_continue() {
@@ -1226,7 +1257,10 @@ impl ContinuationPolicy for SemanticAfterVerifyPolicy {
                 );
             if let ContinuationDecision::Stop { note: Some(note) } = &decision {
                 if keep_note {
-                    *self.semantic_note.lock().unwrap() = Some(note.clone());
+                    *self
+                        .semantic_note
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(note.clone());
                 }
             }
             decision
@@ -1252,16 +1286,19 @@ impl ContinuationPolicy for SemanticVerifyPolicy {
             // A report belongs only to the current verification attempt. Clear
             // stale state before validation so a later runner/parser failure
             // can never be mistaken for a previous pass by a composite policy.
-            *self.last_report.lock().unwrap() = None;
+            *self
+                .last_report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             let request = match self.request_from_context(ctx) {
                 Ok(request) => request,
                 Err(decision) => return decision,
             };
-            let runner = self
-                .runner
-                .as_ref()
-                .expect("request_from_context checked runner presence")
-                .clone();
+            let Some(runner) = self.runner.as_ref().cloned() else {
+                return ContinuationDecision::Stop {
+                    note: Some("Semantic verification requires a configured runner.".to_string()),
+                };
+            };
             // Empty/truncated responses (a provider empty completion) get one
             // retry before declining; structured failures do not. Clone so the
             // original is still available to build the replan re-check.
@@ -1305,7 +1342,10 @@ impl ContinuationPolicy for SemanticVerifyPolicy {
     }
 
     fn semantic_report(&self) -> Option<SemanticVerifyReport> {
-        self.last_report.lock().unwrap().take()
+        self.last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn review_only_async<'a>(
@@ -1478,10 +1518,16 @@ impl ContinuationPolicy for SpecModePolicy {
     fn decide(&self, ctx: &TurnEndContext<'_>) -> ContinuationDecision {
         // Reset first so `spec_for_review` never returns a stale path from a
         // previous turn once this decision completes.
-        *self.last_spec_path.lock().unwrap() = None;
+        *self
+            .last_spec_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if ctx.turn_made_writes {
             if let Some((path, spec)) = clawde_core::spec::Spec::latest_in(ctx.working_dir) {
-                *self.last_spec_path.lock().unwrap() = Some(path.clone());
+                *self
+                    .last_spec_path
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
                 return ContinuationDecision::Stop {
                     note: Some(format!(
                         "Spec generated: \"{}\" ({}). Review it before implementing — \
@@ -1497,7 +1543,10 @@ impl ContinuationPolicy for SpecModePolicy {
     }
 
     fn spec_for_review(&self) -> Option<std::path::PathBuf> {
-        self.last_spec_path.lock().unwrap().clone()
+        self.last_spec_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn review_only_async<'a>(
@@ -1508,7 +1557,10 @@ impl ContinuationPolicy for SpecModePolicy {
         Box::pin(async move {
             // A turn-capped SpecMode run must not auto-open the spec review
             // dialog; the cap already ended the run.
-            *self.last_spec_path.lock().unwrap() = None;
+            *self
+                .last_spec_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             ContinuationDecision::Stop { note: None }
         })
     }
@@ -1827,7 +1879,10 @@ mod tests {
         let hints_clone = hints.clone();
         let runner: SemanticVerifyRunner = std::sync::Arc::new(move |request| {
             let n = calls_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            hints_clone.lock().unwrap().push(request.retry_hint.clone());
+            hints_clone
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request.retry_hint.clone());
             Box::pin(async move {
                 if n == 0 {
                     Ok(r#"{"verdict":"replan","summary":"criteria need review"}"#.to_string())
@@ -1859,7 +1914,9 @@ mod tests {
             2,
             "a replan verdict must re-run the verifier exactly once"
         );
-        let hints = hints.lock().unwrap();
+        let hints = hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(hints.len(), 2);
         assert!(hints[0].is_none(), "first call has no feedback");
         let recheck = hints[1].as_deref().expect("recheck carries feedback");
@@ -3354,7 +3411,9 @@ mod tests {
         let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
         let captured_clone = captured.clone();
         let runner: SemanticVerifyRunner = std::sync::Arc::new(move |request| {
-            *captured_clone.lock().unwrap() = Some(request);
+            *captured_clone
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
             Box::pin(async {
                 Ok(
                     r#"{"verdict":"fixable","summary":"behavior gap","findings":["Add coverage"]}"#
@@ -3458,7 +3517,9 @@ mod tests {
         let captured_fix_clone = captured_fix_request.clone();
         let fixer: SemanticFixRunner = std::sync::Arc::new(move |request| {
             fixer_calls_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *captured_fix_clone.lock().unwrap() = Some(request.clone());
+            *captured_fix_clone
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request.clone());
             let file = request.working_dir.join("src/lib.rs");
             Box::pin(async move {
                 let mut source = std::fs::read_to_string(&file).expect("read fixture for fix");

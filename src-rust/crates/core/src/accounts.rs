@@ -306,7 +306,7 @@ impl AccountRegistry {
         let user = AdminUser {
             id: uuid::Uuid::new_v4().to_string(),
             username: username.to_string(),
-            password_hash: hash_password(password),
+            password_hash: hash_password(password)?,
             created_at: now_iso(),
             metadata: None,
         };
@@ -358,16 +358,17 @@ impl AccountRegistry {
             .as_mut()
             .and_then(|map| map.get_mut(&user_id))
             .ok_or_else(|| anyhow::anyhow!("User '{}' not found", username))?;
-        user.password_hash = hash_password(new_password);
+        user.password_hash = hash_password(new_password)?;
         self.save()
     }
 }
 
 /// Hash a password into `salt(16) || sha256(salt || password)(32)`. The salt
 /// is drawn from the OS RNG via `getrandom`.
-fn hash_password(password: &str) -> Vec<u8> {
+fn hash_password(password: &str) -> anyhow::Result<Vec<u8>> {
     let mut salt = [0u8; 16];
-    getrandom::getrandom(&mut salt).expect("getrandom is seeded by the operating system");
+    getrandom::getrandom(&mut salt)
+        .map_err(|e| anyhow::anyhow!("failed to draw password salt: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(password.as_bytes());
@@ -375,7 +376,7 @@ fn hash_password(password: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(48);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&digest);
-    out
+    Ok(out)
 }
 
 /// Verify a cleartext password against a stored `hash_password` value.
@@ -841,10 +842,13 @@ mod tests {
 
     #[test]
     fn admin_password_hash_is_not_cleartext() {
-        let hash = hash_password("hunter2");
+        let hash = hash_password("hunter2").expect("hash");
         assert_eq!(hash.len(), 48);
         // Two hashes of the same password differ (random salt).
-        assert_ne!(hash_password("hunter2"), hash_password("hunter2"));
+        assert_ne!(
+            hash_password("hunter2").expect("hash"),
+            hash_password("hunter2").expect("hash")
+        );
         assert!(verify_password("hunter2", &hash));
         assert!(!verify_password("wrong", &hash));
         assert!(!verify_password("hunter2", &[0u8; 31]));

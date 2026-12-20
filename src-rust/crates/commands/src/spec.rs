@@ -346,7 +346,7 @@ fn slugify(title: &str) -> String {
     for c in title.to_lowercase().chars() {
         if c.is_alphanumeric() {
             slug.push(c);
-        } else if !slug.is_empty() && *slug.last().unwrap() != '-' {
+        } else if slug.last().is_some_and(|&last| last != '-') {
             slug.push('-');
         }
     }

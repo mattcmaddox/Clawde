@@ -173,7 +173,10 @@ impl VerifyPolicy {
     }
 
     fn stash_unavailable_report(&self) {
-        *self.last_report.lock().unwrap() = Some(VerifyReport {
+        *self
+            .last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(VerifyReport {
             verdict: VerifyVerdict::Escalate,
             results: Vec::new(),
             attempt: 0,
@@ -207,7 +210,10 @@ impl VerifyPolicy {
     /// Stash an already-built report (used by callers that constructed the
     /// report to run a decision predicate first).
     fn stash_report_value(&self, report: VerifyReport) {
-        *self.last_report.lock().unwrap() = Some(report);
+        *self
+            .last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
     }
 
     /// Cheap pre-flight guards that avoid spawning any commands. Returns the
@@ -410,7 +416,10 @@ impl VerifyPolicy {
     /// Clear any stashed report (called when a round is skipped via preflight
     /// so a skipped turn never re-displays an old verify box).
     fn clear_report(&self) {
-        *self.last_report.lock().unwrap() = None;
+        *self
+            .last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -450,7 +459,10 @@ impl ContinuationPolicy for VerifyPolicy {
     /// The structured report of the most recent verification round, if one
     /// ran. Consulted by the query loop after `decide` returns.
     fn verify_report(&self) -> Option<VerifyReport> {
-        self.last_report.lock().unwrap().clone()
+        self.last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

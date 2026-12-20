@@ -2423,7 +2423,9 @@ pub fn render_keybindings_overlay(
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     for ctx_name in &context_order {
-        let entries = by_context.get(ctx_name).expect("just inserted");
+        let Some(entries) = by_context.get(ctx_name) else {
+            continue;
+        };
 
         let filtered_entries: Vec<_> = if filter_lc.is_empty() {
             entries.iter().collect()

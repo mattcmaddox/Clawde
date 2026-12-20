@@ -494,7 +494,9 @@ pub fn apply_vim_key(
         }
         VimPendingState::Find { kind, count } => {
             if key.len() == 1 {
-                let c = key.chars().next().unwrap();
+                let Some(c) = key.chars().next() else {
+                    return false;
+                };
                 if let Some(new_pos) = motion_find_char(text, *cursor, c, kind, count) {
                     *cursor = new_pos;
                     *last_find = Some((kind, c));
@@ -504,7 +506,9 @@ pub fn apply_vim_key(
         }
         VimPendingState::Replace { count } => {
             if key.len() == 1 {
-                let c = key.chars().next().unwrap();
+                let Some(c) = key.chars().next() else {
+                    return false;
+                };
                 let mut modified = false;
                 let mut pos = *cursor;
                 for _ in 0..count.max(1) {
@@ -580,7 +584,9 @@ fn vim_idle(
 ) -> bool {
     // Count prefix (1-9 only; 0 is the line-start motion)
     if key.len() == 1 {
-        let ch = key.chars().next().unwrap();
+        let Some(ch) = key.chars().next() else {
+            return false;
+        };
         if ch.is_ascii_digit() && ch != '0' {
             *pending = VimPendingState::Count {
                 digits: key.to_string(),
@@ -601,7 +607,7 @@ fn vim_count(
     last_find: &mut Option<(VimFindKind, char)>,
     digits: String,
 ) -> bool {
-    if key.len() == 1 && key.chars().next().unwrap().is_ascii_digit() {
+    if key.len() == 1 && key.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         let new_digits = format!("{}{}", digits, key);
         let count: usize = new_digits.parse().unwrap_or(10000).min(10000);
         *pending = VimPendingState::Count {
@@ -1182,7 +1188,7 @@ fn vim_operator(
         return false;
     }
     // Count prefix after operator (e.g. d3w)
-    if key.len() == 1 && key.chars().next().unwrap().is_ascii_digit() {
+    if key.len() == 1 && key.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         *pending = VimPendingState::OperatorCount {
             op,
             count,
@@ -1313,7 +1319,7 @@ fn vim_operator_count(
     count: usize,
     digits: String,
 ) -> bool {
-    if key.len() == 1 && key.chars().next().unwrap().is_ascii_digit() {
+    if key.len() == 1 && key.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         let new_digits = format!("{}{}", digits, key);
         let d: usize = new_digits.parse().unwrap_or(10000).min(10000);
         *pending = VimPendingState::OperatorCount {
@@ -2108,7 +2114,9 @@ impl KillRing {
 
         if self.last_was_kill && !self.entries.is_empty() {
             // Append to the most recent entry (last_was_kill combines consecutive kills)
-            self.entries.last_mut().unwrap().push_str(&text);
+            if let Some(last) = self.entries.last_mut() {
+                last.push_str(&text);
+            }
         } else {
             // New kill entry
             self.entries.push(text);
@@ -2710,7 +2718,9 @@ impl PromptInputState {
                     self.execute_vim_cmdline(&cmd);
                 }
                 _ if key.len() == 1 => {
-                    self.vim_command_buf.push(key.chars().next().unwrap());
+                    if let Some(c) = key.chars().next() {
+                        self.vim_command_buf.push(c);
+                    }
                 }
                 _ => {}
             }
@@ -2737,7 +2747,9 @@ impl PromptInputState {
                     self.vim_mode = VimMode::Normal;
                 }
                 _ if key.len() == 1 => {
-                    self.vim_search_buf.push(key.chars().next().unwrap());
+                    if let Some(c) = key.chars().next() {
+                        self.vim_search_buf.push(c);
+                    }
                 }
                 _ => {}
             }
@@ -2764,8 +2776,9 @@ impl PromptInputState {
             VimPendingState::Register('\0') => {
                 // Waiting for register name char after `"`
                 if key.len() == 1 {
-                    let reg = key.chars().next().unwrap();
-                    self.vim_pending = VimPendingState::RegisterOp(reg);
+                    if let Some(reg) = key.chars().next() {
+                        self.vim_pending = VimPendingState::RegisterOp(reg);
+                    }
                 } else {
                     self.vim_pending = VimPendingState::None;
                 }
@@ -2837,8 +2850,9 @@ impl PromptInputState {
             VimPendingState::Mark => {
                 // `m<char>` — set mark
                 if key.len() == 1 {
-                    let name = key.chars().next().unwrap();
-                    self.set_mark(name);
+                    if let Some(name) = key.chars().next() {
+                        self.set_mark(name);
+                    }
                 }
                 self.vim_pending = VimPendingState::None;
                 return;
@@ -2846,8 +2860,9 @@ impl PromptInputState {
             VimPendingState::JumpMark => {
                 // `'<char>` — jump to mark
                 if key.len() == 1 {
-                    let name = key.chars().next().unwrap();
-                    self.jump_to_mark(name);
+                    if let Some(name) = key.chars().next() {
+                        self.jump_to_mark(name);
+                    }
                 }
                 self.vim_pending = VimPendingState::None;
                 return;
@@ -2856,8 +2871,9 @@ impl PromptInputState {
                 // `q<char>` — start recording into register; clear pending first.
                 self.vim_pending = VimPendingState::None;
                 if key.len() == 1 {
-                    let reg = key.chars().next().unwrap();
-                    self.start_macro_recording(reg);
+                    if let Some(reg) = key.chars().next() {
+                        self.start_macro_recording(reg);
+                    }
                 }
                 return;
             }
@@ -2866,7 +2882,9 @@ impl PromptInputState {
                 // recursive vim_command calls don't re-enter this arm.
                 self.vim_pending = VimPendingState::None;
                 if key.len() == 1 {
-                    let reg = key.chars().next().unwrap();
+                    let Some(reg) = key.chars().next() else {
+                        return;
+                    };
                     let keys = self.replay_macro(reg);
                     // Replay each recorded key (avoid infinite loops by cloning)
                     for k in keys {

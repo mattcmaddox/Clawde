@@ -486,7 +486,9 @@ impl KeyRotatingProvider {
         let ring = Arc::new(Mutex::new(KeyRing::new(pid.clone(), keys)));
         // Restore persisted cooldown state so that a 12-hour cooldown
         // doesn't reset just because the user restarted the app.
-        ring.lock().unwrap().load_from_file(&state_path);
+        ring.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load_from_file(&state_path);
 
         Self {
             provider_id: ProviderId::new(&pid),
@@ -506,7 +508,10 @@ impl KeyRotatingProvider {
 
     /// Snapshot of key ring statuses.
     pub fn key_statuses(&self) -> Vec<KeyStatus> {
-        self.ring.lock().unwrap().statuses()
+        self.ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .statuses()
     }
 
     /// Number of active (non-exhausted) keys. Poison-safe: a poisoned lock
@@ -604,7 +609,10 @@ impl KeyRotatingProvider {
                     // are exhausted with different durations by concurrent
                     // requests).
                     let (should_wait, retry_secs) = {
-                        let ring = self.ring.lock().unwrap();
+                        let ring = self
+                            .ring
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if ring.is_empty() {
                             (false, 60)
                         } else if model.is_empty() {
@@ -670,7 +678,10 @@ impl KeyRotatingProvider {
 
                     // Mark the active key as exhausted (brief lock).
                     {
-                        let mut ring = self.ring.lock().unwrap();
+                        let mut ring = self
+                            .ring
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let msg = error_message(&err);
                         let cooldown = default_cooldown_for_signal(signal);
 
@@ -894,7 +905,10 @@ impl LlmProvider for KeyRotatingProvider {
 
     async fn discover_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let key = {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ring.next_available().map(|(_, k)| k.to_string())
         };
         match key {
@@ -997,7 +1011,10 @@ impl LlmProvider for KeyRotatingProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         let key = {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ring.next_available().map(|(_, k)| k.to_string())
         };
         match key {
@@ -1022,7 +1039,10 @@ impl LlmProvider for KeyRotatingProvider {
 
     fn tool_calling_for(&self, model: &str) -> Option<bool> {
         let key = {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ring.next_available().map(|(_, k)| k.to_string())
         };
         key.and_then(|k| {
@@ -1033,7 +1053,10 @@ impl LlmProvider for KeyRotatingProvider {
 
     fn max_tokens_cap_for(&self, model: &str) -> Option<u32> {
         let key = {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ring.next_available().map(|(_, k)| k.to_string())
         };
         key.and_then(|k| {

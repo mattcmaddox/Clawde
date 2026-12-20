@@ -757,7 +757,7 @@ fn cmd_health(
         // Load persisted cooldown state into a ring with the actual keys.
         let state_path = KeyRing::default_state_path(pid);
         let keys_vec: Vec<String> = store.keys_for(pid).map(|k| k.to_vec()).unwrap_or_default();
-        let mut ring = KeyRing::new(pid.clone(), keys_vec);
+        let mut ring = KeyRing::new(pid.clone(), keys_vec.clone());
         ring.load_from_file(&state_path);
 
         if key_count > 0 {
@@ -771,7 +771,7 @@ fn cmd_health(
                 lines.push("  (rotation active)".to_string());
             }
 
-            for (i, key) in store.keys_for(pid).unwrap().iter().enumerate() {
+            for (i, key) in keys_vec.iter().enumerate() {
                 let preview = if key.len() > 12 {
                     format!("{}..{}", &key[..6], &key[key.len() - 4..])
                 } else {

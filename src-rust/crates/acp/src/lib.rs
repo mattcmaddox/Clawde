@@ -340,7 +340,8 @@ pub fn start_embedded_acp_server(config: &AcpServerConfig) -> CancellationToken 
 
 /// Load TLS certificate and key PEM files and build a `TlsAcceptor`.
 fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
-    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     let cert_bytes = fs::read(cert_path)
         .map_err(|e| anyhow::anyhow!("failed to read TLS cert '{}': {}", cert_path, e))?;
@@ -348,11 +349,9 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_ru
         .map_err(|e| anyhow::anyhow!("failed to read TLS key '{}': {}", key_path, e))?;
 
     // Parse PEM-encoded certificate chain.
-    let mut cert_reader = std::io::BufReader::new(cert_bytes.as_slice());
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader)
-            .filter_map(|r| r.ok())
-            .collect();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_bytes.as_slice())
+        .filter_map(|r| r.ok())
+        .collect();
 
     if certs.is_empty() {
         anyhow::bail!(
@@ -361,46 +360,25 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_ru
         );
     }
 
-    // Parse private key: try PKCS8 first, then EC, then RSA.
-    // Each format is tried with its own BufReader; we eagerly collect the
-    // iterator into a Vec so the borrow on the reader is released before
-    // the reader variable goes out of scope.
-    let key: PrivateKeyDer<'static> = {
-        let mut rdr = std::io::BufReader::new(key_bytes.as_slice());
-        let keys: Vec<_> = rustls_pemfile::pkcs8_private_keys(&mut rdr)
-            .filter_map(|r| r.ok())
-            .collect();
-        if let Some(k) = keys.into_iter().next() {
-            PrivateKeyDer::Pkcs8(k)
-        } else {
-            let mut rdr = std::io::BufReader::new(key_bytes.as_slice());
-            let keys: Vec<_> = rustls_pemfile::ec_private_keys(&mut rdr)
-                .filter_map(|r| r.ok())
-                .collect();
-            if let Some(k) = keys.into_iter().next() {
-                PrivateKeyDer::Sec1(k)
-            } else {
-                let mut rdr = std::io::BufReader::new(key_bytes.as_slice());
-                let keys: Vec<_> = rustls_pemfile::rsa_private_keys(&mut rdr)
-                    .filter_map(|r| r.ok())
-                    .collect();
-                keys.into_iter()
-                    .next()
-                    .map(PrivateKeyDer::Pkcs1)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                        "TLS key file contains no supported private key (PKCS8, EC, or RSA): {}",
-                        key_path
-                    )
-                    })?
-            }
-        }
-    };
+    // Accept any private key format supported by rustls (PKCS8, EC, or RSA).
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::pem_slice_iter(key_bytes.as_slice())
+        .filter_map(|r| r.ok())
+        .next()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "TLS key file contains no supported private key (PKCS8, EC, or RSA): {}",
+                key_path
+            )
+        })?;
 
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| anyhow::anyhow!("invalid TLS key/cert pair: {}", e))?;
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| anyhow::anyhow!("invalid TLS protocol configuration: {}", e))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| anyhow::anyhow!("invalid TLS key/cert pair: {}", e))?;
 
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_config)))
 }

@@ -241,7 +241,9 @@ pub async fn run_native_diagnostics() -> NativeDiagnosticsReport {
     let observed_request: Arc<Mutex<Option<SemanticVerifyRequest>>> = Arc::new(Mutex::new(None));
     let observed_for_runner = observed_request.clone();
     let runner: SemanticVerifyRunner = Arc::new(move |request| {
-        *observed_for_runner.lock().expect("diagnostic request lock") = Some(request);
+        *observed_for_runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
         Box::pin(async {
             Ok(
                 r#"{"verdict":"pass","summary":"native diagnostic verifier pass","findings":[]}"#
@@ -285,7 +287,7 @@ pub async fn run_native_diagnostics() -> NativeDiagnosticsReport {
 
     let runner_called = observed_request
         .lock()
-        .expect("diagnostic request lock")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some();
     checks.push(check(
         "semantic_runner_reached",
@@ -318,7 +320,7 @@ pub async fn run_native_diagnostics() -> NativeDiagnosticsReport {
 
     let observed = observed_request
         .lock()
-        .expect("diagnostic request lock")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let expected_tools = semantic_verifier_tool_names();
     let actual_tools = build_semantic_verifier_tools_for_config(&session_config)

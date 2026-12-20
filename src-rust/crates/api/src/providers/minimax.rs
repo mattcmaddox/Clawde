@@ -34,11 +34,10 @@ impl MinimaxProvider {
         let api_base = std::env::var("MINIMAX_BASE_URL")
             .unwrap_or_else(|_| clawde_core::constants::MINIMAX_ANTHROPIC_API_BASE.to_string());
         let mut headers = header::HeaderMap::new();
-        headers.insert(
-            "X-Api-Key",
-            header::HeaderValue::from_str(&api_key)
-                .expect("unable to parse api key for http header"),
-        );
+        if let Ok(mut value) = header::HeaderValue::from_str(&api_key) {
+            value.set_sensitive(true);
+            headers.insert("X-Api-Key", value);
+        }
         let http_client = Client::builder()
             .default_headers(headers)
             .timeout(crate::request_timeout())

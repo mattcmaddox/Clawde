@@ -292,7 +292,10 @@ pub fn push_dir(host_dir: &Path, name: &str, container_dir: &str) -> Result<(), 
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start tar: {e}"))?;
-    let tar_stdout = tar.stdout.take().expect("stdout was piped");
+    let Some(tar_stdout) = tar.stdout.take() else {
+        let _ = tar.kill();
+        return Err("tar stdout was not piped".to_string());
+    };
     let extract = Command::new("docker")
         .args(["exec", "-i", name, "tar", "-x", "-C", container_dir])
         .stdin(Stdio::from(tar_stdout))

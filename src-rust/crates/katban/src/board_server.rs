@@ -21,7 +21,9 @@
 
 use crate::admin_auth::{AdminLockoutResult, AdminStore, ADMIN_COOKIE};
 use crate::board::{self, Board, CardStatus, Dependency, DiffSummary};
-use crate::http_security::{client_ip, is_loopback_host, origin_parts, PeerAddr};
+use crate::http_security::{
+    client_ip, is_loopback_host, origin_parts, origin_scheme, request_scheme, PeerAddr,
+};
 use anyhow::Context;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -391,7 +393,7 @@ fn admin_cookie(token: &str, secure: bool) -> HeaderValue {
         "{ADMIN_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure_part}",
         crate::admin_auth::ADMIN_SESSION_TTL_SECS
     ))
-    .expect("cookie header is valid")
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 /// Resolve the admin session from the cookie. Returns the plaintext token on
@@ -427,15 +429,18 @@ fn check_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     let Ok(origin) = origin.to_str() else {
         return Err((StatusCode::FORBIDDEN, "bad origin header"));
     };
-    let (origin, origin_port) = origin_parts(origin);
+    if origin_scheme(origin) != Some(request_scheme(headers)) {
+        return Err((StatusCode::FORBIDDEN, "cross-origin request refused"));
+    }
+    let (origin_host, origin_port) = origin_parts(origin);
     let Some(host_value) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return Err((StatusCode::FORBIDDEN, "missing Host header"));
     };
     let (host, port) = origin_parts(host_value);
-    if host == origin && port == origin_port {
+    if host == origin_host && port == origin_port {
         return Ok(());
     }
-    if is_loopback_host(&origin) && is_loopback_host(&host) && origin_port == port {
+    if is_loopback_host(&origin_host) && is_loopback_host(&host) && origin_port == port {
         return Ok(());
     }
     Err((StatusCode::FORBIDDEN, "cross-origin request refused"))

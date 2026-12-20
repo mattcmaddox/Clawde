@@ -5,24 +5,29 @@
 //! A read fallback accepts the pre-split `~/.clawde/katban/links.json`
 //! location so an existing Cat Chat deployment keeps its links; all subsequent
 //! writes go to the Cat Chat namespace.
-//! - Passwords are never stored — only a salted SHA-256 hash (plus the salt).
+//! - Passwords are never stored — only a PBKDF2-HMAC-SHA256 hash and salt.
 //! - Device tokens (the "remember this device" cookie) are random 256-bit
 //!   values stored only as hashes; the plaintext is handed to the browser once.
 //! - Failed password attempts are tracked per IP with a lockout window.
 //! - Links can expire (default 30 days) and be revoked individually.
 //!
-//! Notes for future hardening (documented, not blocking v1): bcrypt/argon2
-//! would raise the cost of a stolen links.json; full encryption at rest is a
-//! later slice. The lockout + per-device tokens keep v1 defensible.
+//! Full encryption at rest is a later slice. The lockout + per-device tokens
+//! keep the store defensible.
 
-use crate::caddy::write_atomic;
+use crate::caddy::write_atomic_private;
+use crate::http_security::constant_time_eq;
 use anyhow::Context;
 use rand::RngCore;
+use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const PASSWORD_HASH_KDF: &str = "pbkdf2-sha256";
+const PASSWORD_HASH_ITERATIONS: u32 = 200_000;
 
 pub const STORE_VERSION: u32 = 1;
 pub const DEFAULT_EXPIRY_DAYS: u64 = 30;
@@ -154,7 +159,7 @@ pub fn save(store: &GuestStore) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    write_atomic(&path, &serde_json::to_string_pretty(store)?)?;
+    write_atomic_private(&path, &serde_json::to_string_pretty(store)?)?;
     Ok(())
 }
 
@@ -171,13 +176,50 @@ pub(crate) fn random_hex(bytes: usize) -> String {
     hex::encode(&buf)
 }
 
-/// Salted SHA-256 of `value`. Cat Chat's link credentials are stored only as
-/// salted hashes; Katban admin credentials use their own module and policy.
-pub(crate) fn hash(salt: &str, value: &str) -> String {
+fn token_hash(namespace: &str, token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn legacy_password_hash(salt: &str, value: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(value.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// PBKDF2-HMAC-SHA256 of a password. Cat Chat's link credentials are stored
+/// only as salted hashes; Katban admin credentials use their own module and
+/// policy.
+pub(crate) fn password_hash(salt: &str, value: &str) -> String {
+    let mut output = [0u8; 32];
+    let Some(iterations) = NonZeroU32::new(PASSWORD_HASH_ITERATIONS) else {
+        return String::new();
+    };
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        salt.as_bytes(),
+        value.as_bytes(),
+        &mut output,
+    );
+    format!(
+        "{PASSWORD_HASH_KDF}${PASSWORD_HASH_ITERATIONS}${}",
+        hex::encode(output)
+    )
+}
+
+fn verify_password_hash(salt: &str, value: &str, stored: &str) -> bool {
+    if stored.starts_with(PASSWORD_HASH_KDF) {
+        constant_time_eq(&password_hash(salt, value), stored)
+    } else {
+        // Pre-PBKDF2 records used one salted SHA-256 round. Keep verifying
+        // them so existing guest links survive the upgrade; every new or
+        // rotated password is written in the PBKDF2 form.
+        constant_time_eq(&legacy_password_hash(salt, value), stored)
+    }
 }
 
 /// Cat Chat's guest-only wrong-password ladder: 4 wrong -> lock 3 min,
@@ -315,7 +357,7 @@ impl GuestStore {
             id: id.clone(),
             name: name.trim().to_string(),
             password_salt: salt.clone(),
-            password_hash: hash(&salt, password),
+            password_hash: password_hash(&salt, password),
             created_at: now,
             expires_at,
             revoked: false,
@@ -329,7 +371,7 @@ impl GuestStore {
     }
 
     pub fn verify_password(&self, link: &GuestLink, password: &str) -> bool {
-        hash(&link.password_salt, password) == link.password_hash
+        verify_password_hash(&link.password_salt, password, &link.password_hash)
     }
 
     /// Rotate a link's password: re-salt and re-hash `new_password` in place.
@@ -340,7 +382,7 @@ impl GuestStore {
             return false;
         };
         link.password_salt = random_hex(16);
-        link.password_hash = hash(&link.password_salt, new_password);
+        link.password_hash = password_hash(&link.password_salt, new_password);
         true
     }
 
@@ -353,7 +395,7 @@ impl GuestStore {
         let now = now_secs();
         let devices = self.devices.entry(link_id.to_string()).or_default();
         devices.push(Device {
-            token_hash: hash(link_id, &token),
+            token_hash: token_hash(link_id, &token),
             label: label.to_string(),
             created_at: now,
             last_seen_at: now,
@@ -368,15 +410,23 @@ impl GuestStore {
     }
 
     pub fn device_valid(&self, link_id: &str, token: &str) -> bool {
-        self.devices
-            .get(link_id)
-            .is_some_and(|devices| devices.iter().any(|d| d.token_hash == hash(link_id, token)))
+        let now = now_secs();
+        let token_hash = token_hash(link_id, token);
+        self.devices.get(link_id).is_some_and(|devices| {
+            devices.iter().any(|device| {
+                now.saturating_sub(device.last_seen_at) <= crate::catchat::server::DEVICE_TTL_SECS
+                    && constant_time_eq(&device.token_hash, &token_hash)
+            })
+        })
     }
 
     pub fn touch_device(&mut self, link_id: &str, token: &str) {
-        let token_hash = hash(link_id, token);
+        let token_hash = token_hash(link_id, token);
         if let Some(devices) = self.devices.get_mut(link_id) {
-            if let Some(device) = devices.iter_mut().find(|d| d.token_hash == token_hash) {
+            if let Some(device) = devices
+                .iter_mut()
+                .find(|device| constant_time_eq(&device.token_hash, &token_hash))
+            {
                 device.last_seen_at = now_secs();
             }
         }
@@ -597,6 +647,44 @@ mod tests {
         assert!(!serialized.contains(&token));
         store.revoke_link(&id);
         assert!(!store.device_valid(&id, &token));
+    }
+
+    #[test]
+    fn expired_device_tokens_are_rejected() {
+        let mut store = GuestStore::default();
+        let id = store.create_link("friends", "pw", None, 2);
+        let old_token = store.mint_device_token(&id, "old-phone").unwrap();
+        let fresh_token = store.mint_device_token(&id, "new-phone").unwrap();
+        let expired_at = now_secs()
+            .saturating_sub(crate::catchat::server::DEVICE_TTL_SECS)
+            .saturating_sub(1);
+        if let Some(device) = store
+            .devices
+            .get_mut(&id)
+            .and_then(|devices| devices.first_mut())
+        {
+            device.last_seen_at = expired_at;
+        }
+        assert!(!store.device_valid(&id, &old_token));
+        assert!(store.device_valid(&id, &fresh_token));
+    }
+
+    #[test]
+    fn legacy_password_hash_still_verifies_but_new_hash_is_pbkdf2() {
+        let mut store = GuestStore::default();
+        let id = store.create_link("friends", "new-pass", None, 2);
+        let link = store.link(&id).unwrap();
+        assert!(link.password_hash.starts_with(PASSWORD_HASH_KDF));
+        assert!(store.verify_password(link, "new-pass"));
+        assert!(!store.verify_password(link, "wrong-pass"));
+        let legacy_salt = link.password_salt.clone();
+        let legacy_hash = legacy_password_hash(&legacy_salt, "old-pass");
+        let link = store.link_mut(&id).unwrap();
+        link.password_salt = legacy_salt;
+        link.password_hash = legacy_hash;
+        let link = store.link(&id).unwrap();
+        assert!(store.verify_password(link, "old-pass"));
+        assert!(!store.verify_password(link, "wrong-pass"));
     }
 
     fn lapse(store: &mut GuestStore, ip: &str) {

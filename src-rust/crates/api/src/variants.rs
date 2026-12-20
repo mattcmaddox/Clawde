@@ -63,6 +63,9 @@ const OPENAI_GPT5_CODEX_3_PLUS_EFFORTS: &[&str] = &["none", "low", "medium", "hi
 
 // ---------------------------------------------------------------------------
 // Regexes (mirror the GPT5_* / anthropic / o-series patterns in transform.ts)
+//
+// Every pattern below is a compile-time constant, so the `unwrap` calls are
+// guarded by static invariants.
 // ---------------------------------------------------------------------------
 
 // Matches members of the gpt-5 family across the id formats we encounter:

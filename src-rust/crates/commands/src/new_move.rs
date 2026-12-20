@@ -350,7 +350,12 @@ fn apply_changes(dest_root: &Path, patch: &str) -> Result<(), MoveError> {
 
     // Stream the patch on a separate thread so a large patch can't deadlock
     // against git filling its stdout/stderr pipes.
-    let mut stdin = child.stdin.take().expect("stdin was requested as piped");
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        return Err(MoveError::Apply(
+            "git apply stdin pipe was not created".into(),
+        ));
+    };
     let patch_owned = patch.to_string();
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(patch_owned.as_bytes());

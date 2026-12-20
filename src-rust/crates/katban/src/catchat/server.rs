@@ -51,6 +51,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) type LiveSessions = HashMap<String, Arc<tokio::sync::Mutex<LiveSession>>>;
+
 /// Per-token ephemeral session state (in memory only — spec §6.1).
 #[derive(Default)]
 pub(crate) struct LiveSession {
@@ -81,9 +83,9 @@ pub struct GuestServer {
     pub(crate) options: GuestOptions,
     /// Board names/site counts for `/katban`; names and counts only.
     pub(crate) board: BoardFactsFn,
-    pub(crate) sessions: Arc<tokio::sync::Mutex<HashMap<String, LiveSession>>>,
+    pub(crate) sessions: Arc<tokio::sync::Mutex<LiveSessions>>,
     /// link_id -> in-flight chat count (concurrency cap).
-    pub(crate) inflight: Arc<tokio::sync::Mutex<HashMap<String, usize>>>,
+    pub(crate) inflight: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     /// link_id -> chat-request rate bucket.
     pub(crate) chat_rate: Arc<tokio::sync::Mutex<HashMap<String, RateWindow>>>,
     /// link_id -> summary rate bucket.
@@ -120,7 +122,7 @@ impl GuestServer {
             options,
             board: host_board_facts(),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_rate: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             summary_rate: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             store_mtime: Arc::new(Mutex::new(store_mtime)),
@@ -176,8 +178,8 @@ struct GuestState {
     engine: Arc<ChatEngine>,
     options: GuestOptions,
     board: BoardFactsFn,
-    sessions: Arc<tokio::sync::Mutex<HashMap<String, LiveSession>>>,
-    inflight: Arc<tokio::sync::Mutex<HashMap<String, usize>>>,
+    sessions: Arc<tokio::sync::Mutex<LiveSessions>>,
+    inflight: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     chat_rate: Arc<tokio::sync::Mutex<HashMap<String, RateWindow>>>,
     summary_rate: Arc<tokio::sync::Mutex<HashMap<String, RateWindow>>>,
     /// mtime of links.json the in-memory store was loaded from, so CLI writes
@@ -199,7 +201,9 @@ fn maybe_reload_store(state: &GuestState) {
     };
     let changed = {
         let mtime = state.store_mtime.lock().unwrap_or_else(|e| e.into_inner());
-        mtime.is_some_and(|seen| seen != modified)
+        // A missing store at startup has no timestamp; its first creation by
+        // a CLI command must reload just like a later revoke/unblock write.
+        *mtime != Some(modified)
     };
     if !changed {
         return;
@@ -272,6 +276,11 @@ fn check_origin(headers: &HeaderMap, state: &GuestState) -> Result<(), (StatusCo
     let Ok(origin) = origin.to_str() else {
         return Err((StatusCode::FORBIDDEN, "bad origin header"));
     };
+    if crate::http_security::origin_scheme(origin)
+        != Some(crate::http_security::request_scheme(headers))
+    {
+        return Err((StatusCode::FORBIDDEN, "cross-origin request refused"));
+    }
     let (origin, origin_port) = origin_parts(origin);
     if is_loopback_host(&origin) {
         // Loopback origins must still match the Host on host AND port.
@@ -364,7 +373,7 @@ fn device_cookie(token: &str, secure: bool) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "{GUEST_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={DEVICE_TTL_SECS}{secure_part}"
     ))
-    .expect("cookie header is valid")
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 /// Resolve the device token from the cookie and return the link id it belongs
@@ -632,9 +641,53 @@ async fn rate_limited(
 }
 
 /// Drop sessions idle longer than `SESSION_TTL_SECS` (rolling last-used).
-/// Called under the sessions lock on each chat/summary access.
-fn sweep_sessions(sessions: &mut HashMap<String, LiveSession>, now: u64) {
-    sessions.retain(|_, session| now.saturating_sub(session.last_used) <= SESSION_TTL_SECS);
+/// Called under the sessions map lock on each chat/summary access. A session
+/// that is locked by an in-flight request is in use and is never swept.
+fn sweep_sessions(sessions: &mut LiveSessions, now: u64) {
+    sessions.retain(|_, session| match session.try_lock() {
+        Ok(session) => now.saturating_sub(session.last_used) <= SESSION_TTL_SECS,
+        Err(_) => true,
+    });
+}
+
+/// Look up (or create) the per-token session handle. The map lock is released
+/// before the caller awaits the model, so one guest's long turn never blocks
+/// another guest (or a different session's `/api/state`).
+async fn session_handle(
+    state: &GuestState,
+    token: &str,
+    now: u64,
+) -> Arc<tokio::sync::Mutex<LiveSession>> {
+    let mut sessions = state.sessions.lock().await;
+    sweep_sessions(&mut sessions, now);
+    sessions
+        .entry(token.to_string())
+        .or_insert_with(|| {
+            Arc::new(tokio::sync::Mutex::new(LiveSession {
+                last_used: now,
+                ..Default::default()
+            }))
+        })
+        .clone()
+}
+
+/// Releases a link's in-flight chat slot even if the request future is
+/// cancelled (for example when the browser disconnects mid-turn).
+struct InflightSlot {
+    inflight: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    link_id: String,
+}
+
+impl Drop for InflightSlot {
+    fn drop(&mut self) {
+        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = inflight.get_mut(&self.link_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inflight.remove(&self.link_id);
+            }
+        }
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -654,15 +707,9 @@ async fn api_chat(
     // chat slot, so a guest running them must not spend the budget the model
     // path is protected by. They *do* require the device token above, since
     // they read and mutate this session's own settings.
+    let request_session = session_handle(&state, &token, now).await;
     let command = {
-        let mut sessions = state.sessions.lock().await;
-        sweep_sessions(&mut sessions, now);
-        let session = sessions
-            .entry(token.clone())
-            .or_insert_with(|| LiveSession {
-                last_used: now,
-                ..Default::default()
-            });
+        let mut session = request_session.lock().await;
         session.last_used = now;
         let board = state.board.clone();
         let facts = move || board();
@@ -698,17 +745,17 @@ async fn api_chat(
     }
 
     // Concurrency cap per link (spec §9).
+    let max_concurrent = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .link(&link_id)
+            .map(|link| link.max_concurrent)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT)
+    };
     let at_cap = {
-        let mut inflight = state.inflight.lock().await;
+        let mut inflight = state.inflight.lock().unwrap_or_else(|e| e.into_inner());
         let count = inflight.entry(link_id.clone()).or_insert(0);
-        let link = {
-            let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-            store
-                .link(&link_id)
-                .map(|link| link.max_concurrent)
-                .unwrap_or(DEFAULT_MAX_CONCURRENT)
-        };
-        if *count >= link {
+        if *count >= max_concurrent {
             true
         } else {
             *count += 1;
@@ -722,28 +769,18 @@ async fn api_chat(
         )
             .into_response());
     }
+    let _slot = InflightSlot {
+        inflight: state.inflight.clone(),
+        link_id: link_id.clone(),
+    };
 
     let reply = {
-        let mut sessions = state.sessions.lock().await;
-        sweep_sessions(&mut sessions, now);
-        let session = sessions
-            .entry(token.clone())
-            .or_insert_with(|| LiveSession {
-                last_used: now,
-                ..Default::default()
-            });
+        let mut session = request_session.lock().await;
         session.last_used = now;
         let reply = state.engine.respond(&mut session.chat, &form.message).await;
         let state_json = session_state(&session.chat, &state.options);
         (reply, state_json)
     };
-
-    {
-        let mut inflight = state.inflight.lock().await;
-        if let Some(count) = inflight.get_mut(&link_id) {
-            *count = count.saturating_sub(1);
-        }
-    }
 
     match reply {
         (Ok(reply), state_json) => Ok(Json(ChatReply {
@@ -769,14 +806,8 @@ async fn api_state(
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "not logged in").into_response())?;
 
     let now = now_secs();
-    let mut sessions = state.sessions.lock().await;
-    sweep_sessions(&mut sessions, now);
-    let session = sessions
-        .entry(token.clone())
-        .or_insert_with(|| LiveSession {
-            last_used: now,
-            ..Default::default()
-        });
+    let handle = session_handle(&state, &token, now).await;
+    let mut session = handle.lock().await;
     session.last_used = now;
     Ok(Json(session_state(&session.chat, &state.options)).into_response())
 }
@@ -806,15 +837,9 @@ async fn api_summary(
             .into_response());
     }
 
+    let handle = session_handle(&state, &token, now).await;
     let summary = {
-        let mut sessions = state.sessions.lock().await;
-        sweep_sessions(&mut sessions, now);
-        let session = sessions
-            .entry(token.clone())
-            .or_insert_with(|| LiveSession {
-                last_used: now,
-                ..Default::default()
-            });
+        let mut session = handle.lock().await;
         session.last_used = now;
         if let Some(existing) = session.summary.clone() {
             Ok(existing)
@@ -932,7 +957,7 @@ mod tests {
             options: GuestOptions::guest_default(),
             board: host_board_facts(),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_rate: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             summary_rate: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             store_mtime: Arc::new(Mutex::new(None)),
@@ -978,8 +1003,8 @@ mod tests {
     }
 
     /// POST a message as `token` and return the parsed JSON reply.
-    async fn chat(router: &Router, token: &str, message: &str) -> serde_json::Value {
-        let response = router
+    async fn post_chat_raw(router: &Router, token: &str, message: &str) -> Response {
+        router
             .clone()
             .oneshot(
                 Request::builder()
@@ -993,9 +1018,64 @@ mod tests {
                     .unwrap(),
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn chat(router: &Router, token: &str, message: &str) -> serde_json::Value {
+        let response = post_chat_raw(router, token, message).await;
         assert_eq!(response.status(), StatusCode::OK);
         serde_json::from_str(&body_text(response).await).unwrap()
+    }
+
+    struct EmptySearch;
+
+    #[async_trait::async_trait]
+    impl GuestSearch for EmptySearch {
+        async fn search(
+            &self,
+            _query: &str,
+        ) -> Result<Vec<super::super::search::SearchResult>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn stub_response() -> ProviderResponse {
+        ProviderResponse {
+            id: "stub".to_string(),
+            content: vec![ContentBlock::Text {
+                text: "hi from stub".to_string(),
+            }],
+            stop_reason: StopReason::EndTurn,
+            usage: UsageInfo::default(),
+            model: "free/auto".to_string(),
+            rate_limit: None,
+        }
+    }
+
+    struct PausingBackend {
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl GuestBackend for PausingBackend {
+        async fn chat(&self, _request: ProviderRequest) -> Result<ProviderResponse, String> {
+            self.started.add_permits(1);
+            let _ = self.release.acquire().await;
+            Ok(stub_response())
+        }
+    }
+
+    struct RendezvousBackend {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl GuestBackend for RendezvousBackend {
+        async fn chat(&self, _request: ProviderRequest) -> Result<ProviderResponse, String> {
+            self.barrier.wait().await;
+            Ok(stub_response())
+        }
     }
 
     #[tokio::test]
@@ -1167,6 +1247,7 @@ mod tests {
                     .method("POST")
                     .uri("/auth")
                     .header(axum::http::header::HOST, "chat.example.com")
+                    .header("x-forwarded-proto", "https")
                     .header(ORIGIN, "https://chat.example.com")
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1190,6 +1271,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/auth")
+                    .header("x-forwarded-proto", "https")
                     .header(ORIGIN, "https://chat.example.com")
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1585,12 +1667,32 @@ mod tests {
         let peer: Option<SocketAddr> = "127.0.0.1:45000".parse().ok();
         assert_eq!(client_ip(&headers, peer), "1.2.3.4");
         assert_eq!(client_ip(&headers, None), "1.2.3.4");
+
+        // A proxy that appends the observed peer makes the right-most entry
+        // authoritative; a client-supplied left entry cannot spoof it.
+        headers.insert("x-forwarded-for", "1.2.3.4, 203.0.113.7".parse().unwrap());
+        assert_eq!(client_ip(&headers, peer), "203.0.113.7");
     }
 
     #[test]
     fn client_ip_falls_back_to_loopback_without_proxy_header() {
         let headers = HeaderMap::new();
         assert_eq!(client_ip(&headers, None), "loopback");
+    }
+
+    #[test]
+    fn origin_check_rejects_scheme_mismatch() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            "chat.example.com".parse().unwrap(),
+        );
+        headers.insert(ORIGIN, "https://chat.example.com".parse().unwrap());
+        let state = bare_state();
+        // Direct HTTP request: an https origin is a different origin.
+        assert!(check_origin(&headers, &state).is_err());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(check_origin(&headers, &state).is_ok());
     }
 
     #[test]
@@ -1678,20 +1780,20 @@ mod tests {
     #[test]
     fn sweep_sessions_drops_idle_entries() {
         let now = now_secs();
-        let mut sessions = HashMap::new();
+        let mut sessions = LiveSessions::new();
         sessions.insert(
             "fresh".to_string(),
-            LiveSession {
+            Arc::new(tokio::sync::Mutex::new(LiveSession {
                 last_used: now,
                 ..Default::default()
-            },
+            })),
         );
         sessions.insert(
             "stale".to_string(),
-            LiveSession {
+            Arc::new(tokio::sync::Mutex::new(LiveSession {
                 last_used: now - SESSION_TTL_SECS - 1,
                 ..Default::default()
-            },
+            })),
         );
         sweep_sessions(&mut sessions, now);
         assert!(sessions.contains_key("fresh"));
@@ -1735,5 +1837,126 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("Secure"));
+    }
+
+    #[tokio::test]
+    async fn store_created_after_server_start_is_reloaded_before_auth() {
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        std::env::set_var("CLAWDE_HOME", tmp.path());
+        let store = Arc::new(Mutex::new(GuestStore::default()));
+        let server = GuestServer::new(stub_engine(), store, GuestOptions::guest_default());
+        let router = server.router();
+
+        // The server starts with no links.json, then the CLI creates one.
+        let mut on_disk = GuestStore::default();
+        let id = on_disk.create_link("friends", "correct-pw", None, 2);
+        save(&on_disk).unwrap();
+
+        // A wrong password must not persist the stale empty store over it.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/auth")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "password": "wrong" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let after_failed = crate::catchat::links::load().unwrap();
+        assert!(
+            after_failed.link(&id).is_some(),
+            "failed auth overwrote the CLI-created links file"
+        );
+
+        // The real password logs in against the reloaded link.
+        let _token = login_token(&router, "correct-pw").await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_chat_releases_inflight_slot() {
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        std::env::set_var("CLAWDE_HOME", tmp.path());
+        let mut store = GuestStore::default();
+        store.create_link("friends", "correct-pw", None, 1);
+        save(&store).unwrap();
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let engine = ChatEngine::new(
+            Arc::new(PausingBackend {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+            Arc::new(EmptySearch),
+        );
+        let server = GuestServer::new(
+            Arc::new(engine),
+            Arc::new(Mutex::new(store)),
+            GuestOptions::guest_default(),
+        );
+        let router = server.router();
+        let token = login_token(&router, "correct-pw").await;
+
+        let first_router = router.clone();
+        let first_token = token.clone();
+        let first =
+            tokio::spawn(async move { post_chat_raw(&first_router, &first_token, "hello").await });
+        let _started_permit = started.acquire().await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        // A leaked in-flight slot would reject the second request with 429.
+        release.add_permits(1);
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            post_chat_raw(&router, &token, "hello"),
+        )
+        .await
+        .expect("chat did not finish");
+        assert_eq!(second.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn one_guest_turn_does_not_block_another_guest() {
+        let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        std::env::set_var("CLAWDE_HOME", tmp.path());
+        let mut store = GuestStore::default();
+        store.create_link("friends-a", "pass-a", None, 2);
+        store.create_link("friends-b", "pass-b", None, 2);
+        save(&store).unwrap();
+        let engine = ChatEngine::new(
+            Arc::new(RendezvousBackend {
+                barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            }),
+            Arc::new(EmptySearch),
+        );
+        let server = GuestServer::new(
+            Arc::new(engine),
+            Arc::new(Mutex::new(store)),
+            GuestOptions::guest_default(),
+        );
+        let router = server.router();
+        let token_a = login_token(&router, "pass-a").await;
+        let token_b = login_token(&router, "pass-b").await;
+
+        let router_a = router.clone();
+        let task_a = tokio::spawn(async move { post_chat_raw(&router_a, &token_a, "a").await });
+        let router_b = router.clone();
+        let task_b = tokio::spawn(async move { post_chat_raw(&router_b, &token_b, "b").await });
+        let (res_a, res_b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(task_a, task_b)
+        })
+        .await
+        .expect("two guests deadlocked on the session map");
+        assert_eq!(res_a.unwrap().status(), StatusCode::OK);
+        assert_eq!(res_b.unwrap().status(), StatusCode::OK);
     }
 }

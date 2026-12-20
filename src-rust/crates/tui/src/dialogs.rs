@@ -316,12 +316,13 @@ impl PermissionRequest {
         let mut opts = Self::default_options();
         if let Some(prefix) = suggested_prefix {
             // Insert before the deny option (last item).
-            let deny = opts.pop().unwrap();
-            opts.push(PermissionOption {
-                label: format!("Allow commands matching {}*", prefix),
-                key: 'P',
-            });
-            opts.push(deny);
+            if let Some(deny) = opts.pop() {
+                opts.push(PermissionOption {
+                    label: format!("Allow commands matching {}*", prefix),
+                    key: 'P',
+                });
+                opts.push(deny);
+            }
         }
         opts
     }

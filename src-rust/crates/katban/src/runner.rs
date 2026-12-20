@@ -1008,8 +1008,14 @@ fn docker_exec_lines(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start docker exec: {e}"))?;
-    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        return Err("docker exec stdout was not piped".to_string());
+    };
+    let Some(mut stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill();
+        return Err("docker exec stderr was not piped".to_string());
+    };
     let stdout_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout_pipe.read_to_end(&mut buf);

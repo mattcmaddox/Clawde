@@ -150,10 +150,11 @@ impl BedrockProvider {
         let service = "bedrock";
         let region = &self.region;
 
-        // Parse path and query from URL.
-        let parsed = url::Url::parse(url_str).unwrap_or_else(|_| {
-            url::Url::parse("https://bedrock-runtime.us-east-1.amazonaws.com/").unwrap()
-        });
+        // Parse path and query from URL. If the caller supplied an invalid
+        // URL, leave the request unsigned rather than panicking.
+        let Ok(parsed) = url::Url::parse(url_str) else {
+            return headers;
+        };
         let canonical_uri = {
             let p = parsed.path();
             if p.is_empty() {
@@ -202,31 +203,42 @@ impl BedrockProvider {
         // Signing key: HMAC-SHA256 chain.
         let sign_key = {
             let k_date = {
-                let mut mac = HmacSha256::new_from_slice(format!("AWS4{}", secret_key).as_bytes())
-                    .expect("HMAC init failed");
+                let Ok(mut mac) =
+                    HmacSha256::new_from_slice(format!("AWS4{}", secret_key).as_bytes())
+                else {
+                    return headers;
+                };
                 mac.update(date_str.as_bytes());
                 mac.finalize().into_bytes()
             };
             let k_region = {
-                let mut mac = HmacSha256::new_from_slice(&k_date).expect("HMAC init failed");
+                let Ok(mut mac) = HmacSha256::new_from_slice(&k_date) else {
+                    return headers;
+                };
                 mac.update(region.as_bytes());
                 mac.finalize().into_bytes()
             };
             let k_service = {
-                let mut mac = HmacSha256::new_from_slice(&k_region).expect("HMAC init failed");
+                let Ok(mut mac) = HmacSha256::new_from_slice(&k_region) else {
+                    return headers;
+                };
                 mac.update(service.as_bytes());
                 mac.finalize().into_bytes()
             };
 
             {
-                let mut mac = HmacSha256::new_from_slice(&k_service).expect("HMAC init failed");
+                let Ok(mut mac) = HmacSha256::new_from_slice(&k_service) else {
+                    return headers;
+                };
                 mac.update(b"aws4_request");
                 mac.finalize().into_bytes()
             }
         };
 
         let signature = {
-            let mut mac = HmacSha256::new_from_slice(&sign_key).expect("HMAC init failed");
+            let Ok(mut mac) = HmacSha256::new_from_slice(&sign_key) else {
+                return headers;
+            };
             mac.update(string_to_sign.as_bytes());
             hex::encode(mac.finalize().into_bytes())
         };

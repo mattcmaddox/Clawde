@@ -1068,9 +1068,8 @@ impl KeybindingResolver {
                     .filter(|b| b.chord.len() == self.pending_chord.len())
                     .collect();
 
-                if !exact.is_empty() {
+                if let Some(binding) = exact.last() {
                     // Chord completed — fire the chord action, discard held.
-                    let binding = exact.last().unwrap();
                     self.pending_chord.clear();
                     return match &binding.action {
                         Some(action) => KeybindingResult::Action(action.clone()),
@@ -1127,17 +1126,20 @@ impl KeybindingResolver {
                 .iter()
                 .any(|b| b.chord.len() > self.pending_chord.len());
             if is_chord_prefix {
-                let binding = exact.last().unwrap();
-                if let Some(action) = &binding.action {
-                    self.pending_single_action = Some(action.clone());
-                    self.pending_single_started = Some(Instant::now());
-                    // Don't clear pending_chord — keep it for the next keystroke.
-                    return KeybindingResult::PendingSingle(action.clone());
+                if let Some(binding) = exact.last() {
+                    if let Some(action) = &binding.action {
+                        self.pending_single_action = Some(action.clone());
+                        self.pending_single_started = Some(Instant::now());
+                        // Don't clear pending_chord — keep it for the next keystroke.
+                        return KeybindingResult::PendingSingle(action.clone());
+                    }
                 }
             }
 
             // Last match wins (user overrides)
-            let binding = exact.last().unwrap();
+            let Some(binding) = exact.last() else {
+                return KeybindingResult::Pending;
+            };
             self.pending_chord.clear();
             return match &binding.action {
                 Some(action) => KeybindingResult::Action(action.clone()),

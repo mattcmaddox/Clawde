@@ -586,6 +586,7 @@ pub fn runtime_provider_for(provider_id: &str) -> Option<Arc<dyn LlmProvider>> {
                 pid_owned.clone(),
                 real_keys,
                 move |key| {
+                    // Pre-checked above: this provider id builds for any key.
                     provider_from_key(&pid_owned, key.to_string())
                         .expect("runtime_provider_for: provider_from_key failed")
                 },
@@ -989,6 +990,7 @@ impl ProviderRegistry {
                     pid_owned.clone(),
                     keys_vec,
                     move |key| {
+                        // Pre-checked above: this provider id builds for any key.
                         provider_from_key(&pid_owned, key.to_string())
                             .expect("KeyRotatingProvider: provider_from_key failed")
                     },
