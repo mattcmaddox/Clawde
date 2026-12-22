@@ -74,6 +74,154 @@ impl From<PsRiskLevel> for RiskTier {
     }
 }
 
+/// Return true when `path` is a location mainstream coding agents protect:
+/// repository metadata, agent/tool configuration, credential stores, system
+/// directories, and shell or credential files.
+///
+/// The set follows the shared convention used by Claude Code and Codex:
+/// ordinary workspace files are routine edit targets, while a small set of
+/// metadata, configuration, and credential locations needs explicit approval.
+/// The check is lexical so it works for paths that do not exist yet and for
+/// shell arguments that were never resolved.
+pub fn is_protected_path(path: &str) -> bool {
+    let normalized = path
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .replace('\\', "/");
+    if normalized.is_empty() {
+        return false;
+    }
+    let lower = normalized.to_ascii_lowercase();
+
+    // Windows system directories, regardless of drive letter.
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let rest = &lower[3..];
+        for dir in [
+            "windows",
+            "program files",
+            "program files (x86)",
+            "programdata",
+        ] {
+            if rest == dir || rest.starts_with(&format!("{dir}/")) {
+                return true;
+            }
+        }
+    }
+
+    for system in [
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/root",
+        "/opt",
+        "/run",
+        "/var",
+        "/system",
+        "/library",
+        "/applications",
+    ] {
+        if lower == system || lower.starts_with(&format!("{system}/")) {
+            return true;
+        }
+    }
+
+    // Normalize `.` and `..` so `.claude/worktrees/../settings.json` is
+    // checked as `.claude/settings.json`.
+    let mut components: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            _ => components.push(part),
+        }
+    }
+    let Some(last) = components.last() else {
+        return false;
+    };
+
+    // Claude Code's protected tool-configuration directories, plus Codex's
+    // `.agents`/`.codex`/`.aws`, Clawde's own config directory, and credential
+    // stores inside a workspace.
+    const PROTECTED_COMPONENTS: &[&str] = &[
+        ".git",
+        ".claude",
+        ".clawde",
+        ".codex",
+        ".agents",
+        ".vscode",
+        ".idea",
+        ".husky",
+        ".cargo",
+        ".devcontainer",
+        ".yarn",
+        ".mvn",
+        ".aws",
+        ".ssh",
+        ".gnupg",
+        ".kube",
+        ".docker",
+    ];
+    const PROTECTED_FILES: &[&str] = &[
+        ".gitconfig",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".zshrc",
+        ".zprofile",
+        ".zshenv",
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        ".mcp.json",
+        ".claude.json",
+        "authorized_keys",
+        "known_hosts",
+        "sudoers",
+    ];
+
+    if components.iter().enumerate().any(|(idx, part)| {
+        // Claude Code exempts its own worktrees under `.claude/worktrees/`.
+        let is_claude_worktree_root = part.eq_ignore_ascii_case(".claude")
+            && components
+                .get(idx + 1)
+                .is_some_and(|next| next.eq_ignore_ascii_case("worktrees"));
+        !is_claude_worktree_root
+            && PROTECTED_COMPONENTS
+                .iter()
+                .any(|special| part.eq_ignore_ascii_case(special))
+    }) {
+        return true;
+    }
+    // `.config/git` is protected (Claude Code's git config location).
+    if components
+        .windows(2)
+        .any(|pair| pair[0].eq_ignore_ascii_case(".config") && pair[1].eq_ignore_ascii_case("git"))
+    {
+        return true;
+    }
+    if PROTECTED_FILES
+        .iter()
+        .any(|name| last.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Grade a tool request on the shared [`RiskTier`] scale without executing it.
 ///
 /// Same inputs as [`classify_action`] and the same shape of reasoning, kept
@@ -108,16 +256,14 @@ pub fn risk_tier(
                 RiskTier::ReadOnly
             }
         }
-        // A targeted file edit is the tier AcceptEdits already auto-approves;
-        // an edit with no path to inspect is not.
+        // A targeted workspace edit is routine; a protected path is not. The
+        // workspace bound is applied separately in `PermissionManager`.
         "write" | "filewrite" | "edit" | "fileedit" | "batchedit" | "applypatch"
-        | "notebookedit" => {
-            if path.is_some() {
-                RiskTier::Low
-            } else {
-                RiskTier::Moderate
-            }
-        }
+        | "notebookedit" => match path {
+            Some(target) if is_protected_path(target) => RiskTier::High,
+            Some(_) => RiskTier::Low,
+            None => RiskTier::Moderate,
+        },
         "delete" | "rm" | "move" | "rename" | "deploy" | "publish" | "release" => {
             RiskTier::Critical
         }
@@ -187,7 +333,9 @@ pub fn classify_action(
         }
         "write" | "filewrite" | "edit" | "fileedit" | "batchedit" | "applypatch"
         | "notebookedit" => {
-            if path.is_some() {
+            if path.is_some_and(is_protected_path) {
+                ActionRisk::Irreversible
+            } else if path.is_some() {
                 ActionRisk::Safe
             } else {
                 ActionRisk::ReviewRequired
@@ -215,6 +363,72 @@ pub fn classify_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_paths_cover_metadata_system_and_credentials() {
+        for path in [
+            "/etc/hosts",
+            "/usr/local/bin/tool",
+            "/home/someone/.ssh/id_rsa",
+            "~/.bashrc",
+            "~/.config/git/config",
+            "/workspace/.git/config",
+            "/workspace/.claude/settings.json",
+            "/workspace/.clawde/settings.json",
+            "/workspace/.codex/config.toml",
+            "/workspace/.agents/skills/x.md",
+            "/workspace/.vscode/settings.json",
+            "C:\\Windows\\System32\\drivers\\etc\\hosts",
+        ] {
+            assert!(is_protected_path(path), "expected protected path: {path}");
+        }
+        for path in [
+            "/workspace/src/lib.rs",
+            "/tmp/scratch.txt",
+            "/workspace/.gitignore",
+            "/workspace/.claude/worktrees/feature/src/lib.rs",
+            "/home/someone/project/.config/app/settings.json",
+        ] {
+            assert!(!is_protected_path(path), "expected ordinary path: {path}");
+        }
+    }
+
+    #[test]
+    fn protected_file_mutations_grade_high_and_refuse_bypass() {
+        assert_eq!(
+            risk_tier(
+                "Edit",
+                "edit",
+                PermissionLevel::Write,
+                Some("/etc/hosts"),
+                false,
+                false
+            ),
+            RiskTier::High
+        );
+        assert_eq!(
+            risk_tier(
+                "Edit",
+                "edit",
+                PermissionLevel::Write,
+                Some("/workspace/src/lib.rs"),
+                false,
+                false
+            ),
+            RiskTier::Low
+        );
+        assert_eq!(
+            classify_action(
+                "Edit",
+                "edit",
+                PermissionLevel::Write,
+                Some("/workspace/.git/config"),
+                false,
+                false
+            ),
+            ActionRisk::Irreversible
+        );
+    }
 
     #[test]
     fn tiers_are_ordered_from_read_only_to_critical() {

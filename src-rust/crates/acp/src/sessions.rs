@@ -234,19 +234,23 @@ mod tests {
             .add_session_allow("Bash");
 
         assert_eq!(
-            first
-                .permission_manager
-                .lock()
-                .unwrap()
-                .evaluate("Bash", "echo ok", None, None, &[]),
+            first.permission_manager.lock().unwrap().evaluate(
+                "Bash",
+                "rm -r target",
+                Some("rm -r target"),
+                None,
+                &[]
+            ),
             clawde_core::PermissionDecision::Allow
         );
         assert!(matches!(
-            second
-                .permission_manager
-                .lock()
-                .unwrap()
-                .evaluate("Bash", "echo ok", None, None, &[]),
+            second.permission_manager.lock().unwrap().evaluate(
+                "Bash",
+                "rm -r target",
+                Some("rm -r target"),
+                None,
+                &[]
+            ),
             clawde_core::PermissionDecision::Ask { .. }
         ));
     }

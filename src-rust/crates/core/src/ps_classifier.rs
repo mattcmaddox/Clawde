@@ -368,13 +368,15 @@ pub fn classify_ps_command(command: &str) -> PsRiskLevel {
 /// Determine whether a PS command can be auto-approved given `permission_mode`.
 ///
 /// - `BypassPermissions` → always approve.
-/// - `AcceptEdits` → approve `Low` only.
-/// - `Default` / `Plan` → never auto-approve.
+/// - `AcceptEdits` / `Default` → approve `Low` only.
+/// - `Plan` → never auto-approve.
 pub fn ps_is_auto_approvable(command: &str, permission_mode: &PermissionMode) -> bool {
     match permission_mode {
         PermissionMode::BypassPermissions => true,
-        PermissionMode::AcceptEdits => classify_ps_command(command) == PsRiskLevel::Low,
-        PermissionMode::Default | PermissionMode::Plan => false,
+        PermissionMode::AcceptEdits | PermissionMode::Default => {
+            classify_ps_command(command) == PsRiskLevel::Low
+        }
+        PermissionMode::Plan => false,
     }
 }
 
@@ -604,9 +606,17 @@ Write-Host "Done"
     }
 
     #[test]
-    fn test_auto_approvable_default_denies_all() {
-        assert!(!ps_is_auto_approvable(
+    fn test_auto_approvable_default_approves_low_only() {
+        assert!(ps_is_auto_approvable(
             "Get-Process",
+            &PermissionMode::Default
+        ));
+        assert!(!ps_is_auto_approvable(
+            "Stop-Service -Name Spooler",
+            &PermissionMode::Default
+        ));
+        assert!(!ps_is_auto_approvable(
+            "Set-ExecutionPolicy Bypass",
             &PermissionMode::Default
         ));
     }

@@ -30,9 +30,9 @@ pub enum PermissionDialogKind {
     },
     /// PowerShell command execution — rendered like Bash without prefix rules.
     PowerShell { command: String },
-    /// File read — three options: once / session / deny.
+    /// File read — allowance options scoped to this exact path.
     FileRead { path: String },
-    /// File write — four options: once / session / project / deny.
+    /// File write — allowance options scoped to this exact path.
     FileWrite { path: String },
 }
 
@@ -117,12 +117,15 @@ impl PermissionRequest {
         self
     }
 
-    /// Create a standard four-option dialog matching the TS dialog options:
-    ///   `y` — Yes, allow once
-    ///   `Y` — Yes, allow this session
-    ///   `p` — Yes, always allow (persistent)
-    ///   `n` — No, deny
+    /// Create a standard five-option dialog. Every allowance label states WHAT
+    /// it allows, its SCOPE, and how long it lasts:
+    ///   `y` — this request only; adds no permission rule
+    ///   `Y` — this run only (until exit); memory-only rule
+    ///   `p` — always; permission rule saved in settings
+    ///   `a` — every request at this risk tier or lower; this run only, not saved in settings
+    ///   `n` — deny this request only; adds no permission rule
     pub fn standard(tool_use_id: String, tool_name: String, description: String) -> Self {
+        let options = allow_options(&tool_name, AllowScope::Tool);
         Self {
             tool_use_id,
             tool_name,
@@ -135,7 +138,7 @@ impl PermissionRequest {
             network_isolated: false,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
-            options: Self::default_options(),
+            options,
         }
     }
 
@@ -152,6 +155,12 @@ impl PermissionRequest {
         input_preview: Option<String>,
     ) -> Self {
         let (description, danger_explanation) = split_reason(reason);
+        let scope = if input_preview.is_some() {
+            AllowScope::Input
+        } else {
+            AllowScope::Tool
+        };
+        let options = allow_options(&tool_name, scope);
 
         Self {
             tool_use_id,
@@ -165,7 +174,7 @@ impl PermissionRequest {
             network_isolated: false,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
-            options: Self::default_options(),
+            options,
         }
     }
 
@@ -178,7 +187,23 @@ impl PermissionRequest {
         command: String,
         suggested_prefix: Option<String>,
     ) -> Self {
-        let options = Self::bash_options(suggested_prefix.as_deref());
+        let mut options = allow_options(&tool_name, AllowScope::Command);
+        if let Some(prefix) = suggested_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
+        {
+            // Insert before the deny option (last item).
+            if let Some(deny) = options.pop() {
+                options.push(PermissionOption {
+                    label: format!(
+                        "Always allow {tool_name} commands whose first word is \"{prefix}\" (rule saved in settings)"
+                    ),
+                    key: 'P',
+                });
+                options.push(deny);
+            }
+        }
         let kind = PermissionDialogKind::Bash {
             command: command.clone(),
             suggested_prefix,
@@ -206,6 +231,7 @@ impl PermissionRequest {
         reason: String,
         command: String,
     ) -> Self {
+        let options = allow_options(&tool_name, AllowScope::Command);
         Self {
             tool_use_id,
             tool_name,
@@ -218,11 +244,11 @@ impl PermissionRequest {
             network_isolated: false,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
-            options: Self::default_options(),
+            options,
         }
     }
 
-    /// Build a FileRead-specific dialog (4 options: once / session / persistent / deny).
+    /// Build a FileRead-specific dialog whose allowance options scope to the path.
     pub fn file_read(tool_use_id: String, tool_name: String, reason: String, path: String) -> Self {
         let (description, danger_explanation) = if let Some(nl) = reason.find('\n') {
             (reason[..nl].to_string(), reason[nl + 1..].to_string())
@@ -232,6 +258,7 @@ impl PermissionRequest {
 
         let preview = path.clone();
         let kind = PermissionDialogKind::FileRead { path };
+        let options = allow_options(&tool_name, AllowScope::Path);
 
         Self {
             tool_use_id,
@@ -245,11 +272,11 @@ impl PermissionRequest {
             network_isolated: false,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
-            options: Self::file_read_options(),
+            options,
         }
     }
 
-    /// Build a FileWrite-specific dialog (4 options: once / session / project / deny).
+    /// Build a FileWrite-specific dialog whose allowance options scope to the path.
     pub fn file_write(
         tool_use_id: String,
         tool_name: String,
@@ -264,6 +291,7 @@ impl PermissionRequest {
 
         let preview = path.clone();
         let kind = PermissionDialogKind::FileWrite { path };
+        let options = allow_options(&tool_name, AllowScope::Path);
 
         Self {
             tool_use_id,
@@ -277,107 +305,87 @@ impl PermissionRequest {
             network_isolated: false,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
-            options: Self::file_write_options(),
+            options,
         }
     }
+}
 
-    // ------------------------------------------------------------------
-    // Option sets
-    // ------------------------------------------------------------------
+/// Scope of the rule added by the session (`Y`) and persistent (`p`) options.
+/// Mirrors what the CLI handler writes: the whole tool when the request has no
+/// path-like input, otherwise the exact input for `Y` and `<input>*` for `p`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowScope {
+    Tool,
+    Path,
+    Command,
+    Input,
+}
 
-    /// The five canonical options (matches TS interactive permission dialog).
-    pub fn default_options() -> Vec<PermissionOption> {
-        vec![
-            PermissionOption {
-                label: "Yes, allow once".to_string(),
-                key: 'y',
-            },
-            PermissionOption {
-                label: "Yes, allow this session".to_string(),
-                key: 'Y',
-            },
-            PermissionOption {
-                label: "Yes, always allow (persistent)".to_string(),
-                key: 'p',
-            },
-            PermissionOption {
-                label: ACCEPT_ALL_GENERIC_LABEL.to_string(),
-                key: ACCEPT_ALL_KEY,
-            },
-            PermissionOption {
-                label: "No, deny".to_string(),
-                key: 'n',
-            },
-        ]
-    }
+fn allow_once_label(tool_name: &str) -> String {
+    format!("Allow once: this {tool_name} request only (no rule added)")
+}
 
-    /// Bash options: 4 standard + optional 5th prefix-based rule.
-    pub fn bash_options(suggested_prefix: Option<&str>) -> Vec<PermissionOption> {
-        let mut opts = Self::default_options();
-        if let Some(prefix) = suggested_prefix {
-            // Insert before the deny option (last item).
-            if let Some(deny) = opts.pop() {
-                opts.push(PermissionOption {
-                    label: format!("Allow commands matching {}*", prefix),
-                    key: 'P',
-                });
-                opts.push(deny);
-            }
+fn deny_label() -> String {
+    "Deny this request only (no rule added)".to_string()
+}
+
+fn session_allow_label(tool_name: &str, scope: AllowScope) -> String {
+    match scope {
+        AllowScope::Tool => format!("Allow all {tool_name} requests until exit (memory-only rule)"),
+        AllowScope::Path => {
+            format!("Allow {tool_name} on this exact path until exit (memory-only rule)")
         }
-        opts
+        AllowScope::Command => {
+            format!("Allow this exact {tool_name} command until exit (memory-only rule)")
+        }
+        AllowScope::Input => {
+            format!("Allow {tool_name} only for this exact input until exit (memory-only rule)")
+        }
     }
+}
 
-    /// FileRead options (5): once / session / persistent / accept-all / deny.
-    pub fn file_read_options() -> Vec<PermissionOption> {
-        vec![
-            PermissionOption {
-                label: "Yes, allow once".to_string(),
-                key: 'y',
-            },
-            PermissionOption {
-                label: "Yes, allow this session".to_string(),
-                key: 'Y',
-            },
-            PermissionOption {
-                label: "Yes, always allow (persistent)".to_string(),
-                key: 'p',
-            },
-            PermissionOption {
-                label: ACCEPT_ALL_GENERIC_LABEL.to_string(),
-                key: ACCEPT_ALL_KEY,
-            },
-            PermissionOption {
-                label: "No, deny".to_string(),
-                key: 'n',
-            },
-        ]
+fn persistent_allow_label(tool_name: &str, scope: AllowScope) -> String {
+    match scope {
+        AllowScope::Tool => {
+            format!("Always allow all {tool_name} requests (rule saved in settings)")
+        }
+        AllowScope::Path => format!(
+            "Always allow {tool_name} on paths starting with this path (rule saved in settings)"
+        ),
+        AllowScope::Command => format!(
+            "Always allow {tool_name} commands starting with this full command (rule saved in settings)"
+        ),
+        AllowScope::Input => format!(
+            "Always allow {tool_name} for inputs starting with this text (rule saved in settings)"
+        ),
     }
+}
 
-    /// FileWrite options (5): once / session / project / accept-all / deny.
-    pub fn file_write_options() -> Vec<PermissionOption> {
-        vec![
-            PermissionOption {
-                label: "Yes, allow once".to_string(),
-                key: 'y',
-            },
-            PermissionOption {
-                label: "Yes, allow this session".to_string(),
-                key: 'Y',
-            },
-            PermissionOption {
-                label: "Yes, always allow for this project".to_string(),
-                key: 'p',
-            },
-            PermissionOption {
-                label: ACCEPT_ALL_GENERIC_LABEL.to_string(),
-                key: ACCEPT_ALL_KEY,
-            },
-            PermissionOption {
-                label: "No, deny".to_string(),
-                key: 'n',
-            },
-        ]
-    }
+/// The allowance choices shared by every dialog kind. Each label states WHAT
+/// is allowed, its SCOPE, and its LENGTH (once / until exit / rule in settings).
+fn allow_options(tool_name: &str, scope: AllowScope) -> Vec<PermissionOption> {
+    vec![
+        PermissionOption {
+            label: allow_once_label(tool_name),
+            key: 'y',
+        },
+        PermissionOption {
+            label: session_allow_label(tool_name, scope),
+            key: 'Y',
+        },
+        PermissionOption {
+            label: persistent_allow_label(tool_name, scope),
+            key: 'p',
+        },
+        PermissionOption {
+            label: ACCEPT_ALL_GENERIC_LABEL.to_string(),
+            key: ACCEPT_ALL_KEY,
+        },
+        PermissionOption {
+            label: deny_label(),
+            key: 'n',
+        },
+    ]
 }
 
 /// Key of the session-ceiling option. The CLI matches on this to raise the
@@ -385,11 +393,16 @@ impl PermissionRequest {
 pub const ACCEPT_ALL_KEY: char = 'a';
 
 /// Label used until [`PermissionRequest::with_accept_all_tier`] names the tier.
-const ACCEPT_ALL_GENERIC_LABEL: &str = "Auto-approve this risk level and lower this session";
+const ACCEPT_ALL_GENERIC_LABEL: &str =
+    "Auto-approve all requests up to this risk tier until exit (not saved in settings)";
 
-/// Label for the accept-all option once the request's tier is known.
+/// Label for the accept-all option once the request's tier is known. `[a]`
+/// covers every tool and path graded at or below the tier, for this run only.
 pub fn accept_all_label(tier: RiskTier) -> String {
-    format!("Auto-approve {} risk and lower this session", tier.label())
+    format!(
+        "Auto-approve all requests ≤ {} risk until exit (not saved in settings)",
+        tier.label()
+    )
 }
 
 fn split_reason(reason: String) -> (String, String) {
@@ -620,17 +633,20 @@ fn action_note_for(pr: &PermissionRequest) -> Option<ActionNote> {
 ///   │  This will execute a shell command.             │
 ///   │  This may modify system-wide security policy.   │
 ///   │                                                │
-///   │  \[1] Yes, allow once                           │
-///   │  \[2] Yes, allow this session                   │
-///   │▶ \[3] Yes, always allow (persistent)            │
-///   │  \[4] No, deny                                  │
+///   │  \[1] Allow once: this Bash request only …      │
+///   │  \[2] Allow this exact Bash command until exit  │
+///   │▶ \[3] Always allow Bash commands starting with… │
+///   │  \[4] Auto-approve all requests ≤ tier risk …   │
+///   │  \[5] Deny this request only (no rule added)    │
 ///   └────────────────────────────────────────────────┘
 ///
-/// For `Bash` with a `suggested_prefix`, a 5th option is shown:
-///   │  \[5] Allow commands matching git*              │
+/// For `Bash` with a `suggested_prefix`, an extra option is shown:
+///   │  Always allow Bash commands whose first word is "git" …
 ///
-/// For `FileRead`, 4 options (once / session / persistent / deny).
-/// For `FileWrite`, 4 options (once / session / project / deny).
+/// Every dialog kind uses the same allowance options, with the `Y`/`p`
+/// labels naming the scope the request actually has (path, command, input,
+/// or whole tool). "Saved" always refers to a permission rule in settings,
+/// never to the file being edited. Long labels wrap under the label text.
 pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area: Rect) {
     // Scale dialog width with the terminal: minimum 40 cols for narrow screens,
     // maximum 80 cols on wide ones, otherwise leave a 4-col margin on each side.
@@ -644,6 +660,16 @@ pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area:
         .min(area.width.saturating_sub(4));
     let text_width = (dialog_width as usize).saturating_sub(4); // 2 border + 2 padding
     let action_note = action_note_for(pr);
+
+    // Option labels state WHAT, SCOPE, and LENGTH, so they can be longer than
+    // one row on narrow screens. Wrap them once here so the height calculation
+    // and the render loop agree on the row count.
+    let option_label_width = text_width.saturating_sub(6).max(1); // 2 gutter + `[k] `
+    let wrapped_option_labels: Vec<Vec<String>> = pr
+        .options
+        .iter()
+        .map(|opt| word_wrap(&opt.label, option_label_width))
+        .collect();
 
     // Build a command block for Bash / PowerShell dialogs to prominently display the command.
     // The chevron-prefix is only painted on the FIRST wrapped line; continuation
@@ -732,8 +758,12 @@ pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area:
     // Reserve the option rows FIRST: they are the actionable part of the
     // dialog, so when content overflows the available height, descriptive
     // text must be the part that scrolls away — never the choices themselves.
+    let options_rows: u16 = wrapped_option_labels
+        .iter()
+        .map(|lines| lines.len().max(1) as u16)
+        .sum();
     let options_block_height: u16 = 1 // blank before options
-        + pr.options.len() as u16
+        + options_rows
         + 1; // trailing blank
 
     let content_lines: u16 = 2 // "  Tool: <name>"  +  blank
@@ -744,7 +774,10 @@ pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area:
         + if action_note.is_some() { 2 } else { 0 }
         + options_block_height;
 
-    let max_dialog_height = area.height.saturating_sub(4);
+    // On a small terminal, let the dialog use the full height instead of a
+    // 4-row margin: the allowance labels can wrap to several rows, and every
+    // option must stay visible when the descriptive text overflows.
+    let max_dialog_height = area.height.max(1);
     let dialog_height = (content_lines + 2).min(max_dialog_height); // +2 for top/bottom border
 
     let dialog_area = centered_rect(dialog_width, dialog_height, area);
@@ -822,7 +855,7 @@ pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area:
     lines.push(Line::from(""));
     for (i, opt) in pr.options.iter().enumerate() {
         let is_selected = i == pr.selected_option;
-        let prefix = if is_selected { "  \u{25BA} " } else { "    " };
+        let prefix = if is_selected { "\u{25BA} " } else { "  " };
         let key_style = if is_selected {
             Style::default()
                 .fg(Color::Green)
@@ -835,12 +868,20 @@ pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area:
         } else {
             Style::default()
         };
+        let wrapped = &wrapped_option_labels[i];
+        let first = wrapped.first().map(String::as_str).unwrap_or("");
         lines.push(Line::from(vec![
             Span::raw(prefix),
             Span::styled(format!("[{}]", opt.key), key_style),
             Span::raw(" "),
-            Span::styled(opt.label.clone(), label_style),
+            Span::styled(first.to_string(), label_style),
         ]));
+        for cont in wrapped.iter().skip(1) {
+            lines.push(Line::from(vec![
+                Span::raw("      "),
+                Span::styled(cont.clone(), label_style),
+            ]));
+        }
     }
 
     let (border_color, title_text) = match &pr.kind {
@@ -1732,14 +1773,15 @@ mod tests {
         let pr = bash_request("ls -la").with_accept_all_tier(RiskTier::ReadOnly);
         assert_eq!(
             accept_all_option(&pr).map(|o| o.label.as_str()),
-            Some("Auto-approve read-only risk and lower this session")
+            Some("Auto-approve all requests ≤ read-only risk until exit (not saved in settings)")
         );
         let text = rendered_text(&pr);
         assert!(
             !text.contains("Accept all for rest of session"),
             "got: {text}"
         );
-        assert!(text.contains("read-only risk and lower"), "got: {text}");
+        assert!(text.contains("Auto-approve all requests"), "got: {text}");
+        assert!(text.contains("read-only risk until exit"), "got: {text}");
     }
 
     #[test]
@@ -1764,6 +1806,85 @@ mod tests {
             key(KeyCode::Char(ACCEPT_ALL_KEY))
         ));
         assert_eq!(pr.selected_option, 0);
+    }
+
+    #[test]
+    fn allowance_labels_name_what_scope_and_length() {
+        let write = PermissionRequest::file_write(
+            "i".into(),
+            "Edit".into(),
+            "w".into(),
+            "/tmp/out.txt".into(),
+        );
+        let option = |pr: &PermissionRequest, key: char| {
+            pr.options
+                .iter()
+                .find(|o| o.key == key)
+                .map(|o| o.label.clone())
+                .unwrap_or_default()
+        };
+        let once = option(&write, 'y');
+        assert!(
+            once.contains("Edit")
+                && once.contains("request only")
+                && once.contains("no rule added"),
+            "{once}"
+        );
+        let session = option(&write, 'Y');
+        assert!(
+            session.contains("exact path")
+                && session.contains("until exit")
+                && session.contains("memory-only rule"),
+            "{session}"
+        );
+        let persistent = option(&write, 'p');
+        assert!(
+            persistent.contains("paths starting with this path")
+                && persistent.contains("rule saved in settings"),
+            "{persistent}"
+        );
+        let deny = option(&write, 'n');
+        assert!(
+            deny.contains("Deny")
+                && deny.contains("request only")
+                && deny.contains("no rule added"),
+            "{deny}"
+        );
+
+        let bash = PermissionRequest::bash(
+            "i".into(),
+            "Bash".into(),
+            "r".into(),
+            "git status".into(),
+            Some("git ".into()),
+        );
+        let bash_session = option(&bash, 'Y');
+        assert!(
+            bash_session.contains("exact Bash command")
+                && bash_session.contains("memory-only rule"),
+            "{bash_session}"
+        );
+        let bash_persistent = option(&bash, 'p');
+        assert!(
+            bash_persistent.contains("starting with this full command")
+                && bash_persistent.contains("rule saved in settings"),
+            "{bash_persistent}"
+        );
+        let bash_prefix = option(&bash, 'P');
+        assert!(
+            bash_prefix.contains("first word is \"git\"")
+                && bash_prefix.contains("rule saved in settings"),
+            "{bash_prefix}"
+        );
+        let bash = bash.with_accept_all_tier(RiskTier::Moderate);
+        let accept_all = option(&bash, ACCEPT_ALL_KEY);
+        assert!(
+            accept_all.contains("all requests")
+                && accept_all.contains("moderate risk")
+                && accept_all.contains("until exit")
+                && accept_all.contains("not saved in settings"),
+            "{accept_all}"
+        );
     }
 
     #[test]
@@ -1986,15 +2107,15 @@ mod tests {
             Some("git ".to_string()),
         );
         assert_eq!(pr.options.len(), 6);
-        // 5th option (index 4, before deny) carries the prefix label
+        // 5th option (index 4, before deny) names the first-word scope
         assert!(
-            pr.options[4].label.contains("git "),
-            "Expected prefix in label: {:?}",
+            pr.options[4].label.contains("first word is \"git\""),
+            "Expected first-word scope in label: {:?}",
             pr.options[4].label
         );
         assert!(
-            pr.options[4].label.ends_with('*'),
-            "Expected * suffix: {:?}",
+            pr.options[4].label.ends_with("(rule saved in settings)"),
+            "Expected saved scope in label: {:?}",
             pr.options[4].label
         );
         // Deny is still the last option

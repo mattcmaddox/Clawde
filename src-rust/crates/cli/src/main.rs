@@ -7055,6 +7055,8 @@ async fn run_interactive(
                             let tool_use_id = pr.tool_use_id.clone();
                             let selected_option = pr.selected_option;
                             let selected_key = pr.options.get(selected_option).map(|o| o.key);
+                            let selected_label =
+                                pr.options.get(selected_option).map(|o| o.label.clone());
                             let should_record_bash_prefix = selected_key == Some('P');
                             let selected_path = pending_permissions
                                 .lock()
@@ -7097,6 +7099,9 @@ async fn run_interactive(
                                         let _ = settings.save_sync();
                                     }
                                 }
+                                if let Some(label) = selected_label.as_deref() {
+                                    app.status_message = Some(label.to_string());
+                                }
                             }
 
                             if let Some(mut pending) =
@@ -7125,7 +7130,7 @@ async fn run_interactive(
                                                 let ceiling = manager.accept_all_up_to(tier);
                                                 app.session_risk_ceiling = Some(ceiling);
                                                 app.status_message = Some(format!(
-                                                    "Auto-approving {} risk and lower for the rest of this session",
+                                                    "Auto-approving all requests ≤ {} risk until exit (not saved in settings)",
                                                     ceiling.label()
                                                 ));
                                             }
@@ -7139,6 +7144,9 @@ async fn run_interactive(
                                                     manager.add_session_allow(
                                                         &pending.request.tool_name,
                                                     );
+                                                }
+                                                if let Some(label) = selected_label.as_deref() {
+                                                    app.status_message = Some(label.to_string());
                                                 }
                                             }
                                             Some('p') => {
@@ -7157,6 +7165,9 @@ async fn run_interactive(
                                                         &pending.request.tool_name,
                                                         &mut settings,
                                                     );
+                                                }
+                                                if let Some(label) = selected_label.as_deref() {
+                                                    app.status_message = Some(label.to_string());
                                                 }
                                             }
                                             _ => {}

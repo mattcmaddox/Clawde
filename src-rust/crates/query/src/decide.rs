@@ -441,7 +441,11 @@ pub enum Approval {
 /// - `BypassPermissions`: everything is allowed.
 /// - `AcceptEdits`: read-only operations and workspace writes are allowed;
 ///   execution and dangerous operations ask; forbidden operations are denied.
-/// - `Default`: read-only operations are allowed; writes and execution ask.
+/// - `Default`: routine low-risk work — reads and workspace writes alike — is
+///   allowed; execution and dangerous operations ask. The core permission
+///   manager adds the path and risk-tier bounds (outside-workspace paths,
+///   protected-path writes, destructive shell commands, and stateful side
+///   effects still prompt).
 /// - `Plan`: read-only operations are allowed; all side effects are denied by
 ///   the runtime plan policy.
 ///
@@ -463,10 +467,10 @@ pub fn decide_tool_approval(level: PermissionLevel, mode: PermissionMode) -> App
             PermissionLevel::Forbidden => Approval::Denied,
         },
         PermissionMode::Default => match level {
-            PermissionLevel::None | PermissionLevel::ReadOnly => Approval::Allowed,
-            PermissionLevel::Write | PermissionLevel::Execute | PermissionLevel::Dangerous => {
-                Approval::Ask
+            PermissionLevel::None | PermissionLevel::ReadOnly | PermissionLevel::Write => {
+                Approval::Allowed
             }
+            PermissionLevel::Execute | PermissionLevel::Dangerous => Approval::Ask,
             PermissionLevel::Forbidden => Approval::Denied,
         },
         PermissionMode::Plan => match level {
@@ -1067,13 +1071,14 @@ mod tests {
     }
 
     #[test]
-    fn approval_default_allows_reads_and_plan_denies_side_effects() {
-        assert_eq!(
-            decide_tool_approval(Pl::ReadOnly, Pm::Default),
-            Approval::Allowed
-        );
-        for level in [Pl::Write, Pl::Execute, Pl::Dangerous] {
+    fn approval_default_allows_reads_and_writes_and_plan_denies_side_effects() {
+        for level in [Pl::ReadOnly, Pl::Write] {
+            assert_eq!(decide_tool_approval(level, Pm::Default), Approval::Allowed);
+        }
+        for level in [Pl::Execute, Pl::Dangerous] {
             assert_eq!(decide_tool_approval(level, Pm::Default), Approval::Ask);
+        }
+        for level in [Pl::Write, Pl::Execute, Pl::Dangerous] {
             assert_eq!(decide_tool_approval(level, Pm::Plan), Approval::Denied);
         }
         assert_eq!(

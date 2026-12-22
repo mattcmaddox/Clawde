@@ -444,23 +444,40 @@ tool calls are approved.
 
 ### `default`
 
-Read-only operations (file reads, searches, glob, and read-only network tools)
-are permitted automatically. Writes, execution, and stateful coordination
-operations prompt the user in the TUI, or are denied in headless mode.
+Routine low-risk work runs automatically: read-only tools (file reads,
+searches, glob, and read-only network tools), workspace file edits (create,
+edit, batch edit, patch, notebook edit, including overwriting an existing
+file), safe and low-risk shell commands (`ls`, `cargo build`, `git commit`,
+…), direct test/lint commands, and session-local bookkeeping (`TodoWrite`,
+task tracking). The user is prompted in the TUI (or the call is denied in
+headless mode) only for requests above low risk: destructive or privileged
+commands (`rm`, `cp`, `kill`, `chmod`, `apt`, `sudo`, `curl`, piped shells),
+unknown commands, reads or writes outside the workspace roots, writes to
+protected paths, and stateful tools with side effects. Protected paths follow
+the convention shared by mainstream coding agents: repository metadata
+(`.git`), agent and tool configuration (`.claude`, `.clawde`, `.codex`,
+`.agents`, `.vscode`, `.idea`, `.husky`, `.cargo`, `.devcontainer`, `.yarn`,
+`.mvn`, `.config/git`), and credential or shell configuration locations
+(`.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`, `.gitconfig`, `.bashrc`,
+`.zshrc`, `.netrc`, and similar files). Keeping prompts rare is deliberate —
+a dialog on every edit or `ls` trains the user to approve without reading it.
 
 ### `acceptEdits`
 
-File-edit operations are automatically accepted without prompting. Execution
-and stateful coordination still follow their normal approval policy. This is
-useful for trusted edit-heavy workflows without making arbitrary execution
-implicit.
+File-edit operations inside the workspace are automatically accepted without
+prompting, in addition to the low-risk auto-approvals in `default` mode
+(safe/low-risk shell commands, direct test/lint commands, and session-local
+bookkeeping). Edits to protected paths still prompt, and paths outside the
+workspace roots still prompt. Risky execution and stateful coordination still
+follow their normal approval policy. This is useful for trusted edit-heavy
+workflows without making arbitrary execution implicit.
 
 ### `bypassPermissions`
 
-Ordinary approval prompts are skipped. Explicit deny rules, forbidden
-capabilities, and network-isolation boundaries still block calls. This mode
-cannot be used when running as root or via `sudo` on Unix systems (Clawde
-blocks it).
+Ordinary approval prompts are skipped. Writes to protected paths, explicit
+deny rules, forbidden capabilities, and network-isolation boundaries still
+block calls. This mode cannot be used when running as root or via `sudo` on
+Unix systems (Clawde blocks it).
 
 Use with caution: the model can read and modify any file reachable from the
 current working directory without any user confirmation.

@@ -116,20 +116,31 @@ pub async fn forward_pending(
         .raw_input(Some(permission_raw_input(&request)));
     let tool_call = acp::ToolCallUpdate::new(acp::ToolCallId::new(tool_use_id.as_str()), fields);
 
+    let allow_always_label = if request.path.is_some() {
+        format!(
+            "Always allow {} on paths starting with this path (rule saved in settings)",
+            request.tool_name
+        )
+    } else {
+        format!(
+            "Always allow all {} requests (rule saved in settings)",
+            request.tool_name
+        )
+    };
     let options = vec![
         acp::PermissionOption::new(
             acp::PermissionOptionId::new("allow_once"),
-            "Allow once",
+            "Allow once: this request only (no rule added)",
             acp::PermissionOptionKind::AllowOnce,
         ),
         acp::PermissionOption::new(
             acp::PermissionOptionId::new("allow_always"),
-            "Allow always",
+            allow_always_label,
             acp::PermissionOptionKind::AllowAlways,
         ),
         acp::PermissionOption::new(
             acp::PermissionOptionId::new("reject_once"),
-            "Reject",
+            "Deny this request only (no rule added)",
             acp::PermissionOptionKind::RejectOnce,
         ),
     ];

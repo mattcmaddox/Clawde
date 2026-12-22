@@ -103,11 +103,28 @@ impl Tool for BatchEditTool {
             );
         }
 
-        // Permission check (one check covers the whole batch).
+        // Permission check (one check covers the whole batch). Pass the first
+        // protected target when there is one so the guard triggers; otherwise
+        // pass a workspace target so routine edits follow the Default lane.
+        let resolved: Vec<std::path::PathBuf> = params
+            .edits
+            .iter()
+            .map(|edit| ctx.resolve_path(&edit.file_path))
+            .collect();
+        let permission_path = resolved
+            .iter()
+            .find(|path| {
+                clawde_core::action_risk::is_protected_path(path.to_string_lossy().as_ref())
+            })
+            .unwrap_or(&resolved[0])
+            .clone();
         let description = params.description.as_deref().unwrap_or("batch file edits");
-        if let Err(e) =
-            ctx.check_permission_for_tool(self, &format!("BatchEdit: {}", description), false)
-        {
+        if let Err(e) = ctx.check_permission_for_tool_path(
+            self,
+            &format!("BatchEdit: {}", description),
+            permission_path,
+            false,
+        ) {
             return ToolResult::error_with_code(ToolErrorCode::PermissionDenied, e.to_string());
         }
 

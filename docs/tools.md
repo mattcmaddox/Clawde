@@ -66,10 +66,10 @@ The active permission mode controls how `checkPermissions()` behaves:
 
 | Mode | Behavior |
 |------|----------|
-| `default` | Read-only tools, including read-only network tools, run without prompting; writes, execution, and stateful coordination ask |
+| `default` | Routine low-risk work runs without prompting: read-only tools (including read-only network tools), workspace file edits (create, edit, batch edit, patch, notebook edit, including overwriting an existing file), safe/low-risk shell commands, direct test/lint commands, and session bookkeeping (`TodoWrite`, task tracking). Prompts only above low risk: destructive or privileged commands (`rm`, `cp`, `kill`, `chmod`, `apt`, `sudo`, `curl`, piped shells), unknown commands, paths outside the workspace roots, writes to protected paths, and stateful side effects |
 | `plan` | Read-only non-stateful tools run freely; writes, execution, and stateful coordination are denied |
-| `acceptEdits` | File edits are auto-approved; execution and stateful coordination still require approval |
-| `bypassPermissions` | Skips ordinary prompts, but explicit deny rules, forbidden capabilities, and network isolation remain hard boundaries |
+| `acceptEdits` | Workspace file edits and low-risk routine work are auto-approved; paths outside the workspace roots and protected paths still prompt; risky execution and stateful side effects still require approval |
+| `bypassPermissions` | Skips ordinary prompts, but writes to protected paths, explicit deny rules, forbidden capabilities, and network isolation remain hard boundaries |
 
 There is no separate `Network` permission level. Network reachability is a
 capability flag, so a read-only network tool is allowed in default mode while
@@ -77,20 +77,22 @@ arbitrary execution remains an execute-level operation.
 
 ### Interactive vs. Auto Mode
 
-**Interactive mode** (default REPL): Clawde presents a confirmation prompt for any tool that lacks a pre-existing approval rule. The dialog grades the request on a shared risk scale (`read-only < low < moderate < high < critical`; shell commands come from the bash/PowerShell classifiers, other tools from their permission level and capabilities) and offers:
+**Interactive mode** (default REPL): Clawde presents a confirmation prompt only for a request the active mode does not auto-approve — in `default` mode that means requests graded above low risk (destructive or privileged shell commands including `rm` and `cp`, unknown commands, paths outside the workspace roots, protected-path edits, and stateful side effects). The dialog grades the request on a shared risk scale (`read-only < low < moderate < high < critical`; shell commands come from the bash/PowerShell classifiers, other tools from their permission level and capabilities) and offers:
 
 | Key | Option | Effect |
 |-----|--------|--------|
-| `y` | Allow once | This request only |
-| `Y` | Allow this session | Session allow rule for the tool (and path, when there is one) |
-| `p` | Always allow | Persistent allow rule saved to settings |
-| `a` | Auto-approve *tier* risk and lower this session | Raises a session ceiling: later requests graded at or below this one's tier run without asking; anything above still prompts. The ceiling only rises, never reaches `critical`, and is shown in the footer as `auto≤tier`. Not offered on `critical` requests. Reads outside the workspace roots grade `moderate` regardless of tool, so a `read-only` ceiling never covers them. Press Shift+Tab once to clear the ceiling (the mode cycles on the next press). |
-| `P` | Allow commands matching *prefix* (Bash only) | Prefix allowlist, persisted |
-| `n` | Deny | Refuse this request |
+| `y` | Allow once: this request only (no rule added) | Runs this one request; adds no permission rule. |
+| `Y` | Allow … until exit (memory-only rule) | Adds an in-memory permission rule for the rest of this run; it is not written to settings or project files, and it is lost on exit and on resume. Scope depends on the dialog: file dialogs allow that tool on the exact path, Bash/PowerShell allow that exact command, a generic dialog with an input allows the tool on that input, and a generic dialog without one allows the whole tool. |
+| `p` | Always allow … (rule saved in settings) | Saves a permission rule to the user-level `~/.clawde/settings.json`; survives restarts and resume. Same scope as `Y`, widened by a trailing `*` when there is a path, command, or input (so it matches paths/commands/inputs starting with that text); a generic dialog with no input allows the whole tool. |
+| `a` | Auto-approve all requests ≤ *tier* risk until exit (not saved in settings) | Raises a session ceiling covering every tool and path: later requests graded at or below this one's tier run without asking; anything above still prompts. It lives in memory only, so it is lost on exit. The ceiling only rises, never reaches `critical`, and is shown in the footer as `auto≤tier`. Not offered on `critical` requests. Paths outside the workspace roots grade `moderate` regardless of tool, so a `read-only` ceiling never covers them. Press Shift+Tab once to clear the ceiling (the mode cycles on the next press). |
+| `P` | Always allow commands whose first word is *word* (Bash only, rule saved in settings) | Saves the first word to `allowedBashPrefixes` in settings; every later Bash command whose first word matches runs without a prompt, across restarts. |
+| `n` | Deny this request only (no rule added) | Refuses this request; adds no permission rule. |
 
-The ceiling turns prompts into approvals only: deny rules, `plan` mode, forbidden capabilities, and network isolation are evaluated first and are unaffected. To skip all ordinary prompts, switch modes explicitly (`Shift+Tab` or `bypassPermissions`).
+"Saved" in these options always means the permission rule is written to `~/.clawde/settings.json`. It never means the file being edited, and it never writes to the project's files. The ceiling turns prompts into approvals only: deny rules, `plan` mode, forbidden capabilities, and network isolation are evaluated first and are unaffected. To skip all ordinary prompts, switch modes explicitly (`Shift+Tab` or `bypassPermissions`).
 
-**Bypass mode** (`--dangerously-skip-permissions` or `bypassPermissions`): No ordinary prompts are shown. Explicit deny rules, forbidden capabilities, and Ollama network isolation still apply. Use only in trusted, sandboxed environments.
+**Bypass mode** (`--dangerously-skip-permissions` or `bypassPermissions`): No ordinary prompts are shown. Writes to protected paths, explicit deny rules, forbidden capabilities, and Ollama network isolation still apply. Use only in trusted, sandboxed environments.
+
+**Protected paths** follow the convention shared by mainstream coding agents: repository metadata (`.git`), agent and tool configuration (`.claude`, `.clawde`, `.codex`, `.agents`, `.vscode`, `.idea`, `.husky`, `.cargo`, `.devcontainer`, `.yarn`, `.mvn`, `.config/git`), and credential or shell configuration locations (`.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`, `.gitconfig`, `.bashrc`, `.zshrc`, `.netrc`, and similar files). In `default` and `acceptEdits` these prompt; in `plan` and `bypassPermissions` they are refused. The guard runs before allow rules, so a saved allow rule cannot pre-approve a protected path. Ordinary workspace files are routine edit targets, including overwriting an existing file; use version control or `/undo` to review and revert changes. Shell commands that touch protected or system paths (`cp` into `.git` or `/etc`, `rm` of protected paths, `mv` touching protected paths) are graded `critical`.
 
 ### Permission Rules
 

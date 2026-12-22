@@ -324,28 +324,29 @@ impl SlashCommand for DoctorCommand {
         let denied_count = ctx.config.disallowed_tools.len();
         // What actually prompts in Default mode. Counting every tool absent
         // from the allow/deny lists reported "Require confirmation: 51" for all
-        // 51 built-ins, contradicting the mode line printed above it
-        // (`default (confirm destructive actions)`) and everything the
-        // permission manager does — read-only, non-stateful tools run
-        // unprompted. A count nobody can act on trains the reader to ignore
-        // the line.
+        // 51 built-ins, contradicting the mode line printed above it and
+        // everything the permission manager does — read-only tools run
+        // unprompted, and Default also auto-approves routine low-risk work
+        // (workspace edits, safe/low-risk shell commands, direct test/lint
+        // commands, session bookkeeping). A count nobody can act on trains
+        // the reader to ignore the line, so report the static read-only
+        // subset and describe the prompt policy instead.
         let auto_approved_count = all_tools
             .iter()
             .filter(|t| t.permission_level().is_read_only() && !t.stateful())
             .count();
-        let confirm_count = total_tools.saturating_sub(auto_approved_count);
         let mode_label = match ctx.config.permission_mode {
             clawde_core::PermissionMode::BypassPermissions => {
                 "bypass-permissions (no confirmation required)"
             }
             clawde_core::PermissionMode::AcceptEdits => "accept-edits (file edits auto-approved)",
             clawde_core::PermissionMode::Plan => "plan (read-only, no writes)",
-            clawde_core::PermissionMode::Default => "default (confirm destructive actions)",
+            clawde_core::PermissionMode::Default => "default (confirm risky actions)",
         };
         lines.push(format!("  • Mode: {mode_label}"));
         lines.push(format!("  • Total built-in tools: {total_tools}"));
         lines.push(format!(
-            "  • Run without prompting: {auto_approved_count} tool(s) (read-only, not stateful)"
+            "  • Read-only, non-stateful tools that run without prompting: {auto_approved_count}"
         ));
         if allowed_count > 0 {
             lines.push(format!(
@@ -362,7 +363,11 @@ impl SlashCommand for DoctorCommand {
             ));
         }
         if ctx.config.permission_mode == clawde_core::PermissionMode::Default {
-            lines.push(format!("  ⚠ Will prompt: {confirm_count} tool(s)"));
+            lines.push(
+                "  ⚠ Prompts only above low risk: destructive or privileged commands, unknown \
+                 commands, outside-workspace paths, and stateful side effects"
+                    .to_string(),
+            );
         }
         lines.push(String::new());
 

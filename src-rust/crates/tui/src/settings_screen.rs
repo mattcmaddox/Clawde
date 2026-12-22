@@ -1324,7 +1324,7 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
         make_entry(
             "permission_mode",
             "Permission mode",
-            "How tool calls are approved: default (prompt for writes/commands), acceptEdits (auto-approve), bypassPermissions (no prompts), plan (read-only).",
+            "How tool calls are approved: default (auto-approve low-risk work, prompt for risky actions), acceptEdits (also auto-approve all file edits), bypassPermissions (no prompts), plan (read-only).",
             SECTION_COMMON,
             "default".to_string(),
             SettingEffect::Immediate,

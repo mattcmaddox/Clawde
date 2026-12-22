@@ -12882,7 +12882,7 @@ impl App {
         use clawde_core::config::PermissionMode;
         if let Some(ceiling) = self.session_risk_ceiling.take() {
             self.status_message = Some(format!(
-                "Cleared auto-approval of {} risk and lower; every request asks again",
+                "Cleared auto-approval of {} risk and lower; default permissions apply",
                 ceiling.label()
             ));
             return;

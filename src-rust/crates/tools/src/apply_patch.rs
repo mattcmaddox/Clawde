@@ -544,14 +544,38 @@ impl Tool for ApplyPatchTool {
             }
         }
 
-        // Permission check.
+        // Permission check: pass a protected target when one is patched so the
+        // guard triggers; otherwise pass a workspace target so routine edits
+        // follow the Default lane.
         if !params.dry_run {
-            if let Err(e) = ctx.check_permission_for_tool(
-                self,
-                &format!("ApplyPatch to {} file(s)", file_patches.len()),
-                false,
-            ) {
-                return ToolResult::error(e.to_string());
+            let mut fallback_path: Option<std::path::PathBuf> = None;
+            let mut protected_path: Option<std::path::PathBuf> = None;
+            for fp in &file_patches {
+                let mut inspect = |target: &str| {
+                    let resolved = ctx.resolve_path(target);
+                    if clawde_core::action_risk::is_protected_path(
+                        resolved.to_string_lossy().as_ref(),
+                    ) {
+                        protected_path.get_or_insert(resolved);
+                    } else if fallback_path.is_none() {
+                        fallback_path = Some(resolved);
+                    }
+                };
+                inspect(&fp.path);
+                if let FilePatchKind::Move { to } = &fp.kind {
+                    inspect(to);
+                }
+            }
+            let permission_path = protected_path.or(fallback_path);
+            if let Some(path) = permission_path {
+                if let Err(e) = ctx.check_permission_for_tool_path(
+                    self,
+                    &format!("ApplyPatch to {} file(s)", file_patches.len()),
+                    path,
+                    false,
+                ) {
+                    return ToolResult::error(e.to_string());
+                }
             }
         }
 
