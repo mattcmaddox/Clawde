@@ -11,6 +11,7 @@ fn main() -> anyhow::Result<()> {
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut routing_events: Option<String> = None;
+    let mut vault_password_file: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -56,16 +57,57 @@ fn main() -> anyhow::Result<()> {
                         .clone(),
                 );
             }
+            "--vault-password-file" => {
+                i += 1;
+                vault_password_file = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--vault-password-file needs a value"))?
+                        .clone(),
+                );
+            }
+            arg if arg.starts_with("--vault-password-file=") => {
+                let value = &arg["--vault-password-file=".len()..];
+                if value.is_empty() {
+                    return Err(anyhow::anyhow!("--vault-password-file needs a value"));
+                }
+                vault_password_file = Some(value.to_string());
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: clawde-gateway [--port N] [--key K] [--allow-non-loopback] \
-                     [--tls-cert PATH] [--tls-key PATH] [--routing-events PATH]"
+                     [--tls-cert PATH] [--tls-key PATH] [--routing-events PATH] \
+                     [--vault-password-file PATH]"
                 );
                 return Ok(());
             }
             other => return Err(anyhow::anyhow!("unknown argument: {other}")),
         }
         i += 1;
+    }
+
+    // Headless vault unlock before settings/credentials/providers are loaded.
+    // Source precedence: env password, env password file, explicit flag.
+    let env_password_set = std::env::var("CLAWDE_VAULT_PASSWORD")
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    let env_file_set =
+        std::env::var_os("CLAWDE_VAULT_PASSWORD_FILE").is_some_and(|path| !path.is_empty());
+    if env_password_set || env_file_set {
+        let unlocked = clawde_core::vault::auto_unlock_from_env()
+            .map_err(|e| anyhow::anyhow!("failed to unlock credential vault: {e}"))?;
+        if unlocked {
+            clawde_core::vault::sync_unlocked_stores();
+        }
+    } else if let Some(path) = vault_password_file {
+        let unlocked =
+            clawde_core::vault::auto_unlock_from_password_file(std::path::Path::new(&path))
+                .map_err(|e| anyhow::anyhow!("failed to unlock credential vault: {e}"))?;
+        if !unlocked {
+            return Err(anyhow::anyhow!(
+                "failed to unlock credential vault: no vault found (check path/URL)"
+            ));
+        }
+        clawde_core::vault::sync_unlocked_stores();
     }
 
     let rt = tokio::runtime::Runtime::new()?;

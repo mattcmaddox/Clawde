@@ -73,6 +73,7 @@ pub const PROMPT_COMMANDS: &[PromptCommand] = &[
     PromptCommand { name: "keybindings", description: "Show keybinding configuration", category: "Workspace", tui_only: false },
     PromptCommand { name: "katban", description: "Control Katban: boards, projects, sites, status", category: "Commands", tui_only: false },
     PromptCommand { name: "keys", description: "Manage provider API keys and rotation", category: "Auth & Permissions", tui_only: false },
+    PromptCommand { name: "password", description: "Pull a remote credential vault, lock it, or show status", category: "Auth & Permissions", tui_only: false },
     PromptCommand { name: "links", description: "Open URLs from this session in your browser", category: "Review & History", tui_only: false },
     PromptCommand { name: "login", description: "Log in to Clawde", category: "Commands", tui_only: false },
     PromptCommand { name: "logout", description: "Log out of Clawde", category: "Commands", tui_only: false },

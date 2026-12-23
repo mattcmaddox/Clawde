@@ -49,6 +49,7 @@ dashmap = { workspace = true }
 icy_sixel = { workspace = true }
 image = { workspace = true }
 regex = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

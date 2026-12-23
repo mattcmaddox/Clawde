@@ -441,7 +441,8 @@ or moved into another owner is not tracked.
 ### Permission dialog semantics (do not regress)
 
 - Shell dialogs show `Risk: <tier>` graded per command by
-  `classify_bash_command` / `classify_ps_command`; non-shell tools show the
+  `classify_bash_command_in` (with the working directory when known) /
+  `classify_ps_command`; non-shell tools show the
   tool-level `Capability:` line. Never print the tool-level `network_capable`
   flag for a shell command — it is `true` for every command (issue #4).
 - `[a]` raises a session **risk ceiling** (`PermissionManager::accept_all_up_to`,
@@ -452,11 +453,15 @@ or moved into another owner is not tracked.
   not around it.
 - Text typed while a permission dialog is open must land in the prompt, not be
   dropped (`App::insert_unclaimed_prompt_text`).
-- `allowedBashPrefixes` in `~/.clawde/settings.json` silently approves every
-  command whose first word matches. Check it before concluding a permission
-  path is broken — a `cargo` prefix there is why `cargo --version` may run
-  unasked. Known open item: a session run was observed to rewrite that file
-  and drop the list (2026-09-18); the writer has not been identified.
+- `allowedBashPrefixes` in `~/.clawde/settings.json` approves commands whose
+  first word matches, except commands graded `critical` (irreversible
+  commands and shell writes to protected paths), which stay guarded by
+  `PermissionManager::evaluate_with_capabilities`. The allowlist is applied
+  after manager evaluation, so it cannot override deny rules or Plan mode.
+  Check it before concluding a permission path is broken — a `cargo` prefix
+  there is why `cargo --version` may run unasked. Known open item: a session
+  run was observed to rewrite that file and drop the list (2026-09-18); the
+  writer has not been identified.
 
 ## Issues & PR Comments
 

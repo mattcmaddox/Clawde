@@ -553,8 +553,9 @@ impl Tool for ApplyPatchTool {
             for fp in &file_patches {
                 let mut inspect = |target: &str| {
                     let resolved = ctx.resolve_path(target);
-                    if clawde_core::action_risk::is_protected_path(
+                    if clawde_core::action_risk::is_protected_path_resolved(
                         resolved.to_string_lossy().as_ref(),
+                        Some(&ctx.working_dir),
                     ) {
                         protected_path.get_or_insert(resolved);
                     } else if fallback_path.is_none() {

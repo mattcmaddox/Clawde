@@ -27,6 +27,8 @@ regexes = [
   '''gsk-existing-12345678''',
   '''gsk-env-1234567890''',
   '''fc-secret-key-123456789''',
+  '''sk-test-12345678''',
+  '''fc-vault-key-12345678''',
   '''AbC123dEf456GhIj789KLMnopQrstUvWxYz_ab''',
   # Documentation placeholders.
   '''YOUR_API_KEY''',

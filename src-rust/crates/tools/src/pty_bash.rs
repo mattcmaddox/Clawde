@@ -12,7 +12,7 @@
 
 use crate::{session_shell_state, PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
-use clawde_core::bash_classifier::{classify_bash_command, BashRiskLevel};
+use clawde_core::bash_classifier::{classify_bash_command_in, BashRiskLevel};
 use clawde_core::tasks::{global_registry, BackgroundTask};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -902,7 +902,9 @@ impl Tool for PtyBashTool {
         }
 
         // Security classifier — block Critical-risk commands unconditionally.
-        if classify_bash_command(&params.command) == BashRiskLevel::Critical {
+        if classify_bash_command_in(&params.command, Some(ctx.working_dir.as_path()))
+            == BashRiskLevel::Critical
+        {
             return ToolResult::error(format!(
                 "Command blocked: classified as Critical risk by the bash security classifier.\n\
                  Refusing to execute: {}",

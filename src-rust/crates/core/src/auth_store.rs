@@ -67,7 +67,7 @@ impl Drop for AuthFileLock {
 }
 
 /// A stored credential for a provider.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum StoredCredential {
     #[serde(rename = "api")]
@@ -127,6 +127,15 @@ pub struct AuthStore {
     /// process or session.
     #[serde(skip)]
     loaded_file_hash: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Plaintext `auth.json` shape written by [`AuthStore::save`]. It carries the
+/// shared credential set without vault origin metadata.
+#[derive(Serialize)]
+struct PlainAuthStore {
+    credentials: HashMap<String, StoredCredential>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    keys: HashMap<String, Vec<String>>,
 }
 
 /// A credential resolved from OpenCode's own store.
@@ -241,8 +250,9 @@ impl AuthStore {
             return false;
         };
 
-        let mut keys = Self::clean_free_keys(self.keys.remove(provider_id).unwrap_or_default());
+        let existing = self.keys.remove(provider_id).unwrap_or_default();
         let legacy = legacy.trim().to_string();
+        let mut keys = Self::clean_free_keys(existing);
         if legacy.len() >= 8 && !keys.contains(&legacy) {
             keys.insert(0, legacy);
         }
@@ -771,18 +781,23 @@ impl AuthStore {
     pub fn load() -> Self {
         let path = Self::path();
         if !path.exists() {
-            return Self::default();
+            let mut store = Self::default();
+            store.apply_vault_sources();
+            return store;
         }
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("failed to read auth store at {}: {}", path.display(), e);
-                return Self::from_fallback(format!("failed to read {}: {}", path.display(), e));
+                let mut store =
+                    Self::from_fallback(format!("failed to read {}: {}", path.display(), e));
+                store.apply_vault_sources();
+                return store;
             }
         };
         let observed_hash = Self::file_hash(&raw);
         match serde_json::from_str::<AuthStore>(&raw) {
-            Ok(store) => {
+            Ok(mut store) => {
                 *store
                     .loaded_file_hash
                     .lock()
@@ -790,6 +805,7 @@ impl AuthStore {
                 // Do not mutate or persist during load. Callers that construct
                 // the free provider invoke the explicit migration method before
                 // building the chain, so loading remains side-effect free.
+                store.apply_vault_sources();
                 store
             }
             Err(e) => {
@@ -804,6 +820,7 @@ impl AuthStore {
                         observed_hash,
                     ))),
                 };
+                store.apply_vault_sources();
                 let dropped = salvaged.dropped;
                 let summary = if dropped.is_empty() {
                     "no entries could be recovered".to_string()
@@ -827,6 +844,31 @@ impl AuthStore {
                 store
             }
         }
+    }
+
+    /// Merge every known credential source into one commutative set: this
+    /// `auth.json` view, local plaintext `vault.json`, the published
+    /// `vault.json` when present, and an unlocked pulled vault in memory. The
+    /// merge ignores origins, deduplicates keys, and folds single API keys
+    /// into key pools so every copy holds the same active entries.
+    fn apply_vault_sources(&mut self) {
+        let mut payload = crate::vault::VaultPayload {
+            credentials: std::mem::take(&mut self.credentials),
+            keys: std::mem::take(&mut self.keys),
+            origin: None,
+        };
+        if let Some(local) = crate::vault::local_vault_payload() {
+            crate::vault::merge_commutative(&mut payload, &local);
+        }
+        if let Some(published) = crate::vault::published_vault_payload() {
+            crate::vault::merge_commutative(&mut payload, &published);
+        }
+        if let Some(unlocked) = crate::vault::unlocked_payload() {
+            crate::vault::merge_commutative(&mut payload, &unlocked);
+        }
+        crate::vault::canonicalize_payload(&mut payload);
+        self.credentials = std::mem::take(&mut payload.credentials);
+        self.keys = std::mem::take(&mut payload.keys);
     }
 
     /// An empty store that marks itself as having failed to load from disk,
@@ -905,7 +947,47 @@ impl AuthStore {
     /// failed to load from disk — overwriting the real file would destroy
     /// keys that may still be recoverable from it.
     pub fn save(&self) {
+        self.persist_with_options(true, None);
+    }
+
+    /// Write the merged view to every existing store copy: `auth.json` when it
+    /// exists, plus any existing local and published `vault.json` copies.
+    /// Missing files are not created. Used after a `/password` pull and other
+    /// read-only refresh flows.
+    pub fn sync_existing_stores(&self) {
+        self.sync_existing_stores_with_origin(None);
+    }
+
+    /// Like [`Self::sync_existing_stores`], recording `origin` on rewritten
+    /// vault copies (used after a remote pull).
+    pub fn sync_existing_stores_with_origin(&self, origin: Option<&crate::vault::VaultOrigin>) {
+        self.persist_with_options(false, origin);
+    }
+
+    fn canonical_payload(&self) -> crate::vault::VaultPayload {
+        let mut payload = crate::vault::VaultPayload {
+            credentials: self.credentials.clone(),
+            keys: self.keys.clone(),
+            origin: None,
+        };
+        crate::vault::canonicalize_payload(&mut payload);
+        payload
+    }
+
+    fn persist_with_options(
+        &self,
+        create_auth: bool,
+        vault_origin: Option<&crate::vault::VaultOrigin>,
+    ) {
         let path = Self::path();
+        if !create_auth && !path.exists() {
+            let payload = self.canonical_payload();
+            match crate::vault::sync_existing_plaintext_vaults(&payload, vault_origin) {
+                Ok(_) => crate::vault::update_unlocked_payload(&payload),
+                Err(error) => tracing::warn!("failed to sync vault stores: {error}"),
+            }
+            return;
+        }
         if self.from_fallback && self.credentials.is_empty() && self.keys.is_empty() {
             tracing::warn!(
                 "refusing to persist empty auth store over existing {} (store failed to load); \
@@ -982,7 +1064,14 @@ impl AuthStore {
             let _ = std::fs::create_dir_all(parent);
             crate::accounts::set_user_only_dir_perms(parent);
         }
-        let json = match serde_json::to_string_pretty(self) {
+        // Every store is a peer: auth.json receives the same canonical set as
+        // the vault copies, without origin metadata or ownership filtering.
+        let payload = self.canonical_payload();
+        let plain = PlainAuthStore {
+            credentials: payload.credentials.clone(),
+            keys: payload.keys.clone(),
+        };
+        let json = match serde_json::to_string_pretty(&plain) {
             Ok(j) => j,
             Err(_) => return,
         };
@@ -991,6 +1080,7 @@ impl AuthStore {
             std::process::id(),
             AUTH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        let mut wrote_auth = false;
         if std::fs::write(&tmp, &json).is_ok() {
             // auth.json holds API keys + OAuth tokens. Lock the temp file to
             // 0o600 *before* the rename so the live credential file is never
@@ -1004,7 +1094,17 @@ impl AuthStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(Self::file_hash(&json));
+                wrote_auth = true;
             }
+        }
+        if wrote_auth {
+            if let Err(error) = crate::vault::sync_existing_plaintext_vaults(&payload, vault_origin)
+            {
+                tracing::warn!("failed to sync vault stores: {error}");
+            }
+            // Keep an unlocked remote session aligned with the saved set so
+            // a later load cannot resurrect keys removed from the files.
+            crate::vault::update_unlocked_payload(&payload);
         }
     }
 
@@ -1092,7 +1192,16 @@ impl AuthStore {
             self.set_free_keys(provider_id, keys);
             return;
         }
-        let clean: Vec<String> = keys.into_iter().filter(|k| !k.is_empty()).collect();
+        let clean: Vec<String> = keys
+            .into_iter()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .fold(Vec::new(), |mut clean, key| {
+                if !clean.contains(&key) {
+                    clean.push(key);
+                }
+                clean
+            });
         if clean.is_empty() {
             self.keys.remove(provider_id);
         } else {
@@ -1108,13 +1217,14 @@ impl AuthStore {
             self.set_free_key(provider_id, key);
             return;
         }
+        let key = key.trim();
         if key.is_empty() {
             return;
         }
-        self.keys
-            .entry(provider_id.to_string())
-            .or_default()
-            .push(key);
+        let entry = self.keys.entry(provider_id.to_string()).or_default();
+        if !entry.iter().any(|existing| existing.trim() == key) {
+            entry.push(key.to_string());
+        }
         self.save();
     }
 
@@ -1122,26 +1232,23 @@ impl AuthStore {
     /// Returns `true` if a key was removed, `false` if the index was out of
     /// bounds or the provider has no keys.
     pub fn remove_key(&mut self, provider_id: &str, index: usize) -> bool {
-        let removed = self
-            .keys
-            .get_mut(provider_id)
-            .and_then(|keys| {
-                if index < keys.len() {
-                    Some(keys.remove(index))
-                } else {
-                    None
-                }
-            })
-            .is_some();
-        if removed {
-            // Clean up empty vectors.
-            if self.keys.get(provider_id).is_none_or(|k| k.is_empty()) {
-                self.keys.remove(provider_id);
+        let removed = self.keys.get_mut(provider_id).and_then(|keys| {
+            if index < keys.len() {
+                Some(keys.remove(index))
+            } else {
+                None
             }
-            self.save();
-            Self::prune_key_ring_state(provider_id, &self.remaining_ring_keys(provider_id));
+        });
+        if removed.is_none() {
+            return false;
         }
-        removed
+        // Clean up empty vectors.
+        if self.keys.get(provider_id).is_none_or(|k| k.is_empty()) {
+            self.keys.remove(provider_id);
+        }
+        self.save();
+        Self::prune_key_ring_state(provider_id, &self.remaining_ring_keys(provider_id));
+        true
     }
 
     /// Get all keys stored for a provider, or `None` if none are configured.
@@ -2355,6 +2462,825 @@ mod tests {
         assert_eq!(
             store2.api_key_for("mystery-b").as_deref(),
             Some("secret-key-12345678")
+        );
+    }
+
+    #[test]
+    fn local_vault_merges_with_auth_json_and_writes_every_store() {
+        use crate::vault::{self, VaultOrigin, VaultPayload};
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+
+        let mut plain = AuthStore::default();
+        plain.credentials.insert(
+            "anthropic".into(),
+            StoredCredential::ApiKey {
+                key: "sk-ant-auth-key".into(),
+            },
+        );
+        plain.credentials.insert(
+            "openai".into(),
+            StoredCredential::ApiKey {
+                key: "sk-openai-auth-key".into(),
+            },
+        );
+        plain.keys.insert(
+            "groq".into(),
+            vec![
+                "gsk-shared-key-12345678".into(),
+                "gsk-auth-only-12345678".into(),
+            ],
+        );
+        plain.save();
+
+        let mut payload = VaultPayload::default();
+        payload.credentials.insert(
+            "anthropic".into(),
+            StoredCredential::ApiKey {
+                key: "sk-ant-vault-key".into(),
+            },
+        );
+        payload.credentials.insert(
+            "deepseek".into(),
+            StoredCredential::ApiKey {
+                key: "sk-deepseek-vault-key".into(),
+            },
+        );
+        payload.keys.insert(
+            "groq".into(),
+            vec![
+                "gsk-shared-key-12345678".into(),
+                "gsk-vault-only-12345678".into(),
+                "gsk-vault-only-12345678".into(),
+            ],
+        );
+        payload
+            .keys
+            .insert("nvidia".into(), vec!["nvapi-vault-key-12345678".into()]);
+        let vault_path = vault::default_vault_path();
+        vault::save_payload_plaintext(&payload, &vault_path).expect("save local vault");
+
+        let mut store = AuthStore::load();
+        // Two different single API keys become a deduplicated key pool.
+        assert!(store.get("anthropic").is_none());
+        assert_eq!(
+            store.keys_for("anthropic").map(<[String]>::to_vec),
+            Some(vec![
+                "sk-ant-auth-key".to_string(),
+                "sk-ant-vault-key".to_string(),
+            ])
+        );
+        assert!(matches!(
+            store.get("deepseek"),
+            Some(StoredCredential::ApiKey { key }) if key == "sk-deepseek-vault-key"
+        ));
+        // Key pools are the sorted, deduplicated union of both files.
+        assert_eq!(
+            store.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec![
+                "gsk-auth-only-12345678".to_string(),
+                "gsk-shared-key-12345678".to_string(),
+                "gsk-vault-only-12345678".to_string(),
+            ])
+        );
+        assert_eq!(
+            store.keys_for("nvidia").map(<[String]>::to_vec),
+            Some(vec!["nvapi-vault-key-12345678".to_string()])
+        );
+
+        store.set_free_key("groq", "gsk-new-auth-key-12345678".into());
+        let auth: VaultPayload =
+            serde_json::from_slice(&std::fs::read(AuthStore::path()).unwrap()).unwrap();
+        let vault_after: VaultPayload =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert!(
+            auth.origin.is_none(),
+            "auth.json must not carry origin metadata"
+        );
+        assert!(matches!(
+            vault_after.origin,
+            Some(VaultOrigin::Local { .. })
+        ));
+        assert_eq!(auth.credentials, vault_after.credentials);
+        assert_eq!(auth.keys, vault_after.keys);
+        assert_eq!(
+            auth.keys.get("groq"),
+            Some(&vec![
+                "gsk-auth-only-12345678".to_string(),
+                "gsk-shared-key-12345678".to_string(),
+                "gsk-vault-only-12345678".to_string(),
+                "gsk-new-auth-key-12345678".to_string(),
+            ])
+        );
+        assert_eq!(
+            auth.keys.get("anthropic"),
+            Some(&vec![
+                "sk-ant-auth-key".to_string(),
+                "sk-ant-vault-key".to_string(),
+            ])
+        );
+        assert!(auth.credentials.contains_key("deepseek"));
+        assert!(auth.credentials.contains_key("openai"));
+    }
+
+    #[test]
+    fn local_vault_loads_when_auth_json_is_missing_or_empty() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        let mut payload = VaultPayload::default();
+        payload.credentials.insert(
+            "anthropic".into(),
+            StoredCredential::ApiKey {
+                key: "sk-ant-vault-only-key".into(),
+            },
+        );
+        payload
+            .keys
+            .insert("groq".into(), vec!["gsk-vault-only-key".into()]);
+        vault::save_payload_plaintext(&payload, &vault::default_vault_path())
+            .expect("save local vault");
+
+        // auth.json missing.
+        assert!(!AuthStore::path().exists());
+        let missing = AuthStore::load();
+        assert!(matches!(
+            missing.get("anthropic"),
+            Some(StoredCredential::ApiKey { key }) if key == "sk-ant-vault-only-key"
+        ));
+        assert_eq!(
+            missing.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec!["gsk-vault-only-key".to_string()])
+        );
+
+        // auth.json present but with no entries.
+        std::fs::write(AuthStore::path(), r#"{"credentials":{},"keys":{}}"#).unwrap();
+        let empty = AuthStore::load();
+        assert!(matches!(
+            empty.get("anthropic"),
+            Some(StoredCredential::ApiKey { key }) if key == "sk-ant-vault-only-key"
+        ));
+        assert_eq!(
+            empty.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec!["gsk-vault-only-key".to_string()])
+        );
+    }
+
+    #[test]
+    fn unlocked_vault_merges_into_auth_without_duplicating_keys() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        let mut plain = AuthStore::default();
+        plain.credentials.insert(
+            "anthropic".into(),
+            StoredCredential::ApiKey {
+                key: "sk-ant-plaintext-old".into(),
+            },
+        );
+        plain.keys.insert(
+            "groq".into(),
+            vec![
+                "gsk-shared-12345678".into(),
+                "gsk-plaintext-only-12345678".into(),
+            ],
+        );
+        plain.save();
+
+        let mut payload = VaultPayload::default();
+        payload.credentials.insert(
+            "anthropic".into(),
+            StoredCredential::ApiKey {
+                key: "sk-ant-vault-key".into(),
+            },
+        );
+        payload.keys.insert(
+            "groq".into(),
+            vec![
+                "gsk-shared-12345678".into(),
+                "gsk-vault-only-12345678".into(),
+            ],
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_path = dir.path().join("pulled.json");
+        vault::save_payload_plaintext(&payload, &session_path).expect("save pulled");
+        vault::install_unlocked(vault::prepare_local(&session_path).expect("prepare pulled"));
+
+        let mut store = AuthStore::load();
+        assert_eq!(
+            store.keys_for("anthropic").map(<[String]>::to_vec),
+            Some(vec![
+                "sk-ant-plaintext-old".to_string(),
+                "sk-ant-vault-key".to_string(),
+            ])
+        );
+        assert_eq!(
+            store.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec![
+                "gsk-plaintext-only-12345678".to_string(),
+                "gsk-shared-12345678".to_string(),
+                "gsk-vault-only-12345678".to_string(),
+            ])
+        );
+
+        store.set(
+            "anthropic",
+            StoredCredential::ApiKey {
+                key: "sk-ant-updated".into(),
+            },
+        );
+        let raw = std::fs::read_to_string(AuthStore::path()).unwrap();
+        let saved: VaultPayload = serde_json::from_slice(raw.as_bytes()).unwrap();
+        assert!(!saved.credentials.contains_key("anthropic"));
+        assert_eq!(
+            saved.keys.get("anthropic"),
+            Some(&vec![
+                "sk-ant-plaintext-old".to_string(),
+                "sk-ant-vault-key".to_string(),
+                "sk-ant-updated".to_string(),
+            ])
+        );
+        assert!(saved.keys["groq"].contains(&"gsk-vault-only-12345678".to_string()));
+
+        // The pulled keys are now in auth.json too, so locking does not drop them.
+        vault::lock();
+        let locked = AuthStore::load();
+        assert_eq!(
+            locked.keys_for("groq").map(<[String]>::to_vec),
+            saved.keys.get("groq").cloned()
+        );
+        assert_eq!(
+            locked.keys_for("anthropic").map(<[String]>::to_vec),
+            saved.keys.get("anthropic").cloned()
+        );
+    }
+
+    #[test]
+    fn vault_free_credential_migrates_to_keys_in_all_stores() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        let mut payload = VaultPayload::default();
+        payload.credentials.insert(
+            "groq".into(),
+            StoredCredential::ApiKey {
+                key: "gsk-vault-legacy-key".into(),
+            },
+        );
+        let vault_path = vault::default_vault_path();
+        vault::save_payload_plaintext(&payload, &vault_path).expect("save local vault");
+
+        let mut store = AuthStore::load();
+        assert!(store.migrate_legacy_free_credentials());
+        assert!(!store.credentials.contains_key("groq"));
+        assert_eq!(
+            store.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec!["gsk-vault-legacy-key".to_string()])
+        );
+        let auth: VaultPayload =
+            serde_json::from_slice(&std::fs::read(AuthStore::path()).unwrap()).unwrap();
+        let local: VaultPayload =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(
+            auth.keys.get("groq"),
+            Some(&vec!["gsk-vault-legacy-key".to_string()])
+        );
+        assert_eq!(local.keys, auth.keys);
+        assert_eq!(local.credentials, auth.credentials);
+
+        store.set_free_key("groq", "gsk-auth-added-key".into());
+        let auth: VaultPayload =
+            serde_json::from_slice(&std::fs::read(AuthStore::path()).unwrap()).unwrap();
+        let local: VaultPayload =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(auth.keys, local.keys);
+        assert_eq!(
+            auth.keys.get("groq"),
+            Some(&vec![
+                "gsk-vault-legacy-key".to_string(),
+                "gsk-auth-added-key".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn remove_keeps_non_free_key_and_syncs_all_stores() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        let mut payload = VaultPayload::default();
+        payload
+            .keys
+            .insert("firecrawl".into(), vec!["fc-vault-key-12345678".into()]);
+        let vault_path = vault::default_vault_path();
+        vault::save_payload_plaintext(&payload, &vault_path).expect("save local vault");
+
+        let mut store = AuthStore::load();
+        store.remove("firecrawl");
+        assert_eq!(
+            store.keys_for("firecrawl").map(<[String]>::to_vec),
+            Some(vec!["fc-vault-key-12345678".to_string()])
+        );
+        let auth: VaultPayload =
+            serde_json::from_slice(&std::fs::read(AuthStore::path()).unwrap()).unwrap();
+        let local: VaultPayload =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(auth.keys, local.keys);
+        assert_eq!(
+            auth.keys.get("firecrawl"),
+            Some(&vec!["fc-vault-key-12345678".to_string()])
+        );
+        let reloaded = AuthStore::load();
+        assert_eq!(
+            reloaded.keys_for("firecrawl").map(<[String]>::to_vec),
+            Some(vec!["fc-vault-key-12345678".to_string()])
+        );
+    }
+
+    #[test]
+    fn full_pool_edits_sync_to_all_stores() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        let mut payload = VaultPayload::default();
+        payload
+            .keys
+            .insert("groq".into(), vec!["gsk-vault-key-12345678".into()]);
+        payload
+            .keys
+            .insert("nvidia".into(), vec!["nvapi-vault-key-12345678".into()]);
+        payload
+            .keys
+            .insert("firecrawl".into(), vec!["fc-vault-key-12345678".into()]);
+        let vault_path = vault::default_vault_path();
+        vault::save_payload_plaintext(&payload, &vault_path).expect("save local vault");
+
+        let mut store = AuthStore::load();
+        store.set_keys(
+            "groq",
+            vec![
+                "gsk-vault-key-12345678".into(),
+                "gsk-auth-new-12345678".into(),
+            ],
+        );
+        store.set_keys("nvidia", vec!["nvapi-vault-key-12345678".into()]);
+        store.set_keys(
+            "firecrawl",
+            vec![
+                "fc-vault-key-12345678".into(),
+                "fc-auth-new-12345678".into(),
+            ],
+        );
+
+        let auth: VaultPayload =
+            serde_json::from_slice(&std::fs::read(AuthStore::path()).unwrap()).unwrap();
+        let local: VaultPayload =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(auth.keys, local.keys);
+        assert_eq!(auth.credentials, local.credentials);
+        assert_eq!(
+            auth.keys.get("groq"),
+            Some(&vec![
+                "gsk-vault-key-12345678".to_string(),
+                "gsk-auth-new-12345678".to_string(),
+            ])
+        );
+        assert_eq!(
+            auth.keys.get("nvidia"),
+            Some(&vec!["nvapi-vault-key-12345678".to_string()])
+        );
+        assert_eq!(
+            auth.keys.get("firecrawl"),
+            Some(&vec![
+                "fc-vault-key-12345678".to_string(),
+                "fc-auth-new-12345678".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn shared_legacy_key_is_deduplicated_across_auth_and_vault() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        std::fs::write(
+            AuthStore::path(),
+            r#"{"credentials":{"groq":{"type":"api","key":"gsk-shared-key-12345678"}}}"#,
+        )
+        .unwrap();
+        let mut payload = VaultPayload::default();
+        payload
+            .keys
+            .insert("groq".into(), vec!["gsk-shared-key-12345678".into()]);
+        let vault_path = vault::default_vault_path();
+        vault::save_payload_plaintext(&payload, &vault_path).expect("save local vault");
+
+        let store = AuthStore::load();
+        assert!(!store.credentials.contains_key("groq"));
+        assert_eq!(
+            store.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec!["gsk-shared-key-12345678".to_string()])
+        );
+        store.save();
+        let auth: VaultPayload =
+            serde_json::from_slice(&std::fs::read(AuthStore::path()).unwrap()).unwrap();
+        let local: VaultPayload =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(auth.keys, local.keys);
+        assert_eq!(
+            auth.keys.get("groq"),
+            Some(&vec!["gsk-shared-key-12345678".to_string()])
+        );
+    }
+
+    #[test]
+    fn single_credential_joins_pool_and_removal_syncs_all_stores() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        std::fs::write(
+            AuthStore::path(),
+            r#"{"keys":{"firecrawl":["fc-auth-key-12345678","fc-auth-key2-12345678"]}}"#,
+        )
+        .unwrap();
+        let mut payload = VaultPayload::default();
+        payload.credentials.insert(
+            "firecrawl".into(),
+            StoredCredential::ApiKey {
+                key: "fc-vault-key-12345678".into(),
+            },
+        );
+        let vault_path = vault::default_vault_path();
+        vault::save_payload_plaintext(&payload, &vault_path).expect("save local vault");
+
+        let mut store = AuthStore::load();
+        assert_eq!(
+            store.api_key_for("firecrawl").as_deref(),
+            Some("fc-auth-key-12345678")
+        );
+        assert_eq!(
+            store.keys_for("firecrawl").map(<[String]>::to_vec),
+            Some(vec![
+                "fc-auth-key-12345678".to_string(),
+                "fc-auth-key2-12345678".to_string(),
+                "fc-vault-key-12345678".to_string(),
+            ])
+        );
+        assert!(!store.credentials.contains_key("firecrawl"));
+
+        store.remove_key("firecrawl", 0);
+        let auth: VaultPayload =
+            serde_json::from_slice(&std::fs::read(AuthStore::path()).unwrap()).unwrap();
+        let local: VaultPayload =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(auth.keys, local.keys);
+        assert_eq!(
+            auth.keys.get("firecrawl"),
+            Some(&vec![
+                "fc-auth-key2-12345678".to_string(),
+                "fc-vault-key-12345678".to_string(),
+            ])
+        );
+        let loaded = AuthStore::load();
+        assert_eq!(
+            loaded.keys_for("firecrawl").map(<[String]>::to_vec),
+            Some(vec![
+                "fc-auth-key2-12345678".to_string(),
+                "fc-vault-key-12345678".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn local_vault_and_session_merge_commutatively() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        let mut local = VaultPayload::default();
+        local.credentials.insert(
+            "deepseek".into(),
+            StoredCredential::ApiKey {
+                key: "sk-deepseek-local".into(),
+            },
+        );
+        local
+            .keys
+            .insert("groq".into(), vec!["gsk-local-key-12345678".into()]);
+        vault::save_payload_plaintext(&local, &vault::default_vault_path())
+            .expect("save local vault");
+
+        let mut pulled = VaultPayload::default();
+        pulled.credentials.insert(
+            "deepseek".into(),
+            StoredCredential::ApiKey {
+                key: "sk-deepseek-pulled".into(),
+            },
+        );
+        pulled.credentials.insert(
+            "openai".into(),
+            StoredCredential::ApiKey {
+                key: "sk-openai-pulled".into(),
+            },
+        );
+        pulled.keys.insert(
+            "groq".into(),
+            vec![
+                "gsk-local-key-12345678".into(),
+                "gsk-pulled-key-12345678".into(),
+            ],
+        );
+        pulled
+            .keys
+            .insert("nvidia".into(), vec!["nvapi-pulled-12345678".into()]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_path = dir.path().join("pulled.json");
+        vault::save_payload_plaintext(&pulled, &session_path).expect("save pulled");
+        vault::install_unlocked(vault::prepare_local(&session_path).expect("prepare pulled"));
+
+        let store = AuthStore::load();
+        assert!(store.get("deepseek").is_none());
+        assert_eq!(
+            store.keys_for("deepseek").map(<[String]>::to_vec),
+            Some(vec![
+                "sk-deepseek-local".to_string(),
+                "sk-deepseek-pulled".to_string(),
+            ])
+        );
+        assert!(matches!(
+            store.get("openai"),
+            Some(StoredCredential::ApiKey { key }) if key == "sk-openai-pulled"
+        ));
+        assert_eq!(
+            store.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec![
+                "gsk-local-key-12345678".to_string(),
+                "gsk-pulled-key-12345678".to_string(),
+            ])
+        );
+        assert_eq!(
+            store.keys_for("nvidia").map(<[String]>::to_vec),
+            Some(vec!["nvapi-pulled-12345678".to_string()])
+        );
+    }
+
+    #[test]
+    fn save_syncs_existing_local_and_published_vault_copies() {
+        use crate::vault::{self, VaultOrigin, VaultPayload};
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+
+        let auth_path = AuthStore::path();
+        let local_path = vault::default_vault_path();
+        let publish_path = vault::publish_vault_path();
+        assert_ne!(auth_path, local_path);
+        assert_ne!(auth_path, publish_path);
+        assert_ne!(local_path, publish_path);
+        std::fs::write(&local_path, r#"{"credentials":{},"keys":{}}"#).unwrap();
+        std::fs::create_dir_all(publish_path.parent().unwrap()).unwrap();
+        std::fs::write(&publish_path, r#"{"credentials":{},"keys":{}}"#).unwrap();
+
+        let mut store = AuthStore::default();
+        store.set(
+            "anthropic",
+            StoredCredential::ApiKey {
+                key: "sk-ant-synced-key".into(),
+            },
+        );
+        store.set_keys(
+            "groq",
+            vec![
+                "gsk-sync-a-12345678".into(),
+                "gsk-sync-b-12345678".into(),
+                "gsk-sync-a-12345678".into(),
+            ],
+        );
+
+        let read = |path: &std::path::Path| -> VaultPayload {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let auth = read(&auth_path);
+        let local = read(&local_path);
+        let published = read(&publish_path);
+        assert!(auth.origin.is_none());
+        assert_eq!(auth.credentials, local.credentials);
+        assert_eq!(auth.credentials, published.credentials);
+        assert_eq!(auth.keys, local.keys);
+        assert_eq!(auth.keys, published.keys);
+        assert_eq!(
+            auth.keys.get("groq"),
+            Some(&vec![
+                "gsk-sync-a-12345678".to_string(),
+                "gsk-sync-b-12345678".to_string(),
+            ])
+        );
+        let expected_origin = VaultOrigin::local(&local_path);
+        assert_eq!(local.origin, Some(expected_origin.clone()));
+        assert_eq!(published.origin, Some(expected_origin));
+
+        let mut store = AuthStore::load();
+        store.remove_key("groq", 0);
+        store.remove("anthropic");
+        let auth = read(&auth_path);
+        let local = read(&local_path);
+        let published = read(&publish_path);
+        assert_eq!(auth.credentials, local.credentials);
+        assert_eq!(auth.credentials, published.credentials);
+        assert_eq!(auth.keys, local.keys);
+        assert_eq!(auth.keys, published.keys);
+        assert!(!auth.credentials.contains_key("anthropic"));
+        assert_eq!(
+            auth.keys.get("groq"),
+            Some(&vec!["gsk-sync-b-12345678".to_string()])
+        );
+    }
+
+    #[test]
+    fn removing_a_pulled_key_aligns_the_unlocked_session_and_does_not_resurrect_it() {
+        use crate::vault::{self, VaultPayload};
+
+        struct DropLock;
+        impl Drop for DropLock {
+            fn drop(&mut self) {
+                vault::lock();
+            }
+        }
+
+        let _home = TestHome::new();
+        let _session = crate::vault::SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vault::lock();
+        let _drop_lock = DropLock;
+
+        let local_path = vault::default_vault_path();
+        let publish_path = vault::publish_vault_path();
+        std::fs::write(&local_path, r#"{"credentials":{},"keys":{}}"#).unwrap();
+        std::fs::create_dir_all(publish_path.parent().unwrap()).unwrap();
+        std::fs::write(&publish_path, r#"{"credentials":{},"keys":{}}"#).unwrap();
+
+        let mut pulled = VaultPayload::default();
+        pulled.keys.insert(
+            "groq".into(),
+            vec![
+                "gsk-pulled-key-one-12345678".into(),
+                "gsk-pulled-key-two-12345678".into(),
+            ],
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_path = dir.path().join("pulled.json");
+        vault::save_payload_plaintext(&pulled, &source_path).expect("save pulled");
+        vault::install_unlocked(vault::prepare_local(&source_path).expect("prepare pulled"));
+
+        let mut store = AuthStore::load();
+        assert_eq!(
+            store.keys_for("groq").map(<[String]>::to_vec),
+            Some(vec![
+                "gsk-pulled-key-one-12345678".to_string(),
+                "gsk-pulled-key-two-12345678".to_string(),
+            ])
+        );
+        assert!(store.remove_key("groq", 0));
+
+        let remaining = vec!["gsk-pulled-key-two-12345678".to_string()];
+        assert_eq!(
+            vault::unlocked_payload().and_then(|payload| payload.keys.get("groq").cloned()),
+            Some(remaining.clone()),
+            "the unlocked session must drop the removed key"
+        );
+        let read = |path: &std::path::Path| -> VaultPayload {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        for path in [AuthStore::path(), local_path.clone(), publish_path] {
+            assert_eq!(
+                read(&path).keys.get("groq"),
+                Some(&remaining),
+                "store {} must hold the remaining key",
+                path.display()
+            );
+        }
+
+        let unlocked_reload = AuthStore::load();
+        assert_eq!(
+            unlocked_reload.keys_for("groq").map(<[String]>::to_vec),
+            Some(remaining.clone())
+        );
+        vault::lock();
+        let locked_reload = AuthStore::load();
+        assert_eq!(
+            locked_reload.keys_for("groq").map(<[String]>::to_vec),
+            Some(remaining)
         );
     }
 }

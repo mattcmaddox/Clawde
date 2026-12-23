@@ -385,6 +385,131 @@ This file is keyed by provider ID and contains either an `api` credential
 > simple API-key providers. It is **distinct** from `~/.clawde/accounts.json`,
 > which is the multi-account registry for Anthropic/Codex OAuth profiles.
 
+### Credential vault (`vault.json`)
+
+Clawde treats `auth.json` and `vault.json` as **equal peer replicas** of one
+credential set. `vault.json` has the same core JSON shape as `auth.json`
+(`{ "credentials": {...}, "keys": {...} }`) and may additionally carry an
+optional top-level `origin` field. Origin is informational metadata only; it
+never grants ownership and never affects merging. An unknown or malformed
+origin value is ignored without discarding credentials.
+
+```json
+{
+  "origin": { "kind": "local", "path": "/home/you/.clawde/vault.json" },
+  "credentials": { "openai": { "type": "api", "key": "sk-..." } },
+  "keys": { "groq": ["gsk-...", "gsk-..."] }
+}
+```
+
+A vault copy written from a remote pull records `{ "kind": "remote", "url":
+"https://..." }` (embedded URL passwords are stripped from the metadata).
+`auth.json` never includes `origin`.
+
+1. **Publish (server side):** create or update credentials locally in
+   `~/.clawde/auth.json`, then run `clawde vault init --encrypt` (alias
+   `clawde vault publish --encrypt`) to publish an encrypted copy. It reads
+   `auth.json`, the local plaintext `~/.clawde/vault.json`, and any existing
+   publish copy, merges them commutatively, and writes the complete set to
+   `~/.clawde/vault.json` (plaintext, mode `0600`), an encrypted
+   `/var/www/clawde/vault.json` envelope (mode `0644`, Argon2id +
+   XChaCha20-Poly1305) so a web server can serve it over HTTPS without
+   exposing keys, and back to `auth.json` (plaintext, mode `0600`, no origin)
+   when `auth.json` exists. The encryption password comes from
+   `CLAWDE_VAULT_PASSWORD`, `CLAWDE_VAULT_PASSWORD_FILE`,
+   `--vault-password-file PATH`, or a hidden terminal prompt. `clawde vault
+   init` without `--encrypt` still writes a plaintext publish copy, but it
+   refuses to replace an existing encrypted publish copy. Normal saves and
+   pulls skip an encrypted publish copy, so rerun `clawde vault init --encrypt`
+   after changing credentials. `auth.json` is kept, not renamed or
+   removed. Override the publish target with `CLAWDE_VAULT_PUBLISH_PATH` and
+  the local path with `CLAWDE_VAULT_PATH`.
+2. **Pull (client side):** run `/password` in the TUI, enter the remote site
+   name or host/path, and enter the vault password when the published copy is
+   encrypted (leave the password blank for a plaintext vault served without
+   auth), then optionally check
+   `Save local copy` to create `~/.clawde/vault.json` when it is missing. After
+   a successful pull, every existing plaintext `auth.json` and `vault.json`
+   copy (auth, local vault, existing publish target) is rewritten with the
+   same merged, non-duplicated set; an encrypted publish copy is skipped.
+   Vault copies record the remote URL as their origin.
+
+Clawde automatically loads the plaintext `~/.clawde/vault.json` at startup
+alongside `~/.clawde/auth.json`, the existing publish copy, and any unlocked
+remote vault, including when `auth.json` is missing or has no entries.
+Loading is a commutative merge with no source priority:
+
+- **Key pools:** the sorted union of every source's keys for the provider.
+  Keys are trimmed and de-duplicated, so a key present in several places
+  appears once. Whitespace-only slots are dropped.
+- **Single credentials:** when two sources hold different single API keys for
+  the same provider, both keys move into that provider's key pool so neither
+  is lost. An API key and an OAuth credential for the same provider are both
+  kept: OAuth stays in `credentials`, the API key joins `keys`. Two different
+  OAuth credentials settle deterministically by value. A single API credential
+  combines with an existing key pool for the same provider by joining that
+  pool.
+- **Saving and syncing:** every write persists the same complete canonical
+  set to `auth.json` and to every existing `vault.json` copy (local and
+  publish). No entry is vault-owned or auth-owned. Missing vault files are not
+  created by normal saves; `/password`'s `Save local copy` checkbox and
+  `clawde vault init` create them when requested. Local `vault.json` is
+  plaintext only; encrypted local vaults are paused.
+
+A remote `vault.json` is normally plaintext `auth.json` shape; a plaintext
+vault served without auth needs no password. When the server uses basic auth,
+the password field is the HTTP basic-auth password. A remote encrypted envelope (Argon2id
+64 MiB, 3 passes, 1 lane, 16-byte salt + XChaCha20-Poly1305 with a fresh
+24-byte nonce, header bound as AEAD associated data) is accepted and unlocked
+with the vault password; publish one with `clawde vault init --encrypt`.
+Local `auth.json` and `vault.json` stay plaintext only. Vault files are
+written atomically; local `vault.json` and `auth.json` use mode `0600`, the
+published copy uses mode `0644`.
+
+Over SSH, paste the vault password with the terminal's paste shortcut
+(Ctrl+Shift+V or right-click); the dialog's `Ctrl+V` reads only the system
+clipboard of the machine running Clawde.
+
+- **TUI:** `/password` opens the vault dialog. The URL field shows a fixed
+  `https://` prefix; type only the host/path, which is pre-filled from
+  `CLAWDE_VAULT_URL` or the remembered `config.vaultUrl` (a pasted full URL has
+  its `https://` prefix stripped). A bare site name such as `mysite` expands to
+  `https://mysite.duckdns.org/clawde/vault.json`. Only `https://` is accepted
+  and the full URL is saved in settings. The password field is always masked
+  and may be left blank for a plaintext vault served without auth.
+  When a remote URL is entered, the dialog shows a `Save local copy` checkbox.
+  Checked, it creates `~/.clawde/vault.json` if missing, merging rather than
+  overwriting an existing local copy. Unchecked, a missing local vault stays
+  missing; either way, every existing `auth.json` / `vault.json` copy is
+  rewritten with the same merged set after the pull, and vault copies record
+  the remote URL as origin. The URL is remembered in `settings.json`
+  (`config.vaultUrl`); the password is never stored. Basic auth is supported
+  either embedded in the URL as `user:pass@host/path` or via
+  `CLAWDE_VAULT_BASIC_AUTH=user:pass`. Closing the dialog while it is pulling
+  cancels the attempt.
+- **Headless/automation:** unlock a remote vault with `CLAWDE_VAULT_PASSWORD`
+  (or `CLAWDE_VAULT_PASSWORD_FILE`, or `--vault-password-file <path>`) plus
+  `CLAWDE_VAULT_URL`; a remembered `config.vaultUrl` is used when the env URL
+  is unset. After a successful headless unlock, the unlocked set is merged and
+  every existing `auth.json` / `vault.json` copy is rewritten with the same
+  complete set, and vault copies record the remote URL as origin. Without a
+  remote URL, the local plaintext `vault.json` loads automatically with
+  `auth.json`, so no password is needed. A missing local vault is a no-op for
+  env-only unlock and an error for an explicit password file with no URL.
+- **Terminal commands:**
+
+  ```bash
+  clawde vault status                        # show status, local and publish paths
+  clawde vault init                          # merge auth/local/publish and rewrite all three
+  clawde vault init --encrypt                # write an encrypted publish copy; local files stay plaintext
+  clawde vault publish                       # alias for init
+  CLAWDE_VAULT_PASSWORD='...' clawde vault status
+  ```
+
+  `/password status` and `/password lock` are also available as slash commands;
+  `/password lock` drops the unlocked in-memory vault (a saved local
+  `~/.clawde/vault.json` still loads automatically).
+
 ---
 
 ## Checking Authentication Status

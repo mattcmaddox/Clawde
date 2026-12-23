@@ -14,7 +14,7 @@
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
-use clawde_core::bash_classifier::{classify_bash_command, BashRiskLevel};
+use clawde_core::bash_classifier::{classify_bash_command_in, BashRiskLevel};
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use serde::Deserialize;
@@ -316,7 +316,8 @@ impl Tool for ReplTool {
         // For shell languages, additionally block Critical-risk commands
         // unconditionally — exactly like the PTY Bash tool does.
         if matches!(language.as_str(), "bash" | "sh" | "")
-            && classify_bash_command(&params.code) == BashRiskLevel::Critical
+            && classify_bash_command_in(&params.code, Some(ctx.working_dir.as_path()))
+                == BashRiskLevel::Critical
         {
             return ToolResult::error(format!(
                 "Command blocked: classified as Critical risk by the bash security classifier.\n\

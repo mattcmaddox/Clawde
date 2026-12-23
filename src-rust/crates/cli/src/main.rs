@@ -20,6 +20,7 @@ mod disk_hygiene;
 mod katban;
 mod oauth_flow;
 mod upgrade;
+mod vault_cmd;
 
 // Env-mutating tests across the whole CLI binary (headless_resume,
 // continuation_mode, katban) serialize on this one lock. Each test module
@@ -442,6 +443,12 @@ struct Cli {
     /// is re-probed on this run (bypasses the 24-hour discovery cache).
     #[arg(long = "refresh-models", action = clap::ArgAction::SetTrue)]
     refresh_models: bool,
+
+    /// Read the vault master password from PATH for headless/startup unlock
+    /// (alternative to CLAWDE_VAULT_PASSWORD; optional CLAWDE_VAULT_URL sets
+    /// the remote vault URL).
+    #[arg(long = "vault-password-file", value_name = "PATH")]
+    vault_password_file: Option<PathBuf>,
 }
 
 const ACP_USAGE: &str = r#"Usage: clawde acp [OPTIONS]
@@ -1107,6 +1114,33 @@ async fn main() -> anyhow::Result<()> {
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
         println!("clawde {}", display_version());
         return Ok(());
+    }
+
+    // Fast-path: `clawde vault <status|init>` — manage the credential vault
+    // files from the terminal.
+    if raw_args.get(1).map(|s| s.as_str()) == Some("vault") {
+        return vault_cmd::run(&raw_args[2..]).await;
+    }
+
+    // Headless/startup vault unlock: consume `--vault-password-file` before
+    // dispatching to any subcommand parser, then unlock from it or from
+    // CLAWDE_VAULT_PASSWORD / CLAWDE_VAULT_PASSWORD_FILE (optional
+    // CLAWDE_VAULT_URL or remembered config.vaultUrl). Must run before any
+    // AuthStore::load / provider registry build.
+    let mut raw_args = raw_args;
+    let vault_password_file = vault_cmd::take_vault_password_file(&mut raw_args)?;
+    let wants_help = raw_args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--help" || arg == "-h");
+    // Maintenance/diagnostic commands never read credentials, so a configured
+    // vault must not make them fail or wait on Argon2id.
+    let skips_vault = matches!(
+        raw_args.get(1).map(String::as_str),
+        Some("upgrade" | "update" | "build" | "diagnostics")
+    );
+    if !wants_help && !skips_vault {
+        vault_cmd::early_unlock(vault_password_file.as_deref())?;
     }
 
     // Fast-path: `claude auth <login|logout|status>` — mirrors TypeScript cli.tsx pattern
@@ -4236,6 +4270,7 @@ fn permission_request_from_core(
             pending.request.stateful,
             pending.request.network_isolated,
         )
+        .with_working_dir(pending.request.working_dir.clone())
         .with_accept_all_tier(tier)
 }
 
@@ -7690,33 +7725,43 @@ async fn run_interactive(
                 };
 
                 let prefix_allowed = pending.request.tool_name == "Bash"
-                    && pending
-                        .request
-                        .path
-                        .as_deref()
-                        .map(|command| app.bash_command_allowed_by_prefix(command))
-                        .unwrap_or(false);
-
-                let reevaluated = if prefix_allowed {
-                    Some(clawde_core::permissions::PermissionDecision::Allow)
-                } else {
-                    tool_ctx
-                        .permission_manager
-                        .as_ref()
-                        .and_then(|manager| manager.lock().ok())
-                        .map(|manager| {
-                            manager.evaluate_with_capabilities(
-                                &pending.request.tool_name,
-                                &pending.request.description,
-                                pending.request.permission_level,
-                                pending.request.network_capable,
-                                pending.request.stateful,
-                                pending.request.path.as_deref(),
+                    && pending.request.path.as_deref().is_some_and(|command| {
+                        app.bash_command_allowed_by_prefix(command)
+                            && clawde_core::bash_classifier::classify_bash_command_in(
+                                command,
                                 pending.request.working_dir.as_deref(),
-                                &pending.request.allowed_roots,
-                                clawde_core::network_isolation_enabled(&cmd_ctx.config),
-                            )
-                        })
+                            ) != clawde_core::bash_classifier::BashRiskLevel::Critical
+                    });
+
+                // Evaluate the manager first: the prefix allowlist may turn an
+                // ordinary Ask into an Allow, but it must never bypass a deny
+                // rule, Plan mode, or an irreversible/protected-path guard.
+                // `bash_command_allowed_by_prefix` already rejects Critical
+                // commands (including shell writes to protected paths).
+                let evaluated = tool_ctx
+                    .permission_manager
+                    .as_ref()
+                    .and_then(|manager| manager.lock().ok())
+                    .map(|manager| {
+                        manager.evaluate_with_capabilities(
+                            &pending.request.tool_name,
+                            &pending.request.description,
+                            pending.request.permission_level,
+                            pending.request.network_capable,
+                            pending.request.stateful,
+                            pending.request.path.as_deref(),
+                            pending.request.working_dir.as_deref(),
+                            &pending.request.allowed_roots,
+                            clawde_core::network_isolation_enabled(&cmd_ctx.config),
+                        )
+                    });
+                let reevaluated = match evaluated {
+                    Some(clawde_core::permissions::PermissionDecision::Ask { .. }) | None
+                        if prefix_allowed =>
+                    {
+                        Some(clawde_core::permissions::PermissionDecision::Allow)
+                    }
+                    other => other,
                 };
 
                 match reevaluated {
@@ -9075,7 +9120,18 @@ async fn run_interactive(
                             .cloned(),
                     );
                     app.provider_registry = Some(refreshed.provider_registry);
-                    app.has_credentials = true;
+                    tool_ctx.provider_registry = app.provider_registry.clone();
+                    let store = clawde_core::AuthStore::load();
+                    let store_has = !store.credentials.is_empty()
+                        || !store.keys.is_empty()
+                        || clawde_core::oauth_config::get_codex_tokens().is_some();
+                    app.has_credentials = cmd_ctx.config.resolve_api_key().is_some()
+                        || store_has
+                        || cmd_ctx
+                            .config
+                            .provider
+                            .as_deref()
+                            .is_some_and(|provider| provider != "anthropic");
                 }
                 Err(err) => {
                     app.status_message = Some(format!("Could not activate credentials: {}", err));

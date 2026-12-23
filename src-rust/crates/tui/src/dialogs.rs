@@ -1,9 +1,9 @@
 // dialogs.rs — Permission dialogs and confirmation dialogs.
 
 use clawde_core::action_risk::RiskTier;
-use clawde_core::bash_classifier::classify_bash_command;
+use clawde_core::bash_classifier::classify_bash_command_in;
 use clawde_core::ps_classifier::classify_ps_command;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -70,6 +70,9 @@ pub struct PermissionRequest {
     pub stateful: bool,
     /// Whether the session is using an Ollama network-isolation boundary.
     pub network_isolated: bool,
+    /// Workspace root for resolving relative shell path arguments in the risk
+    /// note; `None` when the caller did not supply one.
+    pub working_dir: Option<std::path::PathBuf>,
     pub options: Vec<PermissionOption>,
     pub selected_option: usize,
     /// Bottom-anchored body scroll: rows of the descriptive content scrolled
@@ -89,6 +92,12 @@ impl PermissionRequest {
         self.network_capable = network_capable;
         self.stateful = stateful;
         self.network_isolated = network_isolated;
+        self
+    }
+
+    /// Attach the workspace root used to resolve relative shell path arguments.
+    pub fn with_working_dir(mut self, working_dir: Option<std::path::PathBuf>) -> Self {
+        self.working_dir = working_dir;
         self
     }
 
@@ -136,6 +145,7 @@ impl PermissionRequest {
             network_capable: false,
             stateful: false,
             network_isolated: false,
+            working_dir: None,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
             options,
@@ -172,6 +182,7 @@ impl PermissionRequest {
             network_capable: false,
             stateful: false,
             network_isolated: false,
+            working_dir: None,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
             options,
@@ -219,6 +230,7 @@ impl PermissionRequest {
             network_capable: false,
             stateful: false,
             network_isolated: false,
+            working_dir: None,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
             options,
@@ -242,6 +254,7 @@ impl PermissionRequest {
             network_capable: false,
             stateful: false,
             network_isolated: false,
+            working_dir: None,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
             options,
@@ -270,6 +283,7 @@ impl PermissionRequest {
             network_capable: false,
             stateful: false,
             network_isolated: false,
+            working_dir: None,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
             options,
@@ -303,6 +317,7 @@ impl PermissionRequest {
             network_capable: false,
             stateful: false,
             network_isolated: false,
+            working_dir: None,
             selected_option: 0,
             scroll_offset: std::cell::Cell::new(0),
             options,
@@ -593,9 +608,9 @@ impl ActionNote {
 /// `WebSearch`) keep the capability line.
 fn action_note_for(pr: &PermissionRequest) -> Option<ActionNote> {
     match &pr.kind {
-        PermissionDialogKind::Bash { command, .. } => {
-            Some(ActionNote::Risk(classify_bash_command(command).into()))
-        }
+        PermissionDialogKind::Bash { command, .. } => Some(ActionNote::Risk(
+            classify_bash_command_in(command, pr.working_dir.as_deref()).into(),
+        )),
         PermissionDialogKind::PowerShell { command } => {
             Some(ActionNote::Risk(classify_ps_command(command).into()))
         }
@@ -920,6 +935,19 @@ pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area:
 // Permission key handler
 // ---------------------------------------------------------------------------
 
+/// Resolve the character for a permission-dialog shortcut. Under the kitty
+/// keyboard protocol Shift+P arrives as `Char('p')` with SHIFT set, so without
+/// normalizing it would match the lowercase `p` (persistent exact-command
+/// allow) instead of uppercase `P` (prefix allow). Non-kitty terminals already
+/// send the final character, so they pass it through unchanged.
+fn permission_key_char(kitty_active: bool, c: char, modifiers: KeyModifiers) -> char {
+    if kitty_active {
+        crate::app::normalize_char_with_shift(c, modifiers)
+    } else {
+        c
+    }
+}
+
 /// Handle a key event while a permission dialog is active.
 ///
 /// Returns `true` if the dialog was confirmed/dismissed (caller should clear it).
@@ -929,9 +957,18 @@ pub fn render_permission_dialog(frame: &mut Frame, pr: &PermissionRequest, area:
 /// - 4-option dialog (Generic / FileWrite / Bash without prefix): digits 1–4 valid.
 /// - 5-option dialog (Bash with prefix): digits 1–5 valid.
 pub fn handle_permission_key(pr: &mut PermissionRequest, key: KeyEvent) -> bool {
+    handle_permission_key_with_kitty(pr, key, crate::keyboard_enhancement_active())
+}
+
+fn handle_permission_key_with_kitty(
+    pr: &mut PermissionRequest,
+    key: KeyEvent,
+    kitty_active: bool,
+) -> bool {
     let option_count = pr.options.len();
     match key.code {
         KeyCode::Char(c) => {
+            let c = permission_key_char(kitty_active, c, key.modifiers);
             if let Some(digit) = c.to_digit(10) {
                 let idx = (digit as usize).saturating_sub(1);
                 if idx < option_count {
@@ -2195,6 +2232,32 @@ mod tests {
         let confirmed = handle_permission_key(&mut pr, key(KeyCode::Char('6')));
         assert!(confirmed);
         assert_eq!(pr.selected_option, 5);
+    }
+
+    #[test]
+    fn permission_key_shift_selects_uppercase_options_under_kitty() {
+        let mut pr = PermissionRequest::bash(
+            "id".to_string(),
+            "Bash".to_string(),
+            "desc".to_string(),
+            "git status".to_string(),
+            Some("git ".to_string()),
+        );
+        let prefix_index = pr.options.iter().position(|opt| opt.key == 'P').unwrap();
+        let shift_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SHIFT);
+        assert!(handle_permission_key_with_kitty(&mut pr, shift_p, true));
+        assert_eq!(pr.selected_option, prefix_index);
+
+        let mut pr =
+            PermissionRequest::standard("id".to_string(), "Bash".to_string(), "desc".to_string());
+        let session_index = pr.options.iter().position(|opt| opt.key == 'Y').unwrap();
+        let shift_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SHIFT);
+        assert!(handle_permission_key_with_kitty(&mut pr, shift_y, true));
+        assert_eq!(pr.selected_option, session_index);
+
+        assert_eq!(permission_key_char(true, 'y', KeyModifiers::SHIFT), 'Y');
+        assert_eq!(permission_key_char(true, 'p', KeyModifiers::SHIFT), 'P');
+        assert_eq!(permission_key_char(false, 'Y', KeyModifiers::SHIFT), 'Y');
     }
 
     #[test]

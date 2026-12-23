@@ -57,6 +57,7 @@ use crate::tasks_overlay::render_tasks_overlay;
 use crate::theme_creator::render_theme_creator;
 use crate::theme_screen::render_theme_screen;
 use crate::transcript_turn::{build_transcript_turns, TranscriptTurn};
+use crate::vault_dialog::render_vault_dialog;
 use crate::virtual_list::{VirtualItem, VirtualList};
 use crate::voice_mode_notice::render_voice_mode_notice;
 use clawde_core::constants::APP_VERSION;
@@ -1196,6 +1197,11 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             app.prompt_input.vim_enabled,
             size,
         );
+    }
+
+    // Credential vault unlock dialog (/password)
+    if app.vault_dialog.visible {
+        render_vault_dialog(frame, &app.vault_dialog, app.prompt_input.vim_enabled, size);
     }
 
     // Custom provider URL + API key dialog.

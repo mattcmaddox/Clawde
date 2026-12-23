@@ -17,7 +17,7 @@ This document is the complete reference for every slash command available in Cla
 9. [Agents & Tasks](#agents--tasks) — `/agents`, `/tasks`, `/goal`, `/managed-agents`, `/agent`
 10. [Planning & Review](#planning--review) — `/plan`, `/ultrareview`
 11. [MCP & Integrations](#mcp--integrations) — `/mcp`, `/skills`, `ultracode`, `/plugin`, `/chrome`
-12. [Authentication](#authentication) — `/login`, `/logout`, `/accounts`, `/switch`
+12. [Authentication](#authentication) — `/login`, `/logout`, `/accounts`, `/switch`, `/password`
 13. [Display & Terminal](#display--terminal) — `/theme`, `/output-style`, `/statusline`, `/vim`, `/terminal-setup`, `/caveman`, `/cathead`, `/normal`, `/mobile`, `/color`, `/stickers`
 14. [Diagnostics & Info](#diagnostics--info) — `/doctor`, `/health`, `/verify`, `/version`, `/update`
 15. [Export & Sharing](#export--sharing) — `/export`, `/copy`
@@ -1509,6 +1509,59 @@ Mode (`free/auto`). Run `/accounts` first to see available profile ids.
 ```
 /switch work                     — set active Anthropic profile to "work"
 /switch --codex personal         — set active Codex profile to "personal"
+```
+
+---
+
+### /password
+
+Pull a remote `vault.json` and use it alongside your local `~/.clawde/auth.json`.
+See [Authentication Guide](./auth.md#credential-vault-vaultjson) for the storage
+and merge rules.
+
+```
+/password          — open the remote vault dialog (HTTPS URL + optional password)
+/password status   — show vault status, local vault path, publish path and remembered URL
+/password lock     — drop the unlocked vault from memory for this session
+```
+
+The dialog shows `https://` as a fixed prefix in the URL field; type only the
+site name or host/path (pre-filled from `CLAWDE_VAULT_URL` or the remembered
+`settings.json` `config.vaultUrl`; a pasted full URL has its prefix stripped).
+A bare site name such as `mysite` expands to
+`https://mysite.duckdns.org/clawde/vault.json`. Leave the password blank for a
+plaintext `vault.json` served without auth. Otherwise the password is the HTTP
+basic auth password for a plaintext `vault.json` (or the vault password for an
+encrypted envelope published with `clawde vault init --encrypt`). The URL is
+remembered in `settings.json`; the password is never stored. In an SSH
+session, paste the password with the terminal's paste shortcut (Ctrl+Shift+V
+or right-click); the dialog's `Ctrl+V` reads only the system clipboard of the
+machine running Clawde.
+
+When a remote URL is entered, a `Save local copy` checkbox appears below the
+password field; check it with `space` to create `~/.clawde/vault.json` if it
+is missing (override with `CLAWDE_VAULT_PATH`). Unchecked, a missing local
+vault is not created. Either way, `auth.json`, the local `vault.json`, and an
+existing plaintext `/var/www/clawde/vault.json` publish copy are equal peer
+replicas: after a successful pull every existing plaintext copy is rewritten
+with the same commutative, non-duplicated merged set, and vault copies record
+the remote URL as informational `origin` metadata. An encrypted publish copy
+is skipped by normal sync; rerun `clawde vault init --encrypt` to update it. Clawde loads the local plaintext vault
+automatically at startup even when `auth.json` is missing or empty. `esc`
+cancels a pull in progress.
+
+Headless modes (`--print`, `acp`, `katban`, `serve`, the standalone gateway)
+unlock a remote vault with `CLAWDE_VAULT_URL` plus `CLAWDE_VAULT_PASSWORD` (or
+`CLAWDE_VAULT_PASSWORD_FILE`, or `--vault-password-file <path>`). The local
+plaintext `vault.json` loads automatically without a password.
+
+```bash
+clawde vault status
+clawde vault init        # merge auth/local/publish and rewrite all three
+clawde vault init --encrypt   # encrypted publish copy; local files stay plaintext
+clawde vault publish     # alias for init
+CLAWDE_VAULT_PASSWORD='...' clawde --print "hello"
+clawde --vault-password-file ~/.clawde/vault.pw --print "/password status"
 ```
 
 ---

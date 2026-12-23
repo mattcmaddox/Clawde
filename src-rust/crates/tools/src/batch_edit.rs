@@ -114,7 +114,10 @@ impl Tool for BatchEditTool {
         let permission_path = resolved
             .iter()
             .find(|path| {
-                clawde_core::action_risk::is_protected_path(path.to_string_lossy().as_ref())
+                clawde_core::action_risk::is_protected_path_resolved(
+                    path.to_string_lossy().as_ref(),
+                    Some(&ctx.working_dir),
+                )
             })
             .unwrap_or(&resolved[0])
             .clone();

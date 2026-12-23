@@ -459,7 +459,14 @@ the convention shared by mainstream coding agents: repository metadata
 `.agents`, `.vscode`, `.idea`, `.husky`, `.cargo`, `.devcontainer`, `.yarn`,
 `.mvn`, `.config/git`), and credential or shell configuration locations
 (`.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`, `.gitconfig`, `.bashrc`,
-`.zshrc`, `.netrc`, and similar files). Keeping prompts rare is deliberate —
+`.zshrc`, `.netrc`, and similar files). Shell writes to these paths count as
+protected writes too: output redirections, `tee`, `sed -i`, `touch`, `mkdir`,
+`truncate`, `ln`, `patch`, and `find -delete`/`find -exec` mutations under a
+protected root grade `critical`. Relative shell path arguments resolve through
+workspace symlinks when the working directory is known; command substitutions
+and `eval` are graded recursively, simple shell variables are expanded, and
+`git config` writes (including `~/.gitconfig` and `.git/config`) follow the
+same protected-path guard. Keeping prompts rare is deliberate —
 a dialog on every edit or `ls` trains the user to approve without reading it.
 
 ### `acceptEdits`

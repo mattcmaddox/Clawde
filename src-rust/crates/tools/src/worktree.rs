@@ -227,7 +227,10 @@ impl Tool for EnterWorktreeTool {
                 // hard-block Critical-risk commands, and prompt with the ACTUAL
                 // command text so the user sees exactly what will run.
                 let post_create_output = if let Some(cmd) = params.post_create_command {
-                    let risk = clawde_core::bash_classifier::classify_bash_command(&cmd);
+                    let risk = clawde_core::bash_classifier::classify_bash_command_in(
+                        &cmd,
+                        Some(worktree_path.as_path()),
+                    );
                     if risk == clawde_core::bash_classifier::BashRiskLevel::Critical {
                         format!(
                             "\nPost-create command '{}' was BLOCKED: classified as Critical risk \

@@ -228,6 +228,8 @@ pub mod theme_creator;
 pub mod theme_screen;
 /// Turn-aware transcript grouping and metadata helpers.
 pub mod transcript_turn;
+/// Modal dialog for pulling a remote credential vault (`/password`).
+pub mod vault_dialog;
 /// Vim-modal popup search convention (i to type, esc to exit insert).
 pub mod vim_search;
 /// Virtual scrollable list for efficient message rendering.

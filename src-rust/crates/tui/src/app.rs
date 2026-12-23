@@ -987,7 +987,7 @@ fn layout_to_latin(c: char) -> String {
 /// Other layouts (AZERTY, QWERTZ, etc.) have different shift mappings. For non-US
 /// layouts, we rely on the terminal to send the correctly shifted character, which
 /// most modern terminals do (especially with kitty protocol enabled).
-fn normalize_char_with_shift(c: char, modifiers: KeyModifiers) -> char {
+pub(crate) fn normalize_char_with_shift(c: char, modifiers: KeyModifiers) -> char {
     if !modifiers.contains(KeyModifiers::SHIFT) {
         return c;
     }
@@ -1716,6 +1716,8 @@ pub struct App {
     pub session_id: String,
     /// API key input dialog (opened from /connect for key-based providers).
     pub key_input_dialog: crate::key_input_dialog::KeyInputDialogState,
+    /// `/password` dialog — pull a remote credential vault.
+    pub vault_dialog: crate::vault_dialog::VaultDialogState,
     /// `/keys` popup — j/k-navigable CRUD over stored API keys.
     pub keys_dialog: crate::keys_dialog::KeysDialogState,
     pub credential_import: crate::credential_import_dialog::CredentialImportState,
@@ -2517,6 +2519,7 @@ impl App {
             models_menu: crate::models_menu::ModelsMenuState::new(),
             spec_review: crate::spec_review::SpecReviewState::new(),
             key_input_dialog: crate::key_input_dialog::KeyInputDialogState::new(),
+            vault_dialog: crate::vault_dialog::VaultDialogState::new(),
             keys_dialog: crate::keys_dialog::KeysDialogState::new(),
             credential_import: crate::credential_import_dialog::CredentialImportState::new(),
             custom_provider_dialog: crate::custom_provider_dialog::CustomProviderDialogState::new(),
@@ -5295,6 +5298,7 @@ impl App {
         self.import_config_dialog = ImportConfigDialogState::new();
         self.model_picker = ModelPickerState::new();
         self.key_input_dialog = crate::key_input_dialog::KeyInputDialogState::new();
+        self.vault_dialog = crate::vault_dialog::VaultDialogState::new();
         self.keys_dialog = crate::keys_dialog::KeysDialogState::new();
         self.custom_provider_dialog =
             crate::custom_provider_dialog::CustomProviderDialogState::new();
@@ -5854,6 +5858,38 @@ impl App {
             return true;
         }
 
+        // `/password` opens the vault dialog; `/password lock` relocks the
+        // process immediately. Other subcommands (`status`, etc.) stay at the
+        // commands layer so headless/TUI share the same text output.
+        if cmd == "password" {
+            let arg = args.trim();
+            if arg.is_empty() {
+                self.close_secondary_views();
+                // Pre-fill the HTTPS vault URL: CLAWDE_VAULT_URL wins, then the
+                // remembered setting, then the in-memory config value.
+                let remembered = clawde_core::vault::configured_vault_url()
+                    .or_else(|| {
+                        self.config
+                            .vault_url
+                            .as_deref()
+                            .map(clawde_core::vault::Vault::strip_url_password)
+                    })
+                    .unwrap_or_default();
+                self.vault_dialog.open(&remembered);
+                return true;
+            }
+            if arg.eq_ignore_ascii_case("lock") {
+                clawde_core::vault::lock();
+                self.auth_store.reload();
+                self.refresh_free_provider();
+                self.refresh_has_credentials();
+                self.pending_provider_reload = true;
+                self.status_message = Some("Credential vault locked.".to_string());
+                return true;
+            }
+            return false;
+        }
+
         if cmd == "plan" && !args.trim().is_empty() {
             match args.trim() {
                 // Opening the user's editor must not alter tool permissions.
@@ -6351,6 +6387,7 @@ impl App {
         self.katban_controls.close();
         self.cat_chat.close();
         self.key_input_dialog.close();
+        self.vault_dialog.close();
         self.custom_provider_dialog.close();
         self.ollama_config_dialog.close();
         self.keys_dialog.close();
@@ -6405,6 +6442,7 @@ impl App {
             || self.import_config_picker.visible
             || self.connect_dialog.visible
             || self.key_input_dialog.visible
+            || self.vault_dialog.visible
             || self.custom_provider_dialog.visible
             || self.ollama_config_dialog.visible
             || self.keys_dialog.visible
@@ -8213,6 +8251,78 @@ impl App {
                         || self.ask_user_dialog.options.is_none() =>
                 {
                     self.ask_user_dialog.move_cursor_end();
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        if self.vault_dialog.visible {
+            // Vim-modal text entry: opens in insert; Esc exits insert before
+            // the dialog closes.
+            match self
+                .vault_dialog
+                .vim_search
+                .handle_key(self.prompt_input.vim_enabled, &key)
+            {
+                VimSearchKey::Consumed => return false,
+                VimSearchKey::PushChar(c) => {
+                    let c = self.shift_normalize(c, key.modifiers);
+                    self.vault_dialog.insert_char(c);
+                    return false;
+                }
+                VimSearchKey::PopChar => {
+                    self.vault_dialog.backspace();
+                    return false;
+                }
+                VimSearchKey::Passthrough => {}
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    // Closing while busy cancels: the background thread only
+                    // prepares the vault and never installs it by itself.
+                    self.vault_dialog.close();
+                }
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                    if !self.vault_dialog.busy {
+                        self.vault_dialog.focus_next_field();
+                    }
+                }
+                KeyCode::Enter => {
+                    if self.vault_dialog.busy {
+                        return false;
+                    }
+                    if self.vault_dialog.active_field == crate::vault_dialog::VaultField::Url {
+                        self.vault_dialog.focus_password();
+                    } else {
+                        self.vault_dialog.begin_unlock();
+                    }
+                }
+                KeyCode::Backspace => self.vault_dialog.backspace(),
+                KeyCode::Delete => self.vault_dialog.delete_char(),
+                KeyCode::Left => self.vault_dialog.move_cursor_left(),
+                KeyCode::Right => self.vault_dialog.move_cursor_right(),
+                KeyCode::Home => self.vault_dialog.move_cursor_home(),
+                KeyCode::End => self.vault_dialog.move_cursor_end(),
+                KeyCode::Char('v')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
+                    if !self.vault_dialog.busy {
+                        match crate::image_paste::read_clipboard_text() {
+                            Some(text) if !text.is_empty() => self.vault_dialog.paste(&text),
+                            _ => {
+                                self.vault_dialog.error = Some(
+                                    "Clipboard unavailable. Use your terminal's paste shortcut (Ctrl+Shift+V or right-click) or type the password."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !self.prompt_input.vim_enabled => {
+                    let c = self.shift_normalize(c, key.modifiers);
+                    self.vault_dialog.insert_char(c);
                 }
                 _ => {}
             }
@@ -12752,6 +12862,10 @@ impl App {
 
     /// Handle a key event while a permission dialog is active.
     fn handle_permission_key(&mut self, key: KeyEvent) {
+        let normalized_char = match key.code {
+            KeyCode::Char(c) => Some(self.shift_normalize(c, key.modifiers)),
+            _ => None,
+        };
         let pr = match self.permission_request.as_mut() {
             Some(p) => p,
             None => return,
@@ -12759,6 +12873,7 @@ impl App {
 
         match key.code {
             KeyCode::Char(c) => {
+                let c = normalized_char.unwrap_or(c);
                 if let Some(digit) = c.to_digit(10) {
                     let idx = (digit as usize).saturating_sub(1);
                     if idx < pr.options.len() {
@@ -12904,10 +13019,21 @@ impl App {
 
     /// Returns `true` if the given bash `command` is covered by the session-local
     /// prefix allowlist (i.e. its first word matches an entry in
-    /// `bash_prefix_allowlist`).  Used by callers to skip the permission dialog.
+    /// `bash_prefix_allowlist`). Used by callers to skip the permission dialog
+    /// for ordinary commands.
+    ///
+    /// The allowlist never covers a command graded `critical` (irreversible
+    /// actions and shell writes to protected paths). Those stay guarded by
+    /// `PermissionManager` — prompt in Default and AcceptEdits, deny in Plan
+    /// and bypass.
     pub fn bash_command_allowed_by_prefix(&self, command: &str) -> bool {
         let first_word = command.split_whitespace().next().unwrap_or("");
-        !first_word.is_empty() && self.bash_prefix_allowlist.contains(first_word)
+        if first_word.is_empty() || !self.bash_prefix_allowlist.contains(first_word) {
+            return false;
+        }
+        let working_dir = self.current_dir.as_deref().map(std::path::Path::new);
+        clawde_core::bash_classifier::classify_bash_command_in(command, working_dir)
+            != clawde_core::bash_classifier::BashRiskLevel::Critical
     }
 
     // ---- Advanced mouse interaction helpers --------------------------------
@@ -13063,6 +13189,11 @@ impl App {
     fn get_active_popup_rect(&self) -> Option<ratatui::layout::Rect> {
         if self.key_input_dialog.visible {
             let r = self.key_input_dialog.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.vault_dialog.visible {
+            let r = self.vault_dialog.last_rect.get();
             if r.area() > 0 {
                 return Some(r);
             }
@@ -13250,6 +13381,13 @@ impl App {
     pub fn handle_paste_data(&mut self, data: String) {
         use crate::image_paste::PastedImage;
         use crate::prompt_input::detect_pasted_path;
+
+        if self.vault_dialog.visible {
+            if !self.vault_dialog.busy {
+                self.vault_dialog.paste(&data);
+            }
+            return;
+        }
 
         if let Some(path) = detect_pasted_path(&data) {
             let ext = path
@@ -13845,6 +13983,7 @@ impl App {
             || self.import_config_picker.visible
             || self.connect_dialog.visible
             || self.key_input_dialog.visible
+            || self.vault_dialog.visible
             || self.custom_provider_dialog.visible
             || self.ollama_config_dialog.visible
             || self.keys_dialog.visible
@@ -14998,7 +15137,90 @@ impl App {
     /// welcome screen's "Recent activity" list and the `/session` browser
     /// stay permanently empty: the loads are
     /// one-shot async tasks that only run while this is polled.
+    /// Drain the `/password` dialog's background pull result and apply it to
+    /// the live session: remember only the URL in settings, reload the auth
+    /// store (which merges the unlocked vault with auth.json and all local
+    /// vault.json copies), rewrite every existing store with the complete
+    /// merged set, rebuild the free chain, and ask the CLI runtime to rebuild
+    /// its client/providers with the new credentials.
+    pub fn poll_vault_dialog(&mut self) {
+        let Some(crate::vault_dialog::VaultDialogOutcome::Unlocked {
+            unlocked,
+            remembered_url,
+            source,
+            save_local_to,
+        }) = self.vault_dialog.poll()
+        else {
+            return;
+        };
+        let origin = match &source {
+            clawde_core::vault::VaultSource::Remote(url) => {
+                clawde_core::vault::VaultOrigin::remote(url)
+            }
+            clawde_core::vault::VaultSource::Local(path) => {
+                clawde_core::vault::VaultOrigin::local(path)
+            }
+        };
+        // Saving here (not in the background thread) means a cancelled or
+        // closed dialog can never write a local vault file behind the user's
+        // back. On failure the dialog stays open with the error and nothing is
+        // installed.
+        if let Some(local_path) = save_local_to {
+            if let Err(error) = unlocked.save_local_copy(&local_path) {
+                self.vault_dialog.error = Some(format!(
+                    "could not save local vault to {}: {error}",
+                    local_path.display()
+                ));
+                return;
+            }
+        }
+        // Installing here (not in the background thread) means a cancelled or
+        // closed dialog can never leave a hidden unlocked vault behind.
+        clawde_core::vault::install_unlocked(unlocked);
+        self.vault_dialog.close();
+        let remembered = Some(remembered_url.trim().to_string()).filter(|value| !value.is_empty());
+        self.config.vault_url = remembered.clone();
+        if let Ok(mut settings) = Settings::load_sync() {
+            settings.config.vault_url = remembered;
+            if let Err(error) = settings.save_sync() {
+                tracing::warn!("failed to persist vault URL setting: {error}");
+            }
+        }
+        self.auth_store.reload();
+        // Every existing store is a peer: rewrite auth.json (when present),
+        // the local vault copy, and the published copy with the same complete
+        // merged set. Missing files are skipped; a write failure never fails
+        // the unlock.
+        self.auth_store
+            .sync_existing_stores_with_origin(Some(&origin));
+        self.refresh_free_provider();
+        self.refresh_has_credentials();
+        self.pending_provider_reload = true;
+        self.status_message = Some(
+            "🐾 Credentials unlocked 🐾, you have the power of 9 cats! 🐾 Use it wisely 🐾"
+                .to_string(),
+        );
+    }
+
+    /// Recompute whether the session has any credential source. Used after a
+    /// vault unlock/lock changes what the auth store exposes.
+    pub fn refresh_has_credentials(&mut self) {
+        let store_has = !self.auth_store.credentials.is_empty()
+            || !self.auth_store.keys.is_empty()
+            || clawde_core::oauth_config::get_codex_tokens().is_some();
+        self.has_credentials = self.config.resolve_api_key().is_some()
+            || store_has
+            || self
+                .config
+                .provider
+                .as_deref()
+                .is_some_and(|provider| provider != "anthropic");
+    }
+
     pub fn poll_background_loads(&mut self) {
+        // Apply a completed `/password` vault unlock (background Argon2id /
+        // HTTPS fetch) before the frame renders.
+        self.poll_vault_dialog();
         // Drain background session-list results.
         if let Some(ref mut rx) = self.session_list_rx {
             match rx.try_recv() {
@@ -21492,6 +21714,55 @@ mod tests {
     }
 
     #[test]
+    fn test_bash_prefix_does_not_allow_critical_or_protected_writes() {
+        let mut app = make_app();
+        app.bash_prefix_allowlist.insert("echo".to_string());
+        app.bash_prefix_allowlist.insert("find".to_string());
+        assert!(app.bash_command_allowed_by_prefix("echo hi"));
+        assert!(app.bash_command_allowed_by_prefix("find . -name '*.rs'"));
+        assert!(!app.bash_command_allowed_by_prefix("echo x > /etc/hosts"));
+        assert!(!app.bash_command_allowed_by_prefix("echo x >> ~/.bashrc"));
+        assert!(!app.bash_command_allowed_by_prefix("find /etc -delete"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bash_prefix_resolves_relative_symlink_targets() {
+        use std::os::unix::fs::symlink;
+        let mut app = make_app();
+        let dir = tempfile::tempdir().expect("tempdir");
+        symlink("/etc/hosts", dir.path().join("link.txt")).expect("symlink");
+        app.set_working_directory(dir.path());
+        app.bash_prefix_allowlist.insert("echo".to_string());
+        assert!(!app.bash_command_allowed_by_prefix("echo x > link.txt"));
+    }
+
+    #[test]
+    fn test_permission_dialog_shift_p_selects_prefix_option_under_kitty() {
+        use crate::dialogs::PermissionRequest;
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+
+        let mut app = make_app();
+        app.kitty_keyboard_active = true;
+        app.permission_request = Some(PermissionRequest::bash(
+            "tu-shift".to_string(),
+            "Bash".to_string(),
+            "This will execute a shell command.".to_string(),
+            "git status".to_string(),
+            Some("git".to_string()),
+        ));
+        let key = KeyEvent {
+            code: KeyCode::Char('p'),
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        app.handle_permission_key(key);
+        assert!(app.permission_request.is_none());
+        assert!(app.bash_command_allowed_by_prefix("git status"));
+    }
+
+    #[test]
     fn test_bash_prefix_allowlist_via_enter_on_p_option() {
         use crate::dialogs::PermissionRequest;
         use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
@@ -22429,5 +22700,80 @@ mod tests {
         ];
         // First OR group fails (no audio or pdf), so whole match fails.
         assert!(!matches_capability_groups(&m, &groups));
+    }
+
+    #[test]
+    fn password_slash_opens_vault_dialog_with_remembered_url_and_masks_password() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.config.vault_url = Some("https://vault.example/vault.json".to_string());
+
+        assert!(app.intercept_slash_command_with_args("password", ""));
+        assert!(app.vault_dialog.visible);
+        assert_eq!(app.vault_dialog.url_input, "vault.example/vault.json");
+        assert_eq!(
+            app.vault_dialog.active_field,
+            crate::vault_dialog::VaultField::Url
+        );
+
+        // Enter on the URL field focuses the password field; typed characters
+        // go there and are never stored beyond the dialog.
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.vault_dialog.active_field,
+            crate::vault_dialog::VaultField::Password
+        );
+        for ch in "vault-pass-123".chars() {
+            app.handle_key_event(press_key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.vault_dialog.password_input, "vault-pass-123");
+        app.handle_key_event(press_key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.vault_dialog.visible);
+        assert!(app.vault_dialog.password_input.is_empty());
+    }
+
+    #[test]
+    fn password_dialog_space_toggles_save_local_checkbox() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.config.vault_url = Some("https://vault.example/vault.json".to_string());
+        assert!(app.intercept_slash_command_with_args("password", ""));
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key_event(press_key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(
+            app.vault_dialog.active_field,
+            crate::vault_dialog::VaultField::SaveLocal
+        );
+        app.handle_key_event(press_key(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(app.vault_dialog.save_local);
+        app.handle_key_event(press_key(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.vault_dialog.save_local);
+        assert!(app.vault_dialog.password_input.is_empty());
+    }
+
+    #[test]
+    fn password_dialog_receives_paste_instead_of_the_prompt() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        assert!(app.intercept_slash_command_with_args("password", ""));
+        app.handle_paste_data("https://vault.example/v.json\n".to_string());
+        // The fixed https:// prefix is not stored in the editable field.
+        assert_eq!(app.vault_dialog.url_input, "vault.example/v.json");
+        assert!(app.prompt_input.text.is_empty());
+    }
+
+    #[test]
+    fn password_lock_slash_relocks_and_requests_provider_reload() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.has_credentials = true;
+
+        assert!(app.intercept_slash_command_with_args("password", "lock"));
+        assert!(app.pending_provider_reload);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Credential vault locked.")
+        );
+        assert!(!clawde_core::vault::is_unlocked());
     }
 }

@@ -552,7 +552,9 @@ pub use verify_cmd::*;
 mod extras;
 pub use extras::*;
 mod keys;
+mod password;
 pub use keys::*;
+pub use password::*;
 mod ui_settings;
 use ui_settings::*;
 mod routing;
@@ -3122,6 +3124,8 @@ pub fn all_commands() -> Vec<Box<dyn SlashCommand>> {
         Box::new(ModeCommand),
         // Multi-key management
         Box::new(KeysCommand),
+        // Encrypted credential vault unlock/lock/status
+        Box::new(PasswordCommand),
         // Rate-limit query
         Box::new(LimitsCommand),
         // Routing strategy for free mode

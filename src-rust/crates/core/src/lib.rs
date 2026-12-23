@@ -2536,6 +2536,16 @@ pub mod config {
         pub theme: Theme,
         #[serde(default)]
         pub output_style: Option<String>,
+        /// Remembered HTTPS URL for a self-hosted encrypted credential vault
+        /// (not a secret; prefills the `/password` dialog). The vault password
+        /// is never stored.
+        #[serde(
+            default,
+            rename = "vaultUrl",
+            alias = "vault_url",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub vault_url: Option<String>,
         /// Last-used free-model task sort ("all", "coding", …) restored into
         /// the /models picker at startup. Absence means the default (All).
         #[serde(default, rename = "freeTaskSort", alias = "free_task_sort")]
@@ -4767,6 +4777,7 @@ pub mod config {
                 mode: over.config.mode.or(base.config.mode),
                 theme: over.config.theme,
                 output_style: over.config.output_style.or(base.config.output_style),
+                vault_url: over.config.vault_url.or(base.config.vault_url),
                 free_task_sort: over.config.free_task_sort.or(base.config.free_task_sort),
                 auto_compact: over.config.auto_compact || base.config.auto_compact,
                 import_external_sessions_on_start: over.config.import_external_sessions_on_start
@@ -7380,12 +7391,16 @@ pub mod permissions {
     /// Protected paths follow the convention used by mainstream coding agents
     /// (repository metadata, tool/agent configuration, and credential stores);
     /// ordinary in-workspace file edits, including overwrites, are routine.
-    fn file_mutation_reason(tool_name: &str, path: Option<&str>) -> Option<String> {
+    fn file_mutation_reason(
+        tool_name: &str,
+        path: Option<&str>,
+        working_dir: Option<&std::path::Path>,
+    ) -> Option<String> {
         if !is_file_mutator_tool(tool_name) {
             return None;
         }
         let target = path?;
-        if crate::action_risk::is_protected_path(target) {
+        if crate::action_risk::is_protected_path_resolved(target, working_dir) {
             return Some(format!(
                 "{} targets the protected path `{}`. Writes to protected paths need your approval.",
                 tool_name, target
@@ -7423,11 +7438,12 @@ pub mod permissions {
         network_capable: bool,
         stateful: bool,
     ) -> crate::action_risk::RiskTier {
-        let tier = crate::action_risk::risk_tier(
+        let tier = crate::action_risk::risk_tier_in(
             tool_name,
             description,
             level,
             path,
+            working_dir,
             network_capable,
             stateful,
         );
@@ -7566,12 +7582,13 @@ pub mod permissions {
         ///
         /// Evaluation order (faithful to the capability policy):
         /// 1. Hard boundaries and explicit deny rules.
-        /// 2. BypassPermissions → Allow when no deny matched.
-        /// 3. Check allow rules (persistent first, then session) → if any
+        /// 2. Protected-path and critical-shell guards (before allow rules).
+        /// 3. BypassPermissions → Allow when no deny matched.
+        /// 4. Check allow rules (persistent first, then session) → if any
         ///    matched, Allow.
-        /// 4. AcceptEdits → Allow (auto-accept file edits).
-        /// 5. Plan mode → Allow reads; deny everything else.
-        /// 6. Default → auto-approve up to `DEFAULT_AUTO_APPROVE_TIER`; ask above.
+        /// 5. AcceptEdits → Allow (auto-accept file edits).
+        /// 6. Plan mode → Allow reads; deny everything else.
+        /// 7. Default → auto-approve up to `DEFAULT_AUTO_APPROVE_TIER`; ask above.
         pub fn evaluate(
             &self,
             tool_name: &str,
@@ -7676,9 +7693,13 @@ pub mod permissions {
 
             // Protected paths are guarded in every mode and before allow
             // rules, matching mainstream coding agents (Claude Code, Codex):
-            // Default and AcceptEdits prompt; Plan and bypass refuse.
+            // Default and AcceptEdits prompt; Plan and bypass refuse. The
+            // resolved check catches a workspace symlink aimed at a protected
+            // file or directory.
             if is_file_mutator_tool(tool_name)
-                && path.is_some_and(crate::action_risk::is_protected_path)
+                && path.is_some_and(|target| {
+                    crate::action_risk::is_protected_path_resolved(target, working_dir)
+                })
             {
                 if !matches!(
                     self.mode,
@@ -7686,8 +7707,30 @@ pub mod permissions {
                 ) {
                     return PermissionDecision::Deny;
                 }
-                if let Some(reason) = file_mutation_reason(tool_name, path) {
+                if let Some(reason) = file_mutation_reason(tool_name, path, working_dir) {
                     return PermissionDecision::Ask { reason };
+                }
+            }
+
+            // Critical shell commands (irreversible actions and shell writes
+            // to protected paths) are guarded before allow rules and bypass,
+            // like the file guard above. A saved allow rule or prefix can
+            // approve an ordinary command, but never a critical one.
+            if tool_name == "Bash" {
+                let command = path.unwrap_or(description);
+                if crate::bash_classifier::classify_bash_command_in(command, working_dir)
+                    == crate::bash_classifier::BashRiskLevel::Critical
+                {
+                    if !matches!(
+                        self.mode,
+                        PermissionMode::Default | PermissionMode::AcceptEdits
+                    ) {
+                        return PermissionDecision::Deny;
+                    }
+                    return PermissionDecision::Ask {
+                        reason: "This shell command is critical: it is irreversible or writes to a protected path."
+                            .to_string(),
+                    };
                 }
             }
 
@@ -7744,7 +7787,11 @@ pub mod permissions {
                 }
                 if tool_name == "Bash" {
                     let command = path.unwrap_or(description);
-                    if crate::bash_classifier::is_auto_approvable(command, &self.mode) {
+                    if crate::bash_classifier::is_auto_approvable_in(
+                        command,
+                        &self.mode,
+                        working_dir,
+                    ) {
                         return PermissionDecision::Allow;
                     }
                 }
@@ -8025,10 +8072,12 @@ pub mod permissions {
             use crate::config::PermissionMode;
             let protected_write = !request.stateful
                 && is_file_mutator_tool(&request.tool_name)
-                && request
-                    .path
-                    .as_deref()
-                    .is_some_and(crate::action_risk::is_protected_path);
+                && request.path.as_deref().is_some_and(|path| {
+                    crate::action_risk::is_protected_path_resolved(
+                        path,
+                        request.working_dir.as_deref(),
+                    )
+                });
             match self.mode {
                 PermissionMode::BypassPermissions => {
                     if protected_write {
@@ -8630,6 +8679,118 @@ pub mod permissions {
                 ),
                 PermissionDecision::Ask { .. }
             ));
+        }
+
+        #[test]
+        fn allow_rules_do_not_override_critical_shell_commands() {
+            let mut m = mgr(PermissionMode::Default);
+            m.add_session_allow("Bash");
+            for command in [
+                "echo x > ~/.bashrc",
+                "echo x >> /etc/hosts",
+                "tee /etc/hosts",
+                "sed -i 's/a/b/' /etc/hosts",
+                "touch ~/.ssh/authorized_keys",
+                "find /etc -delete",
+                "rm -rf /",
+            ] {
+                match m.evaluate("Bash", command, Some(command), None, &[]) {
+                    PermissionDecision::Ask { .. } => {}
+                    other => panic!("expected Ask for {command}, got {other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn protected_shell_writes_and_find_mutations_ask_in_default() {
+            let m = mgr(PermissionMode::Default);
+            for command in [
+                "echo x > ~/.bashrc",
+                "echo x >> /etc/hosts",
+                "tee /etc/hosts",
+                "sed -i 's/a/b/' /etc/hosts",
+                "touch ~/.ssh/authorized_keys",
+                "find . -delete",
+                "find . -exec rm {} \\;",
+            ] {
+                assert!(
+                    matches!(
+                        m.evaluate("Bash", command, Some(command), None, &[]),
+                        PermissionDecision::Ask { .. }
+                    ),
+                    "expected Ask for {command}"
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_protected_file_asks_in_default_and_denies_bypass() {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let link = dir.path().join("link.txt");
+            symlink("/etc/hosts", &link).expect("symlink");
+            let target = link.to_string_lossy().to_string();
+            let m = mgr(PermissionMode::Default);
+            assert!(matches!(
+                m.evaluate("Edit", "edit", Some(&target), Some(dir.path()), &[]),
+                PermissionDecision::Ask { .. }
+            ));
+            let bypass = mgr(PermissionMode::BypassPermissions);
+            assert_eq!(
+                bypass.evaluate("Edit", "edit", Some(&target), Some(dir.path()), &[]),
+                PermissionDecision::Deny
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn relative_symlink_shell_write_asks_in_default_and_denies_bypass() {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().expect("tempdir");
+            symlink("/etc/hosts", dir.path().join("link.txt")).expect("symlink");
+            let cmd = "echo x > link.txt";
+            let m = mgr(PermissionMode::Default);
+            assert!(matches!(
+                m.evaluate("Bash", cmd, Some(cmd), Some(dir.path()), &[]),
+                PermissionDecision::Ask { .. }
+            ));
+            let bypass = mgr(PermissionMode::BypassPermissions);
+            assert_eq!(
+                bypass.evaluate("Bash", cmd, Some(cmd), Some(dir.path()), &[]),
+                PermissionDecision::Deny
+            );
+        }
+
+        #[test]
+        fn indirection_and_git_config_writes_are_guarded() {
+            let m = mgr(PermissionMode::Default);
+            for command in [
+                "eval 'echo x > /etc/hosts'",
+                "f=/etc/hosts; echo x > $f",
+                "git config --global user.name Alice",
+                "awk 'BEGIN { system(\"rm -rf /\") }'",
+            ] {
+                assert!(
+                    matches!(
+                        m.evaluate("Bash", command, Some(command), None, &[]),
+                        PermissionDecision::Ask { .. }
+                    ),
+                    "expected Ask for {command}"
+                );
+            }
+            let bypass = mgr(PermissionMode::BypassPermissions);
+            for command in [
+                "eval 'echo x > /etc/hosts'",
+                "f=/etc/hosts; echo x > $f",
+                "git config --global user.name Alice",
+            ] {
+                assert_eq!(
+                    bypass.evaluate("Bash", command, Some(command), None, &[]),
+                    PermissionDecision::Deny,
+                    "{command}"
+                );
+            }
         }
 
         #[test]
@@ -10108,6 +10269,7 @@ pub mod session_tracing;
 pub mod system_prompt;
 pub mod team_memory_sync;
 pub mod tips;
+pub mod vault;
 pub mod voice;
 
 // ---------------------------------------------------------------------------

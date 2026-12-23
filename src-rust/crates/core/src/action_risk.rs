@@ -1,6 +1,6 @@
 //! Deterministic action-risk classification used as a permission backstop.
 
-use crate::bash_classifier::{classify_bash_command, BashRiskLevel};
+use crate::bash_classifier::{classify_bash_command, classify_bash_command_in, BashRiskLevel};
 use crate::permissions::PermissionLevel;
 use crate::ps_classifier::{classify_ps_command, PsRiskLevel};
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,30 @@ pub fn is_protected_path(path: &str) -> bool {
         }
     }
 
+    // Normalize `.` and `..` so `.claude/worktrees/../settings.json` is
+    // checked as `.claude/settings.json` and `/tmp/../etc/hosts` as
+    // `/etc/hosts`.
+    let absolute = normalized.starts_with('/');
+    let mut components: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if components.last().is_some_and(|last| *last != "..") {
+                    components.pop();
+                } else if !absolute {
+                    components.push("..");
+                }
+            }
+            _ => components.push(part),
+        }
+    }
+    let normalized_path = if absolute {
+        format!("/{}", components.join("/"))
+    } else {
+        components.join("/")
+    };
+    let lower = normalized_path.to_ascii_lowercase();
     for system in [
         "/etc",
         "/bin",
@@ -132,19 +156,6 @@ pub fn is_protected_path(path: &str) -> bool {
     ] {
         if lower == system || lower.starts_with(&format!("{system}/")) {
             return true;
-        }
-    }
-
-    // Normalize `.` and `..` so `.claude/worktrees/../settings.json` is
-    // checked as `.claude/settings.json`.
-    let mut components: Vec<&str> = Vec::new();
-    for part in normalized.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                components.pop();
-            }
-            _ => components.push(part),
         }
     }
     let Some(last) = components.last() else {
@@ -222,6 +233,48 @@ pub fn is_protected_path(path: &str) -> bool {
     false
 }
 
+/// Return true when `path` is protected either lexically or after resolving
+/// symlinks. Relative paths are resolved against `base` (the workspace root)
+/// when it is supplied.
+///
+/// The lexical check runs first so paths that do not exist yet and shell
+/// arguments that were never resolved still work. Symlinks are resolved by
+/// walking up to the longest existing ancestor, which catches a workspace
+/// link that points at `/etc` or a credential file even when the final
+/// component has not been created.
+pub fn is_protected_path_resolved(path: &str, base: Option<&std::path::Path>) -> bool {
+    if is_protected_path(path) {
+        return true;
+    }
+    let candidate = std::path::Path::new(path);
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Some(base) = base {
+        base.join(candidate)
+    } else {
+        return false;
+    };
+    let mut probe = absolute;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&probe) {
+            let mut resolved = canonical;
+            for part in tail.iter().rev() {
+                resolved.push(part);
+            }
+            return is_protected_path(&resolved.to_string_lossy());
+        }
+        let Some(name) = probe.file_name().map(|name| name.to_os_string()) else {
+            return false;
+        };
+        let Some(parent) = probe.parent().map(|parent| parent.to_path_buf()) else {
+            return false;
+        };
+        tail.push(name);
+        probe = parent;
+    }
+}
+
 /// Grade a tool request on the shared [`RiskTier`] scale without executing it.
 ///
 /// Same inputs as [`classify_action`] and the same shape of reasoning, kept
@@ -239,6 +292,27 @@ pub fn risk_tier(
     network_capable: bool,
     stateful: bool,
 ) -> RiskTier {
+    risk_tier_in(
+        tool_name,
+        description,
+        level,
+        path,
+        None,
+        network_capable,
+        stateful,
+    )
+}
+
+/// [`risk_tier`] with the workspace root used to resolve relative symlinks.
+pub fn risk_tier_in(
+    tool_name: &str,
+    description: &str,
+    level: PermissionLevel,
+    path: Option<&str>,
+    working_dir: Option<&std::path::Path>,
+    network_capable: bool,
+    stateful: bool,
+) -> RiskTier {
     if level == PermissionLevel::Forbidden {
         return RiskTier::Critical;
     }
@@ -247,7 +321,7 @@ pub fn risk_tier(
     let tier = match tool_name.to_ascii_lowercase().as_str() {
         // Shell commands are graded per command; see `classify_action` for
         // why the tool-level network flag is ignored here.
-        "bash" | "shell" | "execute" => classify_bash_command(input).into(),
+        "bash" | "shell" | "execute" => classify_bash_command_in(input, working_dir).into(),
         "powershell" | "powershelltool" => classify_ps_command(input).into(),
         "read" | "fileread" | "glob" | "grep" => {
             if network_capable {
@@ -260,7 +334,7 @@ pub fn risk_tier(
         // workspace bound is applied separately in `PermissionManager`.
         "write" | "filewrite" | "edit" | "fileedit" | "batchedit" | "applypatch"
         | "notebookedit" => match path {
-            Some(target) if is_protected_path(target) => RiskTier::High,
+            Some(target) if is_protected_path_resolved(target, working_dir) => RiskTier::High,
             Some(_) => RiskTier::Low,
             None => RiskTier::Moderate,
         },
@@ -333,7 +407,7 @@ pub fn classify_action(
         }
         "write" | "filewrite" | "edit" | "fileedit" | "batchedit" | "applypatch"
         | "notebookedit" => {
-            if path.is_some_and(is_protected_path) {
+            if path.is_some_and(|target| is_protected_path_resolved(target, None)) {
                 ActionRisk::Irreversible
             } else if path.is_some() {
                 ActionRisk::Safe
@@ -379,6 +453,8 @@ mod tests {
             "/workspace/.agents/skills/x.md",
             "/workspace/.vscode/settings.json",
             "C:\\Windows\\System32\\drivers\\etc\\hosts",
+            "/tmp/../etc/hosts",
+            ".claude/worktrees/../settings.json",
         ] {
             assert!(is_protected_path(path), "expected protected path: {path}");
         }
@@ -391,6 +467,67 @@ mod tests {
         ] {
             assert!(!is_protected_path(path), "expected ordinary path: {path}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_protected_path_catches_symlink_targets() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = dir.path().join("link.txt");
+        symlink("/etc/hosts", &link).expect("symlink");
+        assert!(is_protected_path_resolved(
+            link.to_string_lossy().as_ref(),
+            None
+        ));
+        assert!(!is_protected_path(link.to_string_lossy().as_ref()));
+
+        let linked_dir = dir.path().join("etc-link");
+        symlink("/etc", &linked_dir).expect("symlink dir");
+        let new_file = linked_dir.join("new.conf");
+        assert!(is_protected_path_resolved(
+            new_file.to_string_lossy().as_ref(),
+            None
+        ));
+
+        let ordinary = dir.path().join("ordinary.txt");
+        std::fs::write(&ordinary, b"ok").expect("write");
+        assert!(!is_protected_path_resolved(
+            ordinary.to_string_lossy().as_ref(),
+            None
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn risk_tier_resolves_relative_shell_links_with_working_dir() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        symlink("/etc/hosts", dir.path().join("link.txt")).expect("symlink");
+        let cmd = "echo x > link.txt";
+        assert_eq!(
+            risk_tier(
+                "Bash",
+                cmd,
+                PermissionLevel::Execute,
+                Some(cmd),
+                true,
+                false
+            ),
+            RiskTier::ReadOnly
+        );
+        assert_eq!(
+            risk_tier_in(
+                "Bash",
+                cmd,
+                PermissionLevel::Execute,
+                Some(cmd),
+                Some(dir.path()),
+                true,
+                false
+            ),
+            RiskTier::Critical
+        );
     }
 
     #[test]
