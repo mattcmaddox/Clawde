@@ -924,11 +924,6 @@ pub fn merge_commutative(target: &mut VaultPayload, incoming: &VaultPayload) {
     target.keys.retain(|_, keys| !keys.is_empty());
 }
 
-/// Compatibility name for callers that still use the old additive-merge name.
-pub fn merge_additive(target: &mut VaultPayload, incoming: &VaultPayload) {
-    merge_commutative(target, incoming);
-}
-
 /// What [`sync_existing_plaintext_vaults`] updated.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VaultSyncReport {
