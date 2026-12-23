@@ -156,6 +156,15 @@ pub fn map_provider_error(err: &clawde_api::ProviderError) -> GatewayError {
         QuotaExceeded { message, .. } => {
             GatewayError::rate_limited(detail("Upstream quota exhausted", message), 3600)
         }
+        Timeout { timeout_secs, .. } => GatewayError {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            error_type: "api_error".to_string(),
+            message: format!("Upstream request timed out after {timeout_secs}s"),
+            param: None,
+            code: None,
+            retry_after_secs: None,
+            exhaustion: None,
+        },
         ServerError {
             status, message, ..
         } => {

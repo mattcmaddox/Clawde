@@ -64,6 +64,8 @@ pub mod error_handling;
 
 // Cooldown/retry-time extraction from API error responses.
 pub mod time_extract;
+// Single source of truth for provider error recovery and cooldown policy.
+pub mod retry_policy;
 pub mod tool_name;
 
 // Test-only helpers (CLAWDE_HOME redirect etc.). Compiled only under `cargo

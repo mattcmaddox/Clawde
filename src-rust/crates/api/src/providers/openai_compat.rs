@@ -1424,6 +1424,23 @@ impl LlmProvider for OpenAiCompatProvider {
                     let mut events = Vec::new();
                     let stop = chat_decoder.feed_line(&line, &mut events);
                     for event in events {
+                        // A protocol error frame is a failed stream, not a
+                        // normal event. Surface it as an Err so routing can
+                        // retry or fall back, and no caller mistakes it for a
+                        // complete turn. The decoder already stopped reading.
+                        if let StreamEvent::Error {
+                            error_type,
+                            message,
+                        } = &event
+                        {
+                            yield Err(ProviderError::StreamError {
+                                provider: provider_id.clone(),
+                                message: format!("[{error_type}] {message}"),
+                                partial_response: (!partial_response.is_empty())
+                                    .then(|| partial_response.clone()),
+                            });
+                            return;
+                        }
                         // Any committed output (text, thinking, tool-call JSON)
                         // makes a later failure replay-unsafe.
                         match &event {

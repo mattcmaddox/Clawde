@@ -36,6 +36,13 @@ pub struct OpenAiChatDecoder {
     message_id: String,
     model_name: String,
     thinking_open: bool,
+    /// Set when the upstream sent an `error` frame. A stream that failed must
+    /// not be finished with a synthetic `MessageStop` (that would look like a
+    /// normal completion of truncated output).
+    errored: bool,
+    /// Set once `MessageStop` has been emitted, so `finish` cannot emit a
+    /// duplicate.
+    message_stopped: bool,
     /// Keyed by content-block index → (tool_call_id, name, accumulated_args).
     tool_call_buffers: HashMap<usize, (String, String, String)>,
 }
@@ -48,6 +55,8 @@ impl OpenAiChatDecoder {
             message_id: String::from("unknown"),
             model_name: String::new(),
             thinking_open: false,
+            errored: false,
+            message_stopped: false,
             tool_call_buffers: HashMap::new(),
         }
     }
@@ -66,7 +75,10 @@ impl OpenAiChatDecoder {
         };
 
         if data == "[DONE]" {
-            out.push(StreamEvent::MessageStop);
+            if !self.errored && !self.message_stopped {
+                out.push(StreamEvent::MessageStop);
+                self.message_stopped = true;
+            }
             return true;
         }
 
@@ -77,6 +89,39 @@ impl OpenAiChatDecoder {
                 return false;
             }
         };
+
+        // Some OpenAI-compatible providers report a mid-stream failure as an
+        // SSE data frame `{"error": {...}}` rather than terminating the HTTP
+        // response. Surface it as a protocol event instead of dropping it (an
+        // ignored frame followed by EOF used to look like a clean, truncated
+        // completion). The stream stops here; later frames are not content.
+        if let Some(error) = chunk_json.get("error").filter(|value| !value.is_null()) {
+            let (error_type, message) = match error {
+                Value::String(message) => ("error".to_string(), message.clone()),
+                Value::Object(fields) => {
+                    let error_type = fields
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .or_else(|| fields.get("code").and_then(Value::as_str))
+                        .unwrap_or("error")
+                        .to_string();
+                    let message = fields
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| fields.get("code").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| error.to_string());
+                    (error_type, message)
+                }
+                other => ("error".to_string(), other.to_string()),
+            };
+            out.push(StreamEvent::Error {
+                error_type,
+                message,
+            });
+            self.errored = true;
+            return true;
+        }
 
         if !self.message_started {
             if let Some(id) = chunk_json.get("id").and_then(|v| v.as_str()) {
@@ -306,10 +351,12 @@ impl OpenAiChatDecoder {
     }
 
     /// Flush a trailing `MessageStop` if the stream produced any content but
-    /// ended without an explicit `[DONE]` sentinel.
+    /// ended without an explicit `[DONE]` sentinel and without an error frame.
+    /// A failed or truncated stream must not look like a clean completion.
     pub fn finish(&mut self, out: &mut Vec<StreamEvent>) {
-        if self.message_started {
+        if self.message_started && !self.errored && !self.message_stopped {
             out.push(StreamEvent::MessageStop);
+            self.message_stopped = true;
         }
     }
 }
@@ -596,6 +643,106 @@ mod tests {
             e,
             StreamEvent::ReasoningDelta { reasoning, .. } if reasoning == "hmm"
         )));
+    }
+
+    #[test]
+    fn error_frame_is_surfaced_and_suppresses_synthetic_stop() {
+        let mut d = OpenAiChatDecoder::new(None);
+        let (events, done) = drain(
+            &mut d,
+            &[
+                r#"data: {"id":"c","model":"m","choices":[{"delta":{"content":"partial"}}]}"#,
+                r#"data: {"error":{"message":"upstream overloaded","type":"server_error","code":"overloaded"}}"#,
+            ],
+        );
+        assert!(done, "an error frame ends the stream");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                StreamEvent::Error { error_type, message }
+                    if error_type == "server_error" && message == "upstream overloaded"
+            )),
+            "the error frame must surface as a protocol error event: {events:?}"
+        );
+        let mut tail = Vec::new();
+        d.finish(&mut tail);
+        assert!(
+            tail.is_empty(),
+            "a failed stream must not synthesize MessageStop: {tail:?}"
+        );
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::MessageStop)));
+    }
+
+    #[test]
+    fn null_error_field_is_not_an_error_frame() {
+        let mut d = OpenAiChatDecoder::new(None);
+        let (events, done) = drain(
+            &mut d,
+            &[
+                r#"data: {"id":"c","model":"m","error":null,"choices":[{"delta":{"content":"ok"}}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert!(done);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Error { .. })));
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::MessageStop)),
+            "a null error field is a normal chunk: {events:?}"
+        );
+    }
+
+    #[test]
+    fn error_frame_before_content_does_not_open_a_message() {
+        let mut d = OpenAiChatDecoder::new(None);
+        let (events, done) = drain(&mut d, &[r#"data: {"error":"bad gateway"}"#]);
+        assert!(done);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [StreamEvent::Error { error_type, message }]
+                    if error_type == "error" && message == "bad gateway"
+            ),
+            "got: {events:?}"
+        );
+    }
+
+    #[test]
+    fn done_after_error_does_not_emit_message_stop() {
+        let mut d = OpenAiChatDecoder::new(None);
+        let (events, done) = drain(
+            &mut d,
+            &[r#"data: {"error":{"message":"boom"}}"#, "data: [DONE]"],
+        );
+        assert!(done);
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::MessageStop)));
+        let mut tail = Vec::new();
+        d.finish(&mut tail);
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn finish_does_not_duplicate_message_stop_after_done() {
+        let mut d = OpenAiChatDecoder::new(None);
+        let (events, done) = drain(
+            &mut d,
+            &[
+                r#"data: {"id":"c","model":"m","choices":[{"delta":{"content":"hi"}}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert!(done);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::MessageStop))
+                .count(),
+            1
+        );
+        let mut tail = Vec::new();
+        d.finish(&mut tail);
+        assert!(tail.is_empty(), "got: {tail:?}");
     }
 
     /// A usage-only chunk with no `choices` yields a usage MessageDelta and does

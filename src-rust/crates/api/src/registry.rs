@@ -57,15 +57,35 @@ pub struct ProviderRegistry {
     default_provider_id: ProviderId,
 }
 
-fn provider_from_key(provider_id: &str, key: String) -> Option<Arc<dyn LlmProvider>> {
+/// Construct the provider for `provider_id` and `key`.
+///
+/// This is the one per-key factory shared by config, auth-store registration,
+/// runtime switching, and the free chain. `use_free_base_override` enables the
+/// debug-only loopback base-URL hooks used by the free-chain probes; the free
+/// chain passes `true`, every other caller passes `false`.
+fn provider_for_key(
+    provider_id: &str,
+    key: String,
+    use_free_base_override: bool,
+) -> Option<Arc<dyn LlmProvider>> {
     use crate::providers::openai_compat_providers as p;
+
+    let free_base = |id: &str| {
+        use_free_base_override
+            .then(|| crate::providers::free::free_upstream_base_url_override(id))
+            .flatten()
+    };
 
     // Cloudflare's OpenAI-compat endpoint embeds the account ID in the URL
     // path, so the stored key is the composite `ACCOUNT_ID:API_TOKEN` and
     // must be parsed by its dedicated factory rather than injected as a
     // plain Bearer token.
     if provider_id == "cloudflare" {
-        return Some(Arc::new(p::cloudflare_with_key(&key)));
+        let mut provider = p::cloudflare_with_key(&key);
+        if let Some(base) = free_base(provider_id) {
+            provider = provider.with_base_url(base);
+        }
+        return Some(Arc::new(provider));
     }
 
     if let Some(provider) = p::provider_for_id(provider_id) {
@@ -83,6 +103,9 @@ fn provider_from_key(provider_id: &str, key: String) -> Option<Arc<dyn LlmProvid
         if let Some(org) = org_id {
             provider = provider.with_header("x-org-id", org);
         }
+        if let Some(base) = free_base(provider_id) {
+            provider = provider.with_base_url(base);
+        }
         return Some(Arc::new(provider));
     }
 
@@ -93,7 +116,13 @@ fn provider_from_key(provider_id: &str, key: String) -> Option<Arc<dyn LlmProvid
         }))),
         "minimax" => Some(Arc::new(MinimaxProvider::new(key))),
         "openai" => Some(Arc::new(OpenAiProvider::new(key))),
-        "google" => Some(Arc::new(GoogleProvider::new(key))),
+        "google" => {
+            let mut provider = GoogleProvider::new(key);
+            if let Some(base) = free_base(provider_id) {
+                provider = provider.with_base_url(base);
+            }
+            Some(Arc::new(provider))
+        }
         "github-copilot" => Some(Arc::new(CopilotProvider::new(key))),
         "codex" | "openai-codex" => {
             // The Codex provider is OAuth-based; the `key` field is not used.
@@ -107,73 +136,57 @@ fn provider_from_key(provider_id: &str, key: String) -> Option<Arc<dyn LlmProvid
     }
 }
 
-/// Build the Google provider the free chain dispatches through.
-///
-/// Google is the only free-catalog vision upstream reachable from a mock: the
-/// native wire format keeps its endpoint fixed unless the dev-only
-/// `CLAWDE_FREE_BASE_URL_GOOGLE` hook retargets it, which is what
-/// `scripts/probes/image-mode-probe.sh` relies on to prove an image-mode turn
-/// really carries its image block. Both chain-construction sites go through
-/// here so a multi-key and a single-key google entry can never disagree about
-/// the endpoint.
-fn google_provider(key: String) -> GoogleProvider {
-    let mut provider = GoogleProvider::new(key);
-    if let Some(base) = crate::providers::free::free_upstream_base_url_override("google") {
-        provider = provider.with_base_url(base);
-    }
-    provider
+/// Construct a registered provider for `provider_id` and `key` without the
+/// free-chain probe base-URL override.
+fn provider_from_key(provider_id: &str, key: String) -> Option<Arc<dyn LlmProvider>> {
+    provider_for_key(provider_id, key, false)
 }
 
 /// Construct the per-key provider for a free-catalog upstream.
 ///
-/// This is the factory a [`KeyRotatingProvider`] calls once per request, so an
-/// upstream it returns `None` for cannot rotate. It also must cover every
-/// descendant of [`FREE_CATALOG`] — a ring resolves the factory lazily, per
-/// request, which turns a missing arm into a panic on first dispatch rather
-/// than a failure at build time. `every_catalog_upstream_has_a_multi_key_factory`
-/// asserts that across the whole catalog.
+/// This is the factory a [`KeyRotatingProvider`] calls once per request, and
+/// the single-key free-chain entry uses the same construction, so the two
+/// paths cannot disagree about an endpoint. It must cover every descendant of
+/// [`FREE_CATALOG`] — a ring resolves the factory lazily, per request; a `None`
+/// now becomes a provider error on dispatch, and
+/// `every_catalog_upstream_has_a_multi_key_factory` asserts coverage across the
+/// whole catalog at test time.
 fn build_multi_key_provider(upstream_id: &str, key: String) -> Option<Arc<dyn LlmProvider>> {
-    match upstream_id {
-        "google" => Some(Arc::new(google_provider(key)) as Arc<dyn LlmProvider>),
-        "cloudflare" => {
-            let mut provider = crate::providers::openai_compat_providers::cloudflare_with_key(&key);
-            if let Some(base) =
-                crate::providers::free::free_upstream_base_url_override("cloudflare")
-            {
-                provider = provider.with_base_url(base);
-            }
-            Some(Arc::new(provider) as Arc<dyn LlmProvider>)
-        }
-        "github-copilot" => Some(Arc::new(CopilotProvider::new(key)) as Arc<dyn LlmProvider>),
-        id => {
-            let provider = crate::providers::openai_compat_providers::provider_for_id(id)?;
-            // `multi_key_factory_available` calls this with an empty probe key
-            // to ask which ids have a factory; reading OpenCode's credential
-            // store for that would be I/O at construction.
-            let org_id = if id == "opencode-zen" && !key.is_empty() {
-                clawde_core::AuthStore::opencode_org_id()
-            } else {
-                None
-            };
-            let mut provider = provider.with_api_key(key);
-            if let Some(org) = org_id {
-                provider = provider.with_header("x-org-id", org);
-            }
-            if let Some(base) = crate::providers::free::free_upstream_base_url_override(id) {
-                provider = provider.with_base_url(base);
-            }
-            Some(Arc::new(provider) as Arc<dyn LlmProvider>)
-        }
-    }
+    crate::providers::free::catalog_entry(upstream_id)?;
+    provider_for_key(upstream_id, key, true)
 }
 
 /// Whether an upstream can be wrapped in a [`KeyRotatingProvider`].
 ///
 /// The probe key is a throwaway: every branch only stores it, none of them
-/// perform I/O at construction, and the point is to ask the arms above rather
-/// than to keep a second list in sync with them.
+/// perform I/O at construction, and the point is to ask the factory rather
+/// than to keep a second list in sync with it.
 fn multi_key_factory_available(upstream_id: &str) -> bool {
     build_multi_key_provider(upstream_id, String::new()).is_some()
+}
+
+/// Wrap 2+ usable stored keys for `provider_id` in a [`KeyRotatingProvider`].
+///
+/// Shared by the runtime switch and auth-store registration so both paths apply
+/// the same trim + >=8-character placeholder filter and build the same ring.
+fn rotating_provider_from_keys(provider_id: &str, keys: &[String]) -> Option<Arc<dyn LlmProvider>> {
+    let real_keys: Vec<String> = keys
+        .iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| key.len() >= 8)
+        .collect();
+    if real_keys.len() < 2 {
+        return None;
+    }
+    provider_from_key(provider_id, String::new())?;
+    let pid_owned = provider_id.to_string();
+    let rotating = KeyRotatingProvider::new_with_persistence_and_factory(
+        pid_owned.clone(),
+        pid_owned.clone(),
+        real_keys,
+        move |key| provider_from_key(&pid_owned, key.to_string()),
+    );
+    Some(Arc::new(rotating))
 }
 
 /// Build a [`FreeProvider`] by walking [`FREE_CATALOG`] and pulling any keys
@@ -244,19 +257,11 @@ pub fn build_free_provider(config: &clawde_core::config::Config) -> Option<Arc<d
             }
             let upstream_id = upstream.id.to_string();
             let upstream_name = upstream.title.to_string();
-            let mut rotating = KeyRotatingProvider::new_with_persistence(
+            let mut rotating = KeyRotatingProvider::new_with_persistence_and_factory(
                 upstream_id.clone(),
                 upstream_name,
                 keys,
-                move |key| match build_multi_key_provider(&upstream_id, key.to_string()) {
-                    Some(provider) => provider,
-                    // Unreachable: the entry below is only recorded after
-                    // `multi_key_factory_available` succeeds for this id, and
-                    // both go through the same match arms.
-                    None => {
-                        unreachable!("multi-key factory vanished after the chain entry was built")
-                    }
-                },
+                move |key| build_multi_key_provider(&upstream_id, key.to_string()),
             );
             // The FreeProvider already handles fallback at a higher level —
             // disable the per-upstream recovery loop so that an exhausted
@@ -278,37 +283,7 @@ pub fn build_free_provider(config: &clawde_core::config::Config) -> Option<Arc<d
             continue;
         };
 
-        let provider: Option<Arc<dyn LlmProvider>> = match upstream.id {
-            "google" => Some(Arc::new(google_provider(key))),
-            "cloudflare" => {
-                let mut p = crate::providers::openai_compat_providers::cloudflare_with_key(&key);
-                if let Some(base) =
-                    crate::providers::free::free_upstream_base_url_override("cloudflare")
-                {
-                    p = p.with_base_url(base);
-                }
-                Some(Arc::new(p) as Arc<dyn LlmProvider>)
-            }
-            "github-copilot" => Some(Arc::new(CopilotProvider::new(key)) as Arc<dyn LlmProvider>),
-            id => crate::providers::openai_compat_providers::provider_for_id(id).map(|p| {
-                // An organization-scoped OpenCode Console account is only
-                // authorized when the request names the org; a personal one
-                // has no org and needs no header.
-                let org_id = if id == "opencode-zen" {
-                    clawde_core::AuthStore::opencode_org_id()
-                } else {
-                    None
-                };
-                let mut p = p.with_api_key(key);
-                if let Some(org) = org_id {
-                    p = p.with_header("x-org-id", org);
-                }
-                if let Some(base) = crate::providers::free::free_upstream_base_url_override(id) {
-                    p = p.with_base_url(base);
-                }
-                Arc::new(p) as Arc<dyn LlmProvider>
-            }),
-        };
+        let provider = build_multi_key_provider(upstream.id, key);
 
         if let Some(provider) = provider {
             chain.push(FreeEntry {
@@ -564,34 +539,11 @@ pub fn runtime_provider_for(provider_id: &str) -> Option<Arc<dyn LlmProvider>> {
 
     let auth_store = clawde_core::AuthStore::load();
 
-    // Check for multi-key setup first: when 2+ keys are configured, wrap
-    // the provider in a KeyRotatingProvider for automatic rotation.
+    // Check for multi-key setup first: when 2+ usable keys are configured,
+    // wrap the provider in a KeyRotatingProvider for automatic rotation.
     if let Some(keys) = auth_store.keys_for(provider_id) {
-        // Cloud API keys are always at least 8 characters. Shorter values
-        // are placeholders or test artifacts that would fail with AuthFailed
-        // and poison the whole rotation pool (see key_ring.rs).
-        let real_keys: Vec<String> = keys
-            .iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| k.len() >= 8)
-            .collect();
-        if real_keys.len() > 1 {
-            // A stored slot can name a provider Clawde no longer supports
-            // (`opencode-go`); skip it rather than panicking inside the ring
-            // factory on the first request.
-            provider_from_key(provider_id, String::new())?;
-            let pid_owned = provider_id.to_string();
-            let rotating = KeyRotatingProvider::new_with_persistence(
-                pid_owned.clone(),
-                pid_owned.clone(),
-                real_keys,
-                move |key| {
-                    // Pre-checked above: this provider id builds for any key.
-                    provider_from_key(&pid_owned, key.to_string())
-                        .expect("runtime_provider_for: provider_from_key failed")
-                },
-            );
-            return Some(Arc::new(rotating));
+        if let Some(rotating) = rotating_provider_from_keys(provider_id, keys) {
+            return Some(rotating);
         }
     }
 
@@ -975,29 +927,10 @@ impl ProviderRegistry {
                 continue;
             };
 
-            if keys.len() > 1 {
-                // A stored slot can name a provider Clawde no longer supports
-                // (`opencode-go`). `provider_from_key` answers `None` for it, and
-                // the ring factory below would panic on first dispatch, so skip
-                // the entry rather than wrapping it.
-                if provider_from_key(provider_id, String::new()).is_none() {
-                    continue;
-                }
-                let keys_vec: Vec<String> = keys.to_vec();
-                let pid_owned = provider_id.clone();
-                let rotating = KeyRotatingProvider::new_with_persistence(
-                    pid_owned.clone(),
-                    pid_owned.clone(),
-                    keys_vec,
-                    move |key| {
-                        // Pre-checked above: this provider id builds for any key.
-                        provider_from_key(&pid_owned, key.to_string())
-                            .expect("KeyRotatingProvider: provider_from_key failed")
-                    },
-                );
-                self.register(Arc::new(rotating));
-            } else if let Some(key) = keys.first() {
-                if let Some(p) = provider_from_key(provider_id, key.clone()) {
+            if let Some(rotating) = rotating_provider_from_keys(provider_id, keys) {
+                self.register(rotating);
+            } else if let Some(key) = keys.iter().map(|key| key.trim()).find(|key| key.len() >= 8) {
+                if let Some(p) = provider_from_key(provider_id, key.to_string()) {
                     self.register(p);
                 }
             }
@@ -1559,7 +1492,7 @@ mod tests {
     #[tokio::test]
     async fn build_free_provider_honors_env_base_url_override_for_google() {
         // Google speaks a native wire format, so the override only reaches it
-        // through `google_provider`. That hook is what lets a local mock stand
+        // through the free-chain per-key factory. That hook is what lets a local mock stand
         // in for the one vision-capable free upstream (the image-mode probe),
         // and a chain that silently kept the real endpoint would be a probe
         // that never touches its mock — or a request that ships a user's
@@ -1637,10 +1570,9 @@ mod tests {
 
     /// Two GitHub Copilot keys must rotate like any other upstream.
     ///
-    /// Copilot leads `FREE_CATALOG` and has no `provider_for_id` entry — only
-    /// the single-key path special-cased it. A ring over two Copilot keys was
-    /// therefore built successfully and then panicked inside its own factory on
-    /// the first dispatch, which is worse than failing loudly at build time.
+    /// Copilot leads `FREE_CATALOG` and has no `provider_for_id` entry; the
+    /// unified per-key factory now covers it for both the single-key and
+    /// multi-key paths.
     #[test]
     fn two_github_copilot_keys_build_a_rotating_chain() {
         let (mut store, _home) = crate::test_support::test_auth_store();

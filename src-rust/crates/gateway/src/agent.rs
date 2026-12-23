@@ -131,6 +131,11 @@ impl AgentFailure {
                 None,
                 true,
             ),
+            Timeout { timeout_secs, .. } => (
+                format!("Upstream request timed out after {timeout_secs}s"),
+                None,
+                false,
+            ),
             other => (format!("Upstream error: {other}"), None, false),
         };
         Self {
@@ -675,6 +680,7 @@ fn is_transient(err: &ProviderError) -> bool {
     matches!(
         err,
         ProviderError::RateLimited { .. }
+            | ProviderError::Timeout { .. }
             | ProviderError::ServerError {
                 is_retryable: true,
                 ..
@@ -698,11 +704,9 @@ async fn provider_call(
     .await
     {
         Ok(result) => result,
-        Err(_) => Err(ProviderError::ServerError {
+        Err(_) => Err(ProviderError::Timeout {
             provider: provider.id().clone(),
-            status: Some(504),
-            message: "Upstream request timed out".to_string(),
-            is_retryable: true,
+            timeout_secs,
         }),
     }
 }

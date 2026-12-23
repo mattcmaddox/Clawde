@@ -17,16 +17,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// loop on a shared free tier.
 pub const MIN_RETRY_AFTER_SECS: u64 = 1;
 
-/// Upper bound for an accepted `Retry-After` hint (10 minutes).
+/// Upper bound for an accepted key cooldown hint (24 hours).
 ///
-/// Upstreams sometimes send days or bogus epoch-sized values; waiting that long
-/// stalls the turn. One clamp point keeps key rotation, cooldowns and retry
-/// advice from disagreeing.
-pub const MAX_RETRY_AFTER_SECS: u64 = 600;
+/// Long quota windows are real: Cline answers a capped free model with
+/// "Try again in 20h 54m". A shorter clamp re-hit a capped key every few
+/// minutes for the rest of the window. A turn-level retry sleep has its own
+/// smaller cap in `retry_policy::MAX_RATE_LIMIT_BACKOFF_SECS`.
+pub const MAX_KEY_COOLDOWN_SECS: u64 = 24 * 60 * 60;
 
-/// Clamp a parsed retry delay into the accepted 1-second to 10-minute range.
-pub fn clamp_retry_after_secs(secs: u64) -> u64 {
-    secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS)
+/// Clamp a parsed key cooldown into the accepted 1-second to 24-hour range.
+pub fn clamp_key_cooldown_secs(secs: u64) -> u64 {
+    secs.clamp(MIN_RETRY_AFTER_SECS, MAX_KEY_COOLDOWN_SECS)
 }
 
 /// Confidence level for a cooldown estimate.
@@ -182,9 +183,18 @@ pub fn parse_duration_secs(value: &str) -> Option<u64> {
 pub fn extract_cooldown_from_body(body: &str) -> Option<u64> {
     let lower = body.to_lowercase();
 
-    // Try ISO 8601 "resets at" timestamps first.
+    // Try ISO 8601 "resets at" timestamps first. The parser returns a Unix
+    // timestamp; convert it to a delay from now. A timestamp in the past
+    // means the limit already reset, so fall through to the text patterns.
     if let Some(ts) = extract_reset_timestamp_from_str(&lower) {
-        return Some(ts);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let delay = ts.saturating_sub(now);
+        if delay > 0 {
+            return Some(delay);
+        }
     }
 
     // Timing keywords to search for, followed by a number + unit.
@@ -238,7 +248,7 @@ pub fn estimate_cooldown(
     if let Some(header_val) = retry_after_header {
         if let Some(secs) = extract_retry_after_header(header_val) {
             return ExtractedCooldown {
-                retry_after_secs: Some(clamp_retry_after_secs(secs)),
+                retry_after_secs: Some(clamp_key_cooldown_secs(secs)),
                 confidence: Confidence::High,
                 source: "Retry-After header",
             };
@@ -250,7 +260,7 @@ pub fn estimate_cooldown(
     let body_to_scan = raw_body.unwrap_or(err_message);
     if let Some(secs) = extract_cooldown_from_body(body_to_scan) {
         return ExtractedCooldown {
-            retry_after_secs: Some(clamp_retry_after_secs(secs)),
+            retry_after_secs: Some(clamp_key_cooldown_secs(secs)),
             confidence: Confidence::Medium,
             source: "error body text",
         };
@@ -260,7 +270,7 @@ pub fn estimate_cooldown(
     if raw_body.is_some() {
         if let Some(secs) = extract_cooldown_from_body(err_message) {
             return ExtractedCooldown {
-                retry_after_secs: Some(clamp_retry_after_secs(secs)),
+                retry_after_secs: Some(clamp_key_cooldown_secs(secs)),
                 confidence: Confidence::Medium,
                 source: "error message text",
             };
@@ -612,27 +622,53 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_clamped_to_one_second_through_ten_minutes() {
-        assert_eq!(clamp_retry_after_secs(0), 1);
-        assert_eq!(clamp_retry_after_secs(1), 1);
-        assert_eq!(clamp_retry_after_secs(600), 600);
-        assert_eq!(clamp_retry_after_secs(601), 600);
-        assert_eq!(clamp_retry_after_secs(u64::MAX), 600);
+    fn key_cooldown_is_clamped_to_one_second_through_one_day() {
+        assert_eq!(clamp_key_cooldown_secs(0), 1);
+        assert_eq!(clamp_key_cooldown_secs(1), 1);
+        assert_eq!(clamp_key_cooldown_secs(600), 600);
+        assert_eq!(clamp_key_cooldown_secs(601), 601);
+        assert_eq!(clamp_key_cooldown_secs(86_400), 86_400);
+        assert_eq!(clamp_key_cooldown_secs(86_401), 86_400);
+        assert_eq!(clamp_key_cooldown_secs(u64::MAX), 86_400);
     }
 
     #[test]
-    fn estimate_cooldown_clamps_header_and_body_hints() {
+    fn estimate_cooldown_keeps_long_quota_windows_and_caps_at_one_day() {
         assert_eq!(
             estimate_cooldown(Some("0"), "", None).retry_after_secs,
             Some(1)
         );
         assert_eq!(
             estimate_cooldown(Some("86400"), "", None).retry_after_secs,
-            Some(600)
+            Some(86_400)
+        );
+        assert_eq!(
+            estimate_cooldown(Some("604800"), "", None).retry_after_secs,
+            Some(86_400)
         );
         assert_eq!(
             estimate_cooldown(None, "Try again in 2 hours.", None).retry_after_secs,
-            Some(600)
+            Some(7_200)
+        );
+        assert_eq!(
+            extract_cooldown_from_body("Try again in 20h 54m"),
+            Some(75_240)
+        );
+    }
+
+    #[test]
+    fn iso_reset_timestamp_is_a_delay_not_an_epoch_value() {
+        let body = "Quota resets at 2099-01-01T00:00:00Z";
+        let secs = extract_cooldown_from_body(body).expect("future reset delay");
+        assert!(secs > 0);
+        assert!(
+            secs < 4_000_000_000,
+            "a reset timestamp must become a delay, got {secs}s"
+        );
+        // A reset in the past means no delay.
+        assert_eq!(
+            extract_cooldown_from_body("Quota resets at 2000-01-01T00:00:00Z"),
+            None
         );
     }
 

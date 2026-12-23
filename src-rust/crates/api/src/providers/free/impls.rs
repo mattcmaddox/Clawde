@@ -261,6 +261,86 @@ impl SameRetryDelay {
     }
 }
 
+/// Retry selection for a failed pre-stream attempt, shared by the
+/// non-streaming walk, the streaming hand-off loop, and the stream's failure
+/// handler so all three pick the same target and delay.
+struct PreStreamRetryPlan {
+    retry_idx: usize,
+    retry_model: String,
+    delay: SameRetryDelay,
+    retry_count: u32,
+}
+
+impl PreStreamRetryPlan {
+    fn delay_ms(&self) -> u64 {
+        self.delay.resolve(self.retry_count)
+    }
+
+    fn wait_secs(&self) -> Option<u64> {
+        match self.delay {
+            SameRetryDelay::RateLimited { wait_secs } => Some(wait_secs),
+            SameRetryDelay::Transient => None,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        self.delay.label()
+    }
+}
+
+/// Immutable walk state needed to choose a retry target after a failure.
+struct RetryWalk<'a> {
+    chain: &'a [FreeEntry],
+    cooldown: &'a Mutex<CooldownState>,
+    strict: bool,
+    max_same_retries: u32,
+    walk_deadline: Option<Instant>,
+    walk_budget_secs: u64,
+}
+
+impl RetryWalk<'_> {
+    fn decide(
+        &self,
+        exhaustion: &ExhaustionTracker,
+        err: &ProviderError,
+        idx: usize,
+        model: &str,
+        retry_count: u32,
+        plan_has_servable: bool,
+    ) -> Option<PreStreamRetryPlan> {
+        let rate_limited = matches!(err, ProviderError::RateLimited { .. });
+        let chain_recovery_target = if rate_limited
+            && !self.strict
+            && self.max_same_retries > 0
+            && walk_budget_note(self.walk_deadline, self.walk_budget_secs).is_none()
+            && !plan_has_servable
+        {
+            soonest_chain_recovery(self.chain, self.cooldown, &exhaustion.rate_limit_candidates)
+                .filter(|(_, _, wait_secs)| wait_fits_budget(self.walk_deadline, *wait_secs))
+        } else {
+            None
+        };
+        if let Some((retry_idx, retry_model, wait_secs)) = chain_recovery_target {
+            return Some(PreStreamRetryPlan {
+                retry_idx,
+                retry_model,
+                delay: SameRetryDelay::RateLimited { wait_secs },
+                retry_count,
+            });
+        }
+        let can_retry_same = !rate_limited
+            && self.max_same_retries > 0
+            && retry_count < self.max_same_retries
+            && err.recovery_class().may_retry_same_provider();
+        can_retry_same.then(|| PreStreamRetryPlan {
+            retry_idx: idx,
+            retry_model: model.to_string(),
+            delay: SameRetryDelay::Transient,
+            retry_count,
+        })
+    }
+}
+
 /// Display state for a scheduled same-upstream retry, surfaced to consumers as
 /// [`StreamEvent::UpstreamRetryProgress`]. Without it a rate-limit backoff is a
 /// silent spinner for the length of the wait (20-120s), which reads as a hang.
@@ -1627,16 +1707,6 @@ impl FreeProvider {
         plan.iter().any(|(idx, _)| !self.is_in_cooldown(*idx))
     }
 
-    /// Soonest upstream recovery across the rate-limit hints seen this walk and
-    /// the upstreams currently in a 5xx / empty-completion cooldown, as
-    /// `(chain_idx, model, wait_secs)`. See [`soonest_chain_recovery`].
-    fn chain_recovery_candidate(
-        &self,
-        candidates: &[(usize, String, u64)],
-    ) -> Option<(usize, String, u64)> {
-        soonest_chain_recovery(&self.chain, &self.cooldown, candidates)
-    }
-
     /// Record a successful request at `idx` with the given `elapsed` duration.
     /// `task` is the request's classified [`TaskType`] — the dispatch is also
     /// credited to the per-task success-rate view (spec §8.6).
@@ -1680,73 +1750,11 @@ impl FreeProvider {
         lat.record_failure_reason(idx, reason);
     }
 
-    /// Record a failed request at `idx`. `task` is the request's classified
-    /// [`TaskType`] — the dispatch is also credited to the per-task view.
-    /// Feed a real dispatch outcome into the liveness cache.
-    ///
-    /// Using the dispatch itself as the probe means the gate costs no extra
-    /// network request and is never wrong about the model that was actually
-    /// tried. A retired model is discovered the first time something selects
-    /// it, and from then on the plan drops it before any request is spent.
-    ///
-    /// `err` is `None` for success. Only decisive statuses are recorded;
-    /// anything else leaves the cache alone so a transient blip cannot mark a
-    /// healthy upstream as retired.
-    /// Record a liveness verdict on this provider's own store.
-    fn record_liveness(&self, upstream_id: &str, model: &str, state: Liveness) {
-        let mut store = match self.liveness.lock() {
-            Ok(store) => store,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(existing) = store.iter_mut().find(|r| {
-            r.upstream_id == upstream_id && !matches!(r.state, Liveness::Quarantined { .. })
-        }) {
-            let terminal_still_valid =
-                matches!(existing.state, Liveness::Gone | Liveness::Unauthorized)
-                    && now.saturating_sub(existing.observed_at_unix)
-                        < crate::providers::free::TERMINAL_TTL_SECS
-                    && !matches!(state, Liveness::Dispatchable);
-            if terminal_still_valid {
-                return;
-            }
-            existing.model = model.to_string();
-            existing.state = state;
-            existing.observed_at_unix = now;
-            return;
-        }
-        store.push(crate::providers::free::LivenessRecord {
-            upstream_id: upstream_id.to_string(),
-            model: model.to_string(),
-            state,
-            observed_at_unix: now,
-        });
-    }
-
     /// This provider's cached liveness verdict for an upstream. Model
     /// quarantine records are skipped; use [`Self::model_quarantine_remaining_secs`]
     /// for those.
     fn liveness_of(&self, upstream_id: &str) -> Liveness {
-        match self.liveness.lock() {
-            Ok(store) => store
-                .iter()
-                .find(|r| {
-                    r.upstream_id == upstream_id && !matches!(r.state, Liveness::Quarantined { .. })
-                })
-                .map(|r| r.state)
-                .unwrap_or(Liveness::Unknown),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .iter()
-                .find(|r| {
-                    r.upstream_id == upstream_id && !matches!(r.state, Liveness::Quarantined { .. })
-                })
-                .map(|r| r.state)
-                .unwrap_or(Liveness::Unknown),
-        }
+        crate::providers::free::liveness_of_in(&self.liveness, upstream_id)
     }
 
     fn record_model_quarantine(&self, upstream_id: &str, model: &str) {
@@ -1761,25 +1769,13 @@ impl FreeProvider {
         )
     }
 
-    fn clear_model_quarantine(&self, upstream_id: &str, model: &str) {
-        crate::providers::free::clear_model_quarantine_in(&self.liveness, upstream_id, model);
-    }
-
     /// `(upstream_id, model)` pairs currently capped, for quota switching.
     fn capped_models(&self) -> Vec<(String, String)> {
-        match self.liveness.lock() {
-            Ok(store) => store
-                .iter()
-                .filter(|r| matches!(r.state, Liveness::RateLimited { .. }))
-                .map(|r| (r.upstream_id.clone(), r.model.clone()))
-                .collect(),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .iter()
-                .filter(|r| matches!(r.state, Liveness::RateLimited { .. }))
-                .map(|r| (r.upstream_id.clone(), r.model.clone()))
-                .collect(),
-        }
+        crate::providers::free::liveness_records_in(&self.liveness)
+            .into_iter()
+            .filter(|r| matches!(r.state, Liveness::RateLimited { .. }))
+            .map(|r| (r.upstream_id, r.model))
+            .collect()
     }
 
     /// Record that an upstream ended a turn at its own tool-call cap.
@@ -1842,64 +1838,24 @@ impl FreeProvider {
         self
     }
 
-    fn observe_liveness(&self, idx: usize, model: &str, err: Option<&ProviderError>) {
-        use crate::provider_error::RecoveryClass;
+    /// Feed a real dispatch outcome into the liveness cache.
+    ///
+    /// Using the dispatch itself as the probe means the gate costs no extra
+    /// network request and is never wrong about the model that was actually
+    /// tried. A retired model is discovered the first time something selects
+    /// it, and from then on the plan drops it before any request is spent.
+    ///
+    /// Only decisive statuses are recorded; anything else leaves the cache
+    /// alone so a transient blip cannot mark a healthy upstream as retired.
+    fn observe_liveness(&self, idx: usize, model: &str, outcome: AttemptOutcome<'_>) {
         let upstream_id = self.chain[idx].upstream.id;
-        if err.is_none() {
-            let streak_key = (upstream_id.to_string(), model.to_string());
-            self.model_failure_streaks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&streak_key);
-            self.clear_model_quarantine(upstream_id, model);
-            self.record_liveness(upstream_id, model, Liveness::Dispatchable);
-            return;
-        }
-        let err = match err {
-            Some(err) => err,
-            None => return,
-        };
-        let state = match err.recovery_class() {
-            RecoveryClass::ModelUnavailable => Liveness::Gone,
-            RecoveryClass::InvalidCredential => Liveness::Unauthorized,
-            RecoveryClass::RateLimited => Liveness::RateLimited {
-                retry_after_secs: err.retry_after_secs(),
-            },
-            // A model/request rejection is not upstream-wide evidence: one
-            // bad model row must not drop the whole upstream. Repeated
-            // rejections (two in a row) quarantine just that model for a TTL.
-            RecoveryClass::MalformedRequest | RecoveryClass::UnsupportedCapability => {
-                let streak_key = (upstream_id.to_string(), model.to_string());
-                let failures = {
-                    let mut streaks = self
-                        .model_failure_streaks
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let count = streaks.entry(streak_key).or_insert(0);
-                    *count = count.saturating_add(1);
-                    *count
-                };
-                if failures >= 2 {
-                    self.record_model_quarantine(upstream_id, model);
-                }
-                return;
-            }
-            // Out of credits. This is only evidence that the whole upstream
-            // is finished when the provider's profile says so: cerebras'
-            // $5 trial never refills, while a Cline 402 just means a paid
-            // model id was requested and its free models still work.
-            RecoveryClass::QuotaExhausted
-                if crate::providers::free::cooldown_profiles()
-                    .profile_for(upstream_id)
-                    .no_credits_is_terminal =>
-            {
-                Liveness::Unauthorized
-            }
-            // Quota, 5xx, context overflow, and everything else are not
-            // evidence about whether the model exists.
-            _ => return,
-        };
-        self.record_liveness(upstream_id, model, state);
+        crate::providers::free::observe_attempt_liveness_in(
+            &self.liveness,
+            &self.model_failure_streaks,
+            upstream_id,
+            model,
+            outcome,
+        );
     }
 
     /// Probe each configured upstream model for the capabilities its catalog
@@ -2047,13 +2003,6 @@ impl FreeProvider {
             .collect()
     }
 
-    /// Clamp the request's `max_tokens` to the upstream's cap when one is
-    /// configured.  Called before dispatching to avoid sending downstream
-    /// requests that the upstream will reject or silently truncate.
-    fn clamp_max_tokens(&self, req: &mut ProviderRequest, idx: usize) {
-        clamp_max_tokens_for(req, &self.chain[idx]);
-    }
-
     /// Apply an immediate cooldown to the upstream at `idx` if the error is
     /// a 5xx / 498 server error, using the configured cooldown duration.
     fn maybe_cooldown_upstream_for_5xx(&self, idx: usize, err: &ProviderError) {
@@ -2105,6 +2054,83 @@ fn format_upstream_error(upstream_id: &str, error: &ProviderError) -> String {
         error.recovery_class().as_str(),
         error
     )
+}
+
+/// Failure text recorded for an upstream attempt, shared by every walk loop.
+/// Timeouts keep their explicit `timed out after Ns` wording instead of the
+/// generic `[class]: error` shape.
+fn upstream_failure_reason(upstream_id: &str, error: &ProviderError) -> String {
+    match error {
+        ProviderError::Timeout { timeout_secs, .. } => {
+            format!("{}: timed out after {}s", upstream_id, timeout_secs)
+        }
+        _ => format_upstream_error(upstream_id, error),
+    }
+}
+
+/// Build the per-attempt request for an upstream entry. Every dispatch path
+/// (non-streaming, streaming, retries, plan advances, hedges) shapes the request
+/// here so none of them can drift on sampling, token clamping, or thinking
+/// fields.
+fn prepare_upstream_request(
+    request: &ProviderRequest,
+    model: &str,
+    entry: &FreeEntry,
+) -> ProviderRequest {
+    let mut req = request.clone();
+    req.model = model.to_string();
+    crate::sampling::apply_default_sampling(&mut req);
+    clamp_max_tokens_for(&mut req, entry);
+    shape_thinking_for_upstream(&mut req, entry);
+    req
+}
+
+/// Charge one request dispatch to the upstream's local capacity tracker.
+fn charge_dispatch_usage(
+    capacity: &Arc<Mutex<CapacityState>>,
+    request: &ProviderRequest,
+    idx: usize,
+    entry: &FreeEntry,
+) {
+    let input_tokens = FreeProvider::estimate_request_tokens(request);
+    capacity
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
+}
+
+/// Typed timeout error for an attempt whose deadline expired.
+fn attempt_timeout_error(provider: &ProviderId, timeout: std::time::Duration) -> ProviderError {
+    ProviderError::Timeout {
+        provider: provider.clone(),
+        timeout_secs: timeout.as_secs(),
+    }
+}
+
+/// Liveness outcome for a failed dispatch. Typed timeouts feed the timeout
+/// bucket; every other error feeds the failure bucket.
+fn attempt_outcome_for_error(error: &ProviderError) -> AttemptOutcome<'_> {
+    match error {
+        ProviderError::Timeout { .. } => AttemptOutcome::Timeout,
+        other => AttemptOutcome::Failure(other),
+    }
+}
+
+/// Spawn a pre-stream dispatch with its per-attempt deadline, converting an
+/// expired deadline into a typed [`ProviderError::Timeout`].
+fn spawn_stream_attempt(
+    provider: Arc<dyn LlmProvider>,
+    request: ProviderRequest,
+    timeout: std::time::Duration,
+) -> tokio::task::JoinHandle<Result<BoxedProviderStream, ProviderError>> {
+    let provider_id = provider.id().clone();
+    tokio::spawn(async move {
+        match tokio::time::timeout(timeout, provider.create_message_stream(request)).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(attempt_timeout_error(&provider_id, timeout)),
+        }
+    })
 }
 
 /// The stream index a content-block event belongs to, if it carries one.
@@ -2528,6 +2554,12 @@ struct RetryingFreeStream {
     /// Shared structured-vs-prose tool-call tally used by the routing gate to
     /// demote prose-prone upstreams on future tool-bearing requests.
     tool_dialect: Arc<Mutex<ToolDialectState>>,
+    /// Liveness cache shared with the owning provider so stream-level
+    /// successes and failures feed the same gate as pre-stream dispatches.
+    liveness: Arc<Mutex<Vec<LivenessRecord>>>,
+    /// Consecutive model/request rejection streaks, shared with the provider
+    /// so stream-level rejections also quarantine a broken model row.
+    model_failure_streaks: Arc<Mutex<HashMap<(String, String), u32>>>,
     /// Whether this stream was dispatched on a strict route. Strict routes
     /// never fall back to another upstream, so whole-chain rate-limit recovery
     /// is disabled; same-upstream retries of the pinned model stay.
@@ -2574,6 +2606,8 @@ impl RetryingFreeStream {
         latencies: Arc<Mutex<LatencyState>>,
         capacity: Arc<Mutex<CapacityState>>,
         tool_dialect: Arc<Mutex<ToolDialectState>>,
+        liveness: Arc<Mutex<Vec<LivenessRecord>>>,
+        model_failure_streaks: Arc<Mutex<HashMap<(String, String), u32>>>,
         routing: RoutingConfig,
         profiles: Arc<ProviderProfiles>,
         request: ProviderRequest,
@@ -2602,6 +2636,8 @@ impl RetryingFreeStream {
             profiles,
             request,
             session_affinity,
+            liveness,
+            model_failure_streaks,
             task,
             remaining_plan,
             current,
@@ -2681,6 +2717,8 @@ impl RetryingFreeStream {
         latencies: Arc<Mutex<LatencyState>>,
         capacity: Arc<Mutex<CapacityState>>,
         tool_dialect: Arc<Mutex<ToolDialectState>>,
+        liveness: Arc<Mutex<Vec<LivenessRecord>>>,
+        model_failure_streaks: Arc<Mutex<HashMap<(String, String), u32>>>,
         routing: RoutingConfig,
         profiles: Arc<ProviderProfiles>,
         request: ProviderRequest,
@@ -2700,6 +2738,8 @@ impl RetryingFreeStream {
             latencies,
             capacity,
             tool_dialect,
+            liveness,
+            model_failure_streaks,
             routing,
             profiles,
             request,
@@ -2731,15 +2771,7 @@ impl RetryingFreeStream {
         self.attempts_made = self.attempts_made.saturating_add(1);
 
         let provider = self.chain[hedge_idx].provider.clone();
-        let mut req = self.request.clone();
-        req.model = hedge_model.clone();
-        crate::sampling::apply_default_sampling(&mut req);
-        // Same per-entry shaping as every other dispatch site: clamp the
-        // raw (unclamped) stored request to the hedge target's cap first so
-        // a large user max_tokens can't let a capped upstream (e.g. nvidia's
-        // or zai's 8K cap) run thinking up to the full budget on a hedged request.
-        clamp_max_tokens_for(&mut req, &self.chain[hedge_idx]);
-        shape_thinking_for_upstream(&mut req, &self.chain[hedge_idx]);
+        let req = prepare_upstream_request(&self.request, &hedge_model, &self.chain[hedge_idx]);
 
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -2806,6 +2838,18 @@ impl RetryingFreeStream {
         self.attempts_made = attempts_made.max(self.attempts_made);
         self.prior_overhead_ms = overhead_ms;
         self
+    }
+
+    /// Feed a stream-level dispatch outcome into the shared liveness cache.
+    fn observe_liveness(&self, idx: usize, model: &str, outcome: AttemptOutcome<'_>) {
+        let upstream_id = self.chain[idx].upstream.id;
+        crate::providers::free::observe_attempt_liveness_in(
+            &self.liveness,
+            &self.model_failure_streaks,
+            upstream_id,
+            model,
+            outcome,
+        );
     }
 
     /// Detect a later attempt replaying the prefix that was already visible
@@ -2896,6 +2940,9 @@ impl RetryingFreeStream {
                 }
                 Ok(Err(e)) => {
                     // Hedge failed - continue with primary
+                    let idx = self.hedge_state.hedge_provider_idx;
+                    let model = self.hedge_state.hedge_model.clone();
+                    self.observe_liveness(idx, &model, attempt_outcome_for_error(&e));
                     tracing::debug!(
                         "FreeProvider: hedge to upstream {} failed: {}, continuing with primary",
                         self.hedge_state.hedge_provider_idx,
@@ -3051,52 +3098,43 @@ impl RetryingFreeStream {
                     .unwrap_or(RATE_LIMIT_WINDOW_FLOOR_SECS),
             );
         }
-        let chain_recovery = rate_limited
-            && !self.strict_route
-            && self.routing.fallback_retries > 0
-            && !self.walk_budget_exhausted()
-            && !self.has_servable_plan_entry();
-        if chain_recovery {
-            // Repeatable: each round waits only for the soonest recovery, then
-            // retries it. If that retry is still throttled it loops — bounded
-            // by the walk budget — instead of failing the turn after one
-            // too-short wait. A wait that would overshoot the budget is not
-            // started; the caller reports exhaustion instead.
-            if let Some((idx, model, wait_secs)) = soonest_chain_recovery(
-                &self.chain,
-                &self.cooldown,
-                &self.exhaustion.rate_limit_candidates,
-            ) {
-                if wait_fits_budget(self.walk_deadline, wait_secs) {
-                    tracing::warn!(
-                        "FreeProvider: whole chain rate-limited — waiting {}s for {} before retrying it",
-                        wait_secs,
-                        self.chain[idx].upstream.id,
-                    );
-                    self.schedule_same_upstream_retry(
-                        idx,
-                        model,
-                        SameRetryDelay::RateLimited { wait_secs },
-                    );
-                    return true;
-                }
-                tracing::warn!(
-                    "FreeProvider: whole chain rate-limited — soonest recovery ({}s on {}) exceeds the walk budget; giving up",
-                    wait_secs,
-                    self.chain[idx].upstream.id,
-                );
-            }
+        let max_same_retries = if self.walk_budget_exhausted() {
+            0
+        } else {
+            self.routing.fallback_retries
+        };
+        let retry_count = self
+            .same_upstream_retries
+            .get(&self.current_idx)
+            .copied()
+            .unwrap_or(0);
+        let walk = RetryWalk {
+            chain: &self.chain,
+            cooldown: &self.cooldown,
+            strict: self.strict_route,
+            max_same_retries,
+            walk_deadline: self.walk_deadline,
+            walk_budget_secs: self.routing.turn_walk_budget_secs,
+        };
+        let Some(plan) = walk.decide(
+            &self.exhaustion,
+            err,
+            self.current_idx,
+            &self.current_model,
+            retry_count,
+            self.has_servable_plan_entry(),
+        ) else {
+            return false;
+        };
+        if let Some(wait_secs) = plan.wait_secs() {
+            tracing::warn!(
+                "FreeProvider: whole chain rate-limited — waiting {}s for {} before retrying it",
+                wait_secs,
+                self.chain[plan.retry_idx].upstream.id,
+            );
         }
-        if !rate_limited
-            && self.can_retry_same_upstream(self.current_idx)
-            && err.recovery_class().may_retry_same_provider()
-        {
-            let model = self.current_model.clone();
-            let idx = self.current_idx;
-            self.schedule_same_upstream_retry(idx, model, SameRetryDelay::Transient);
-            return true;
-        }
-        false
+        self.schedule_same_upstream_retry(plan.retry_idx, plan.retry_model, plan.delay);
+        true
     }
 
     /// Schedule a same-upstream retry after a backoff delay. Called when a
@@ -3195,16 +3233,8 @@ impl RetryingFreeStream {
             return;
         };
         let entry = &self.chain[idx];
-        let mut req = self.request.clone();
-        req.model = model.clone();
-        crate::sampling::apply_default_sampling(&mut req);
-        clamp_max_tokens_for(&mut req, entry);
-        shape_thinking_for_upstream(&mut req, entry);
-        let input_tokens = FreeProvider::estimate_request_tokens(&self.request);
-        self.capacity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
+        let req = prepare_upstream_request(&self.request, &model, entry);
+        charge_dispatch_usage(&self.capacity, &self.request, idx, entry);
         let timeout = self.adaptive_timeout(idx);
         let provider = entry.provider.clone();
 
@@ -3216,20 +3246,11 @@ impl RetryingFreeStream {
         self.cancel_hedge();
         self.attempts_made = self.attempts_made.saturating_add(1);
 
-        let handle = tokio::spawn(async move {
-            match tokio::time::timeout(timeout, provider.create_message_stream(req)).await {
-                Ok(Ok(stream)) => Ok(stream),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(ProviderError::RateLimited {
-                    provider: ProviderId::new("free"),
-                    retry_after: None,
-                }),
-            }
-        });
-        self.starting = Some(handle);
+        self.starting = Some(spawn_stream_attempt(provider, req, timeout));
     }
 
     fn record_success(&self, idx: usize, elapsed: std::time::Duration) {
+        self.observe_liveness(idx, &self.current_model, AttemptOutcome::Success);
         let mut cd = self
             .cooldown
             .lock()
@@ -3538,16 +3559,8 @@ impl RetryingFreeStream {
             drop(cd);
 
             let entry = &self.chain[idx];
-            let mut req = self.request.clone();
-            req.model = model.clone();
-            crate::sampling::apply_default_sampling(&mut req);
-            clamp_max_tokens_for(&mut req, entry);
-            shape_thinking_for_upstream(&mut req, entry);
-            let input_tokens = FreeProvider::estimate_request_tokens(&self.request);
-            self.capacity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
+            let req = prepare_upstream_request(&self.request, &model, entry);
+            charge_dispatch_usage(&self.capacity, &self.request, idx, entry);
             let timeout = self.adaptive_timeout(idx);
             let provider = entry.provider.clone();
 
@@ -3555,18 +3568,8 @@ impl RetryingFreeStream {
             self.current_model = model;
             self.reset_attempt();
 
-            let handle = tokio::spawn(async move {
-                match tokio::time::timeout(timeout, provider.create_message_stream(req)).await {
-                    Ok(Ok(stream)) => Ok(stream),
-                    Ok(Err(err)) => Err(err),
-                    Err(_) => Err(ProviderError::RateLimited {
-                        provider: ProviderId::new("free"),
-                        retry_after: None,
-                    }),
-                }
-            });
             self.attempts_made = self.attempts_made.saturating_add(1);
-            self.starting = Some(handle);
+            self.starting = Some(spawn_stream_attempt(provider, req, timeout));
             return true;
         }
         false
@@ -3723,11 +3726,17 @@ impl Stream for RetryingFreeStream {
                     }
                     Poll::Ready(Ok(Err(err))) => {
                         self.starting = None;
+                        let model = self.current_model.clone();
+                        self.observe_liveness(
+                            self.current_idx,
+                            &model,
+                            attempt_outcome_for_error(&err),
+                        );
                         if FreeProvider::should_fallback(&err) {
                             self.record_failure(self.current_idx);
                             self.maybe_cooldown_upstream_for_5xx(self.current_idx, &err);
                             let uid = self.chain[self.current_idx].upstream.id;
-                            let reason = format_upstream_error(uid, &err);
+                            let reason = upstream_failure_reason(uid, &err);
                             self.latencies
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3754,6 +3763,8 @@ impl Stream for RetryingFreeStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.starting = None;
+                        let model = self.current_model.clone();
+                        self.observe_liveness(self.current_idx, &model, AttemptOutcome::Timeout);
                         self.record_failure(self.current_idx);
                         let uid = self.chain[self.current_idx].upstream.id;
                         let reason = format!("{}: timeout", uid);
@@ -3821,31 +3832,13 @@ impl Stream for RetryingFreeStream {
                             drop(cd);
 
                             let entry = &self.chain[idx];
-                            let mut req = self.request.clone();
-                            req.model = model.clone();
-                            crate::sampling::apply_default_sampling(&mut req);
-                            clamp_max_tokens_for(&mut req, entry);
-                            shape_thinking_for_upstream(&mut req, entry);
+                            let req = prepare_upstream_request(&self.request, &model, entry);
                             let timeout = self.adaptive_timeout(idx);
                             let provider = entry.provider.clone();
                             self.parallel_idx = idx;
                             self.parallel_model = model;
-                            let handle = tokio::spawn(async move {
-                                match tokio::time::timeout(
-                                    timeout,
-                                    provider.create_message_stream(req),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(s)) => Ok(s),
-                                    Ok(Err(e)) => Err(e),
-                                    Err(_) => Err(ProviderError::RateLimited {
-                                        provider: ProviderId::new("free"),
-                                        retry_after: None,
-                                    }),
-                                }
-                            });
-                            self.parallel_starting = Some(handle);
+                            self.parallel_starting =
+                                Some(spawn_stream_attempt(provider, req, timeout));
                             self.attempts_made = self.attempts_made.saturating_add(1);
                             break;
                         }
@@ -3867,6 +3860,12 @@ impl Stream for RetryingFreeStream {
                     }
                     Poll::Ready(Ok(Err(err))) => {
                         self.parallel_starting = None;
+                        let model = self.parallel_model.clone();
+                        self.observe_liveness(
+                            self.parallel_idx,
+                            &model,
+                            attempt_outcome_for_error(&err),
+                        );
                         self.record_failure(self.parallel_idx);
                         self.maybe_cooldown_upstream_for_5xx(self.parallel_idx, &err);
                         let uid = self.chain[self.parallel_idx].upstream.id;
@@ -3876,11 +3875,13 @@ impl Stream for RetryingFreeStream {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record_failure_reason(
                                 self.parallel_idx,
-                                format_upstream_error(uid, &err),
+                                upstream_failure_reason(uid, &err),
                             );
                     }
                     Poll::Ready(Err(_)) => {
                         self.parallel_starting = None;
+                        let model = self.parallel_model.clone();
+                        self.observe_liveness(self.parallel_idx, &model, AttemptOutcome::Timeout);
                         self.record_failure(self.parallel_idx);
                         let uid = self.chain[self.parallel_idx].upstream.id;
                         self.exhaustion.note_failure_without_error(uid);
@@ -4203,6 +4204,12 @@ impl Stream for RetryingFreeStream {
                     return Poll::Ready(Some(Ok(evt)));
                 }
                 Poll::Ready(Some(Err(err))) => {
+                    let model = self.current_model.clone();
+                    self.observe_liveness(
+                        self.current_idx,
+                        &model,
+                        attempt_outcome_for_error(&err),
+                    );
                     self.record_failure(self.current_idx);
                     self.maybe_cooldown_upstream_for_5xx(self.current_idx, &err);
                     // Once output has left the stream the request can no longer
@@ -4226,7 +4233,7 @@ impl Stream for RetryingFreeStream {
                     // response. Don't push to upstream_errors yet — only when
                     // the upstream is abandoned.
                     let uid = self.chain[self.current_idx].upstream.id;
-                    let reason = format_upstream_error(uid, &err);
+                    let reason = upstream_failure_reason(uid, &err);
                     self.latencies
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4487,24 +4494,21 @@ impl LlmProvider for FreeProvider {
             }
 
             let entry = &self.chain[idx];
-            let mut req = request.clone();
-            req.model = upstream_model.clone();
-            crate::sampling::apply_default_sampling(&mut req);
-            self.clamp_max_tokens(&mut req, idx);
-            shape_thinking_for_upstream(&mut req, entry);
-
-            let input_tokens = Self::estimate_request_tokens(&request);
-            self.capacity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
+            let req = prepare_upstream_request(&request, &upstream_model, entry);
+            charge_dispatch_usage(&self.capacity, &request, idx, entry);
             attempts_made = attempts_made.saturating_add(1);
             let start = Instant::now();
             let timeout = self.adaptive_timeout(idx);
-            let result = tokio::time::timeout(timeout, entry.provider.create_message(req)).await;
+            let result =
+                match tokio::time::timeout(timeout, entry.provider.create_message(req)).await {
+                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(attempt_timeout_error(entry.provider.id(), timeout)),
+                };
 
             match result {
-                Ok(Ok(resp)) => {
+                Ok(resp) => {
+                    self.observe_liveness(idx, &upstream_model, AttemptOutcome::Success);
                     let estimated_input = Self::estimate_request_tokens(&request);
                     let observed_input = resp.usage.total_input();
                     let additional_input = observed_input.saturating_sub(estimated_input);
@@ -4564,11 +4568,11 @@ impl LlmProvider for FreeProvider {
                     });
                     return Ok(resp);
                 }
-                Ok(Err(err)) if Self::should_fallback(&err) => {
+                Err(err) if Self::should_fallback(&err) => {
                     // Feed the liveness cache: a 410/404 here marks the pinned
                     // model retired so the next plan drops this upstream before
                     // spending another request on it.
-                    self.observe_liveness(idx, &upstream_model, Some(&err));
+                    self.observe_liveness(idx, &upstream_model, attempt_outcome_for_error(&err));
                     let rate_limited = matches!(err, ProviderError::RateLimited { .. });
                     if rate_limited {
                         upsert_rate_limit_recovery(
@@ -4579,7 +4583,11 @@ impl LlmProvider for FreeProvider {
                                 .unwrap_or(RATE_LIMIT_WINDOW_FLOOR_SECS),
                         );
                     }
-                    exhaustion.note_failure(entry.upstream.id, &err);
+                    if matches!(err, ProviderError::Timeout { .. }) {
+                        exhaustion.note_failure_without_error(entry.upstream.id);
+                    } else {
+                        exhaustion.note_failure(entry.upstream.id, &err);
+                    }
                     // Failover-first: a rate-limited upstream hands off to the
                     // next provider while one is still dispatchable. Only when
                     // the whole chain is rate-limited does it wait for the
@@ -4589,59 +4597,51 @@ impl LlmProvider for FreeProvider {
                     // failing the turn. Transient errors (5xx, timeouts) keep
                     // the short same-upstream exponential backoff.
                     let retry_count = same_upstream_retries.get(&idx).copied().unwrap_or(0);
-                    let chain_recovery_target = if rate_limited
-                        && !strict
-                        && max_same_retries > 0
-                        && walk_budget_note(walk_deadline, self.routing.turn_walk_budget_secs)
-                            .is_none()
-                        && !self.plan_has_servable_entry(&plan_deque)
-                    {
-                        self.chain_recovery_candidate(&exhaustion.rate_limit_candidates)
-                            .filter(|(_, _, wait_secs)| wait_fits_budget(walk_deadline, *wait_secs))
-                    } else {
-                        None
+                    let walk = RetryWalk {
+                        chain: &self.chain,
+                        cooldown: &self.cooldown,
+                        strict,
+                        max_same_retries,
+                        walk_deadline,
+                        walk_budget_secs: self.routing.turn_walk_budget_secs,
                     };
-                    let can_retry_same = !rate_limited
-                        && max_same_retries > 0
-                        && retry_count < max_same_retries
-                        && err.recovery_class().may_retry_same_provider();
-                    if can_retry_same || chain_recovery_target.is_some() {
-                        let (retry_idx, retry_model, delay) = match chain_recovery_target {
-                            Some((best_idx, best_model, wait_secs)) => {
-                                tracing::warn!(
-                                    "FreeProvider: whole chain rate-limited — waiting {}s for {} before retrying it",
-                                    wait_secs,
-                                    self.chain[best_idx].upstream.id,
-                                );
-                                (
-                                    best_idx,
-                                    best_model,
-                                    SameRetryDelay::RateLimited { wait_secs },
-                                )
-                            }
-                            None => (idx, upstream_model.clone(), SameRetryDelay::Transient),
-                        };
-                        same_upstream_retries.insert(retry_idx, retry_count + 1);
-                        let delay_ms = delay.resolve(retry_count);
+                    let retry_plan = walk.decide(
+                        &exhaustion,
+                        &err,
+                        idx,
+                        &upstream_model,
+                        retry_count,
+                        self.plan_has_servable_entry(&plan_deque),
+                    );
+                    if let Some(plan) = retry_plan {
+                        if let Some(wait_secs) = plan.wait_secs() {
+                            tracing::warn!(
+                                "FreeProvider: whole chain rate-limited — waiting {}s for {} before retrying it",
+                                wait_secs,
+                                self.chain[plan.retry_idx].upstream.id,
+                            );
+                        }
+                        same_upstream_retries.insert(plan.retry_idx, retry_count + 1);
+                        let delay_ms = plan.delay_ms();
                         tracing::warn!(
                             "FreeProvider: {} failed ({}s): {} — retrying upstream {} in {}ms{}",
                             entry.upstream.id,
                             self.routing.upstream_timeout_secs,
                             err,
-                            retry_idx,
+                            plan.retry_idx,
                             delay_ms,
-                            delay.label(),
+                            plan.label(),
                         );
                         self.record_failure_reason(
                             idx,
-                            format_upstream_error(entry.upstream.id, &err),
+                            upstream_failure_reason(entry.upstream.id, &err),
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                         // Re-queue the retry target at the front of the plan.
                         // Note: don't push to upstream_errors here — the error
                         // is only counted once when the upstream is abandoned
                         // (retries exhausted) below.
-                        plan_deque.push_front((retry_idx, retry_model));
+                        plan_deque.push_front((plan.retry_idx, plan.retry_model));
                         continue;
                     }
                     tracing::warn!(
@@ -4651,12 +4651,16 @@ impl LlmProvider for FreeProvider {
                         err,
                     );
                     self.record_failure(idx, task);
-                    self.record_failure_reason(idx, format_upstream_error(entry.upstream.id, &err));
+                    self.record_failure_reason(
+                        idx,
+                        upstream_failure_reason(entry.upstream.id, &err),
+                    );
                     self.maybe_cooldown_upstream_for_5xx(idx, &err);
-                    upstream_errors.push(format_upstream_error(entry.upstream.id, &err));
+                    upstream_errors.push(upstream_failure_reason(entry.upstream.id, &err));
                     continue;
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
+                    self.observe_liveness(idx, &upstream_model, attempt_outcome_for_error(&err));
                     self.record_failure(idx, task);
                     continuity::record_turn(ContinuityTurn {
                         attempts: attempts_made,
@@ -4667,45 +4671,6 @@ impl LlmProvider for FreeProvider {
                         overhead_ms: 0,
                     });
                     return Err(err);
-                }
-                Err(_elapsed) => {
-                    // Timeouts are transient — retry same upstream when
-                    // retries remain, same as 5xx errors.
-                    exhaustion.note_failure_without_error(entry.upstream.id);
-                    let retry_count = same_upstream_retries.get(&idx).copied().unwrap_or(0);
-                    let can_retry_same = max_same_retries > 0 && retry_count < max_same_retries;
-                    if can_retry_same {
-                        same_upstream_retries.insert(idx, retry_count + 1);
-                        let delay_ms = same_upstream_retry_delay_ms(retry_count);
-                        tracing::warn!(
-                            "FreeProvider: upstream {} timed out after {}s — retrying same upstream ({}/{})",
-                            entry.upstream.id,
-                            self.routing.upstream_timeout_secs,
-                            retry_count + 1,
-                            max_same_retries,
-                        );
-                        let reason = format!(
-                            "{}: timed out after {}s",
-                            entry.upstream.id, self.routing.upstream_timeout_secs
-                        );
-                        self.record_failure_reason(idx, reason);
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                        plan_deque.push_front((idx, upstream_model));
-                        continue;
-                    }
-                    tracing::warn!(
-                        "FreeProvider: upstream {} timed out after {}s — trying next upstream",
-                        entry.upstream.id,
-                        self.routing.upstream_timeout_secs,
-                    );
-                    self.record_failure(idx, task);
-                    let reason = format!(
-                        "{}: timed out after {}s",
-                        entry.upstream.id, self.routing.upstream_timeout_secs
-                    );
-                    self.record_failure_reason(idx, reason.clone());
-                    upstream_errors.push(reason);
-                    continue;
                 }
             }
         }
@@ -4794,25 +4759,25 @@ impl LlmProvider for FreeProvider {
             }
 
             let entry = &self.chain[idx];
-            let mut req = request.clone();
-            req.model = upstream_model.clone();
-            crate::sampling::apply_default_sampling(&mut req);
-            self.clamp_max_tokens(&mut req, idx);
-            shape_thinking_for_upstream(&mut req, entry);
-
-            let input_tokens = Self::estimate_request_tokens(&request);
-            self.capacity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_local_usage(idx, local_quota_for(entry.upstream.id), 1, input_tokens);
+            let req = prepare_upstream_request(&request, &upstream_model, entry);
+            charge_dispatch_usage(&self.capacity, &request, idx, entry);
             attempts_made = attempts_made.saturating_add(1);
             let attempt_started = Instant::now();
             let timeout = self.adaptive_timeout(idx);
-            let result =
-                tokio::time::timeout(timeout, entry.provider.create_message_stream(req)).await;
+            let result = match tokio::time::timeout(
+                timeout,
+                entry.provider.create_message_stream(req),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(attempt_timeout_error(entry.provider.id(), timeout)),
+            };
 
             match result {
-                Ok(Ok(stream)) => {
+                Ok(stream) => {
+                    self.observe_liveness(idx, &upstream_model, AttemptOutcome::Success);
                     persist_env_key_if_unstored(entry.upstream.id);
                     // Wrap in RetryingFreeStream for empty-completion re-dispatch.
                     // Rebuild plan to get remaining entries by position.
@@ -4834,6 +4799,8 @@ impl LlmProvider for FreeProvider {
                             self.latencies.clone(),
                             self.capacity.clone(),
                             self.tool_dialect.clone(),
+                            self.liveness.clone(),
+                            self.model_failure_streaks.clone(),
                             self.routing.clone(),
                             self.profiles.clone(),
                             request,
@@ -4850,7 +4817,8 @@ impl LlmProvider for FreeProvider {
                         .with_dispatch_history(attempts_made, prior_ms),
                     ));
                 }
-                Ok(Err(err)) if Self::should_fallback(&err) => {
+                Err(err) if Self::should_fallback(&err) => {
+                    self.observe_liveness(idx, &upstream_model, attempt_outcome_for_error(&err));
                     let rate_limited = matches!(err, ProviderError::RateLimited { .. });
                     if rate_limited {
                         upsert_rate_limit_recovery(
@@ -4861,7 +4829,11 @@ impl LlmProvider for FreeProvider {
                                 .unwrap_or(RATE_LIMIT_WINDOW_FLOOR_SECS),
                         );
                     }
-                    exhaustion.note_failure(entry.upstream.id, &err);
+                    if matches!(err, ProviderError::Timeout { .. }) {
+                        exhaustion.note_failure_without_error(entry.upstream.id);
+                    } else {
+                        exhaustion.note_failure(entry.upstream.id, &err);
+                    }
                     // Failover-first: a rate-limited upstream hands off to the
                     // next provider while one is still dispatchable, and waits
                     // for the soonest recovery only when nothing else can serve.
@@ -4870,50 +4842,43 @@ impl LlmProvider for FreeProvider {
                     // Transient errors hand one same-upstream retry to the
                     // stream (which reports its wait); the count is always the
                     // first.
-                    let chain_recovery_target = if rate_limited
-                        && !strict
-                        && max_same_retries > 0
-                        && walk_budget_note(walk_deadline, self.routing.turn_walk_budget_secs)
-                            .is_none()
-                        && !self.plan_has_servable_entry(&plan_deque)
-                    {
-                        self.chain_recovery_candidate(&exhaustion.rate_limit_candidates)
-                            .filter(|(_, _, wait_secs)| wait_fits_budget(walk_deadline, *wait_secs))
-                    } else {
-                        None
+                    let walk = RetryWalk {
+                        chain: &self.chain,
+                        cooldown: &self.cooldown,
+                        strict,
+                        max_same_retries,
+                        walk_deadline,
+                        walk_budget_secs: self.routing.turn_walk_budget_secs,
                     };
-                    let can_retry_same = !rate_limited
-                        && max_same_retries > 0
-                        && err.recovery_class().may_retry_same_provider();
-                    if can_retry_same || chain_recovery_target.is_some() {
-                        let (retry_idx, retry_model, delay) = match chain_recovery_target {
-                            Some((best_idx, best_model, wait_secs)) => {
-                                tracing::warn!(
-                                    "FreeProvider: whole chain rate-limited — waiting {}s for {} before retrying it",
-                                    wait_secs,
-                                    self.chain[best_idx].upstream.id,
-                                );
-                                (
-                                    best_idx,
-                                    best_model,
-                                    SameRetryDelay::RateLimited { wait_secs },
-                                )
-                            }
-                            None => (idx, upstream_model.clone(), SameRetryDelay::Transient),
-                        };
+                    let retry_plan = walk.decide(
+                        &exhaustion,
+                        &err,
+                        idx,
+                        &upstream_model,
+                        0,
+                        self.plan_has_servable_entry(&plan_deque),
+                    );
+                    if let Some(plan) = retry_plan {
+                        if let Some(wait_secs) = plan.wait_secs() {
+                            tracing::warn!(
+                                "FreeProvider: whole chain rate-limited — waiting {}s for {} before retrying it",
+                                wait_secs,
+                                self.chain[plan.retry_idx].upstream.id,
+                            );
+                        }
                         tracing::warn!(
                             "FreeProvider: {} stream failed ({}s): {} — retrying upstream {}{}",
                             entry.upstream.id,
                             self.routing.upstream_timeout_secs,
                             err,
-                            retry_idx,
-                            delay.label(),
+                            plan.retry_idx,
+                            plan.label(),
                         );
                         self.record_failure_reason(
                             idx,
-                            format_upstream_error(entry.upstream.id, &err),
+                            upstream_failure_reason(entry.upstream.id, &err),
                         );
-                        upstream_errors.push(format_upstream_error(entry.upstream.id, &err));
+                        upstream_errors.push(upstream_failure_reason(entry.upstream.id, &err));
                         // Hand the wait to the stream, which reports its
                         // countdown as `StreamEvent::UpstreamRetryProgress`.
                         // Sleeping here (the previous behaviour) made the
@@ -4935,17 +4900,19 @@ impl LlmProvider for FreeProvider {
                                 self.latencies.clone(),
                                 self.capacity.clone(),
                                 self.tool_dialect.clone(),
+                                self.liveness.clone(),
+                                self.model_failure_streaks.clone(),
                                 self.routing.clone(),
                                 self.profiles.clone(),
                                 request,
-                                retry_idx,
-                                retry_model,
+                                plan.retry_idx,
+                                plan.retry_model,
                                 remaining,
                                 is_auto,
                                 strict,
                                 upstream_errors,
                                 exhaustion,
-                                delay,
+                                plan.delay,
                                 self.session_affinity.clone(),
                             )
                             .with_dispatch_history(attempts_made, prior_ms),
@@ -4958,13 +4925,17 @@ impl LlmProvider for FreeProvider {
                         err,
                     );
                     self.record_failure(idx, task);
-                    self.record_failure_reason(idx, format_upstream_error(entry.upstream.id, &err));
+                    self.record_failure_reason(
+                        idx,
+                        upstream_failure_reason(entry.upstream.id, &err),
+                    );
                     self.maybe_cooldown_upstream_for_5xx(idx, &err);
-                    upstream_errors.push(format_upstream_error(entry.upstream.id, &err));
+                    upstream_errors.push(upstream_failure_reason(entry.upstream.id, &err));
                     pos += 1;
                     continue;
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
+                    self.observe_liveness(idx, &upstream_model, attempt_outcome_for_error(&err));
                     self.record_failure(idx, task);
                     continuity::record_turn(ContinuityTurn {
                         attempts: attempts_made,
@@ -4975,70 +4946,6 @@ impl LlmProvider for FreeProvider {
                         overhead_ms: 0,
                     });
                     return Err(err);
-                }
-                Err(_elapsed) => {
-                    exhaustion.note_failure_without_error(entry.upstream.id);
-                    if max_same_retries > 0 {
-                        tracing::warn!(
-                            "FreeProvider: upstream {} stream timed out after {}s — retrying same upstream ({}/{})",
-                            entry.upstream.id,
-                            self.routing.upstream_timeout_secs,
-                            1,
-                            max_same_retries,
-                        );
-                        let reason = format!(
-                            "{}: timed out after {}s",
-                            entry.upstream.id, self.routing.upstream_timeout_secs
-                        );
-                        self.record_failure_reason(idx, reason.clone());
-                        upstream_errors.push(reason);
-                        // See the failure branch above: the wait belongs to the
-                        // stream so it can be reported instead of slept out.
-                        let remaining: VecDeque<_> = self
-                            .attempt_plan(&route, Some(&request))
-                            .into_iter()
-                            .skip(pos + 1)
-                            .collect();
-                        let is_auto = matches!(route, Route::Auto);
-                        let prior_ms = u64::try_from(dispatch_started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX);
-                        return Ok(Box::pin(
-                            RetryingFreeStream::new_retry_pending(
-                                self.chain.clone(),
-                                self.cooldown.clone(),
-                                self.latencies.clone(),
-                                self.capacity.clone(),
-                                self.tool_dialect.clone(),
-                                self.routing.clone(),
-                                self.profiles.clone(),
-                                request,
-                                idx,
-                                upstream_model,
-                                remaining,
-                                is_auto,
-                                strict,
-                                upstream_errors,
-                                exhaustion,
-                                SameRetryDelay::Transient,
-                                self.session_affinity.clone(),
-                            )
-                            .with_dispatch_history(attempts_made, prior_ms),
-                        ));
-                    }
-                    tracing::warn!(
-                        "FreeProvider: upstream {} stream timed out after {}s — trying next upstream",
-                        entry.upstream.id,
-                        self.routing.upstream_timeout_secs,
-                    );
-                    self.record_failure(idx, task);
-                    let reason = format!(
-                        "{}: timed out after {}s",
-                        entry.upstream.id, self.routing.upstream_timeout_secs
-                    );
-                    self.record_failure_reason(idx, reason.clone());
-                    upstream_errors.push(reason);
-                    pos += 1;
-                    continue;
                 }
             }
         }
@@ -5923,7 +5830,7 @@ mod tests {
                 provider: self.id.clone(),
                 status: None,
                 message: self.fail_msg.unwrap_or("stub").to_string(),
-                is_retryable: false,
+                is_retryable: true,
             })
         }
 
@@ -8160,7 +8067,12 @@ mod tests {
             "an unprobed upstream must stay in the plan"
         );
 
-        provider.record_liveness("groq", "lane-b", Liveness::Gone);
+        crate::providers::free::record_liveness_in(
+            &provider.liveness,
+            "groq",
+            "lane-b",
+            Liveness::Gone,
+        );
         let after = provider.attempt_plan(&Route::Auto, Some(&req));
         assert!(
             !after
@@ -8187,7 +8099,8 @@ mod tests {
             false,
         );
         let req = dummy_request("free/auto");
-        provider.record_liveness(
+        crate::providers::free::record_liveness_in(
+            &provider.liveness,
             "cline",
             "cline-free/deepseek-v4.1-flash",
             Liveness::RateLimited {
@@ -8209,7 +8122,12 @@ mod tests {
         let provider =
             FreeProvider::with_routing(vec![entry("groq", true)], RoutingConfig::default(), false);
         let req = dummy_request("free/auto");
-        provider.record_liveness("groq", "whatever", Liveness::Indeterminate);
+        crate::providers::free::record_liveness_in(
+            &provider.liveness,
+            "groq",
+            "whatever",
+            Liveness::Indeterminate,
+        );
         let plan = provider.attempt_plan(&Route::Auto, Some(&req));
         assert!(
             !plan.is_empty(),
@@ -8251,7 +8169,8 @@ mod tests {
         );
         assert!(before.len() > 1, "chain needs a sibling row to promote");
 
-        provider.record_liveness(
+        crate::providers::free::record_liveness_in(
+            &provider.liveness,
             "cline",
             &capped_model,
             Liveness::RateLimited {
@@ -8294,7 +8213,12 @@ mod tests {
             .effective_model
             .clone()
             .unwrap_or_default();
-        provider.record_liveness("cline", &model, Liveness::Gone);
+        crate::providers::free::record_liveness_in(
+            &provider.liveness,
+            "cline",
+            &model,
+            Liveness::Gone,
+        );
         let plan = provider.attempt_plan(&Route::Auto, Some(&req));
         assert!(
             !plan
@@ -8337,7 +8261,7 @@ mod tests {
             status: Some(402),
             body: Some("{\"code\":\"payment_required\"}".into()),
         };
-        provider.observe_liveness(0, "gpt-oss-120b", Some(&paid_model));
+        provider.observe_liveness(0, "gpt-oss-120b", AttemptOutcome::Failure(&paid_model));
         assert_eq!(
             provider.liveness_of("cerebras"),
             Liveness::Unauthorized,
@@ -8352,7 +8276,7 @@ mod tests {
             status: Some(402),
             body: Some("{\"code\":\"insufficient_credits\"}".into()),
         };
-        cline_provider.observe_liveness(0, "some/paid-model", Some(&cline_402));
+        cline_provider.observe_liveness(0, "some/paid-model", AttemptOutcome::Failure(&cline_402));
         assert_eq!(
             cline_provider.liveness_of("cline"),
             Liveness::Unknown,
@@ -8372,6 +8296,51 @@ mod tests {
                 .attempt_plan(&Route::Auto, Some(&req))
                 .is_empty(),
             "cline must stay in the plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_failures_and_successes_feed_liveness() {
+        use futures::StreamExt;
+
+        let provider = FreeProvider::with_routing(
+            vec![fixed_error_entry(
+                "nvidia",
+                ProviderError::ModelNotFound {
+                    provider: ProviderId::new("nvidia"),
+                    model: "retired-model".into(),
+                    suggestions: Vec::new(),
+                },
+            )],
+            RoutingConfig::default(),
+            false,
+        );
+        assert!(provider
+            .create_message_stream(dummy_request("free/auto"))
+            .await
+            .is_err());
+        assert_eq!(
+            provider.liveness_of("nvidia"),
+            Liveness::Gone,
+            "a pre-stream model failure must feed the liveness gate"
+        );
+
+        let stream_provider = FreeProvider::with_routing(
+            vec![stream_entry("groq", true, Some("hello"))],
+            RoutingConfig::default(),
+            false,
+        );
+        let mut stream = stream_provider
+            .create_message_stream(dummy_request("free/auto"))
+            .await
+            .expect("stream starts");
+        while let Some(item) = stream.next().await {
+            item.expect("stream event");
+        }
+        assert_eq!(
+            stream_provider.liveness_of("groq"),
+            Liveness::Dispatchable,
+            "a successful stream must mark the upstream dispatchable"
         );
     }
 
@@ -9074,6 +9043,8 @@ mod tests {
             Arc::new(Mutex::new(LatencyState::new(n))),
             Arc::new(Mutex::new(CapacityState::new(n))),
             Arc::new(Mutex::new(ToolDialectState::new(n))),
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(HashMap::new())),
             routing,
             Arc::new(ProviderProfiles::default()),
             dummy_request("free/auto"),
@@ -9112,6 +9083,8 @@ mod tests {
             Arc::new(Mutex::new(LatencyState::new(n))),
             Arc::new(Mutex::new(CapacityState::new(n))),
             Arc::new(Mutex::new(ToolDialectState::new(n))),
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(HashMap::new())),
             RoutingConfig {
                 strategy: RoutingStrategy::Sequential,
                 ..Default::default()
@@ -12543,14 +12516,14 @@ mod hedge_tests {
             provider: ProviderId::new("nvidia"),
             message: "unsupported parameter".into(),
         };
-        provider.observe_liveness(0, &primary, Some(&rejection));
+        provider.observe_liveness(0, &primary, AttemptOutcome::Failure(&rejection));
         assert!(
             provider
                 .model_quarantine_remaining_secs("nvidia", &primary)
                 .is_none(),
             "one rejection must not quarantine a model"
         );
-        provider.observe_liveness(0, &primary, Some(&rejection));
+        provider.observe_liveness(0, &primary, AttemptOutcome::Failure(&rejection));
         let remaining = provider
             .model_quarantine_remaining_secs("nvidia", &primary)
             .expect("two rejections quarantine the model");
@@ -12570,7 +12543,7 @@ mod hedge_tests {
             );
         }
 
-        provider.observe_liveness(0, &primary, None);
+        provider.observe_liveness(0, &primary, AttemptOutcome::Success);
         assert!(
             provider
                 .model_quarantine_remaining_secs("nvidia", &primary)

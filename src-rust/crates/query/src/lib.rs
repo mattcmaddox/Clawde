@@ -5567,7 +5567,13 @@ async fn run_query_loop_inner(
                     // Use create_message_stream so the TUI receives real-time
                     // text deltas instead of waiting for the full response.
                     let request_has_images = messages_have_images(messages);
-                    let mut stream = match provider.create_message_stream(provider_request).await {
+                    let mut stream = match tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            return QueryOutcome::Cancelled;
+                        }
+                        result = provider.create_message_stream(provider_request) => result,
+                    } {
                         Ok(s) => s,
                         Err(e) => {
                             let recovery = e.recovery_class();
@@ -5781,6 +5787,47 @@ async fn run_query_loop_inner(
                                         break;
                                     }
                                     Some(Ok(evt)) => {
+                                        // A provider-level error event (an SSE
+                                        // error frame from a stream that cannot
+                                        // yield Err) is a failed turn, never a
+                                        // completed one. Treat it like the Err
+                                        // arm; keep already-visible output so
+                                        // recovery does not duplicate it.
+                                        if let clawde_api::StreamEvent::Error {
+                                            error_type,
+                                            message,
+                                        } = &evt
+                                        {
+                                            error!(
+                                                provider = %provider_id_str,
+                                                error_type = %error_type,
+                                                message = %message,
+                                                "Provider stream error event"
+                                            );
+                                            let visible = streamed_blocks.iter().any(|block| {
+                                                match &block.kind {
+                                                    StreamedBlockKind::Text(text) => {
+                                                        !text.is_empty()
+                                                    }
+                                                    StreamedBlockKind::Thinking { text, .. } => {
+                                                        !text.is_empty()
+                                                    }
+                                                    StreamedBlockKind::Tool => true,
+                                                }
+                                            });
+                                            provider_stream_error = Some(
+                                                clawde_api::ProviderError::StreamError {
+                                                    provider:
+                                                        clawde_core::provider_id::ProviderId::new(
+                                                            provider_id_str.clone(),
+                                                        ),
+                                                    message: format!("[{error_type}] {message}"),
+                                                    partial_response: visible
+                                                        .then(|| "streamed output".to_string()),
+                                                },
+                                            );
+                                            break;
+                                        }
                                         // Forward to TUI via AnthropicStreamEvent mapping.
                                         if let Some(ref tx) = event_tx {
                                             if let Some(ae) = map_to_anthropic_event(&evt) {
@@ -6906,7 +6953,13 @@ async fn run_query_loop_inner(
         let attempt = run_journal
             .start_attempt("anthropic", &effective_model)
             .await;
-        let mut stream_rx = match client.create_message_stream(request, handler).await {
+        let mut stream_rx = match tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return QueryOutcome::Cancelled;
+            }
+            result = client.create_message_stream(request, handler) => result,
+        } {
             Ok(rx) => rx,
             Err(e) => {
                 run_journal

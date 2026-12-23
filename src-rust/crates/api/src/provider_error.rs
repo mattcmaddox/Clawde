@@ -88,6 +88,21 @@ fn looks_like_quota(text: &str) -> bool {
     MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
+fn looks_like_timeout(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "broken pipe",
+        "dns error",
+        "temporary failure in name resolution",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// The operational class that determines how an error may be recovered.
 ///
 /// This is intentionally separate from [`ProviderError`]'s wire/provider
@@ -207,6 +222,13 @@ pub enum ProviderError {
         retry_after: Option<u64>,
     },
 
+    /// The request did not complete before the caller's deadline.
+    Timeout {
+        provider: ProviderId,
+        /// The deadline that expired, in seconds.
+        timeout_secs: u64,
+    },
+
     /// The API key or credentials were rejected by the provider.
     AuthFailed {
         provider: ProviderId,
@@ -314,10 +336,17 @@ impl ProviderError {
         match self {
             Self::ContextOverflow { .. } => RecoveryClass::ContextOverflow,
             Self::RateLimited { .. } => RecoveryClass::RateLimited,
+            Self::Timeout { .. } => RecoveryClass::TransientProvider,
             Self::AuthFailed { .. } => RecoveryClass::InvalidCredential,
             Self::QuotaExceeded { .. } => RecoveryClass::QuotaExhausted,
             Self::ModelNotFound { .. } => RecoveryClass::ModelUnavailable,
-            Self::ServerError { .. } => RecoveryClass::TransientProvider,
+            Self::ServerError { is_retryable, .. } => {
+                if *is_retryable {
+                    RecoveryClass::TransientProvider
+                } else {
+                    RecoveryClass::Unknown
+                }
+            }
             Self::InvalidRequest { message, .. } => {
                 if crate::error_handling::is_context_overflow(message) {
                     RecoveryClass::ContextOverflow
@@ -383,6 +412,7 @@ impl ProviderError {
                         // name an error code: an untyped 400 and a typed one now
                         // behave identically.
                         Some(400..=499) => RecoveryClass::MalformedRequest,
+                        _ if looks_like_timeout(combined) => RecoveryClass::TransientProvider,
                         _ => RecoveryClass::Unknown,
                     }
                 }
@@ -393,95 +423,18 @@ impl ProviderError {
     /// Actionable cause split for this error. The four client-side buckets are
     /// bad key, bad model, bad request, and quota; operational classes stay
     /// distinct so retry policy and diagnostics do not conflate them.
+    ///
+    /// Derived from [`Self::recovery_class`] so the two classifications can
+    /// never disagree.
     pub fn cause(&self) -> ErrorCause {
-        match self {
-            Self::AuthFailed { .. } => ErrorCause::BadKey,
-            Self::ModelNotFound { .. } => ErrorCause::BadModel,
-            Self::QuotaExceeded { .. } => ErrorCause::Quota,
-            Self::ContextOverflow { .. } => ErrorCause::ContextOverflow,
-            Self::RateLimited { .. } => ErrorCause::RateLimited,
-            Self::ServerError { .. } => ErrorCause::Transient,
-            Self::ContentFiltered { .. } => ErrorCause::ContentFiltered,
-            Self::InvalidRequest { message, .. } => {
-                if crate::error_handling::is_context_overflow(message) {
-                    ErrorCause::ContextOverflow
-                } else if looks_like_model_unavailable(message) {
-                    ErrorCause::BadModel
-                } else {
-                    ErrorCause::BadRequest
-                }
-            }
-            Self::StreamError {
-                partial_response: Some(_),
-                ..
-            } => ErrorCause::VisibleStreamFailure,
-            Self::StreamError {
-                partial_response: None,
-                ..
-            } => ErrorCause::Transient,
-            Self::Exhausted {
-                last_rejection,
-                rate_limited,
-                ..
-            } => match last_rejection {
-                Some(inner) => inner.cause(),
-                None if *rate_limited => ErrorCause::RateLimited,
-                None => ErrorCause::Transient,
-            },
-            Self::Other {
-                message,
-                status,
-                body,
-                ..
-            } => {
-                let body_text = body.as_deref().unwrap_or("");
-                let combined = if body_text.is_empty() {
-                    message.as_str()
-                } else {
-                    body_text
-                };
-                if crate::error_handling::is_context_overflow(message)
-                    || crate::error_handling::is_context_overflow(body_text)
-                {
-                    return ErrorCause::ContextOverflow;
-                }
-                match status {
-                    Some(401 | 403) => ErrorCause::BadKey,
-                    Some(402) => ErrorCause::Quota,
-                    Some(404 | 410) => ErrorCause::BadModel,
-                    Some(408 | 425 | 500..=599) => ErrorCause::Transient,
-                    Some(413) => ErrorCause::ContextOverflow,
-                    Some(429) => {
-                        if looks_like_quota(combined) {
-                            ErrorCause::Quota
-                        } else {
-                            ErrorCause::RateLimited
-                        }
-                    }
-                    Some(400..=499) => {
-                        if looks_like_quota(combined) {
-                            ErrorCause::Quota
-                        } else if looks_like_model_unavailable(combined) {
-                            ErrorCause::BadModel
-                        } else {
-                            ErrorCause::BadRequest
-                        }
-                    }
-                    _ => self.recovery_class().cause(),
-                }
-            }
-        }
+        self.recovery_class().cause()
     }
 
-    /// Returns `true` if the caller should retry the request after a delay.
+    /// Returns `true` if the caller should retry the same provider after a
+    /// delay. Derived from [`Self::recovery_class`] so retry decisions and
+    /// routing decisions use one taxonomy.
     pub fn is_retryable(&self) -> bool {
-        match self {
-            ProviderError::RateLimited { .. } => true,
-            ProviderError::ServerError { is_retryable, .. } => *is_retryable,
-            ProviderError::StreamError { .. } => true,
-            ProviderError::Exhausted { .. } => true,
-            _ => false,
-        }
+        self.recovery_class().may_retry_same_provider()
     }
 
     /// Whether another upstream may receive this logical request.
@@ -499,6 +452,7 @@ impl ProviderError {
         match self {
             ProviderError::ContextOverflow { provider, .. } => provider,
             ProviderError::RateLimited { provider, .. } => provider,
+            ProviderError::Timeout { provider, .. } => provider,
             ProviderError::AuthFailed { provider, .. } => provider,
             ProviderError::QuotaExceeded { provider, .. } => provider,
             ProviderError::ModelNotFound { provider, .. } => provider,
@@ -539,6 +493,16 @@ impl fmt::Display for ProviderError {
                     write!(f, "; retry after {}s", secs)?;
                 }
                 Ok(())
+            }
+            ProviderError::Timeout {
+                provider,
+                timeout_secs,
+            } => {
+                write!(
+                    f,
+                    "[{}] Request timed out after {}s",
+                    provider, timeout_secs
+                )
             }
             ProviderError::AuthFailed { provider, message } => {
                 write!(f, "[{}] Authentication failed: {}", provider, message)
@@ -908,5 +872,76 @@ mod tests {
         };
         assert_eq!(error.recovery_class(), RecoveryClass::ModelUnavailable);
         assert_eq!(error.cause(), ErrorCause::BadModel);
+    }
+
+    #[test]
+    fn classification_helpers_agree_for_quota_402_quota_400_and_timeouts() {
+        let cases = [
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "payment required".into(),
+                    status: Some(402),
+                    body: None,
+                },
+                RecoveryClass::QuotaExhausted,
+                ErrorCause::Quota,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "insufficient".into(),
+                    status: Some(400),
+                    body: Some("{\"code\":\"insufficient_quota\"}".into()),
+                },
+                RecoveryClass::QuotaExhausted,
+                ErrorCause::Quota,
+            ),
+            (
+                ProviderError::Other {
+                    provider: provider(),
+                    message: "request timed out".into(),
+                    status: None,
+                    body: None,
+                },
+                RecoveryClass::TransientProvider,
+                ErrorCause::Transient,
+            ),
+        ];
+        for (error, class, cause) in cases {
+            assert_eq!(error.recovery_class(), class, "{error:?}");
+            assert_eq!(error.cause(), cause, "{error:?}");
+            assert_eq!(
+                error.is_retryable(),
+                class.may_retry_same_provider(),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_is_a_transient_retryable_failure() {
+        let error = ProviderError::Timeout {
+            provider: provider(),
+            timeout_secs: 30,
+        };
+        assert_eq!(error.recovery_class(), RecoveryClass::TransientProvider);
+        assert_eq!(error.cause(), ErrorCause::Transient);
+        assert!(error.is_retryable());
+        assert!(error.may_fallback());
+        assert!(!RecoveryClass::TransientProvider.cools_key());
+        assert!(error.to_string().contains("timed out after 30s"));
+    }
+
+    #[test]
+    fn non_retryable_server_error_is_not_transient() {
+        let error = ProviderError::ServerError {
+            provider: provider(),
+            status: Some(500),
+            message: "fatal".into(),
+            is_retryable: false,
+        };
+        assert_eq!(error.recovery_class(), RecoveryClass::Unknown);
+        assert!(!error.is_retryable());
     }
 }

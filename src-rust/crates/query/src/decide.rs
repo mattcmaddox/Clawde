@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use clawde_core::config::PermissionMode;
 use clawde_core::PermissionLevel;
 
-use clawde_api::ProviderError;
+use clawde_api::{ProviderError, RecoveryClass};
 
 use crate::continuation::ContinuationDecision;
 use crate::verify::VerifyReport;
@@ -200,80 +200,25 @@ pub fn decide_recover(
 /// [`OrchestrationError::VisibleStreamFailure`] — re-issuing the request would
 /// duplicate text the user has already seen.
 pub fn classify_provider_error(err: &ProviderError) -> OrchestrationError {
-    match err {
-        ProviderError::RateLimited { .. } => OrchestrationError::RateLimited,
-        ProviderError::QuotaExceeded { .. } => OrchestrationError::QuotaExceeded,
-        ProviderError::AuthFailed { .. } => OrchestrationError::AuthFailed,
-        // A mid-stream failure that carried partial output already reached the
-        // user, so re-issuing the request would duplicate it — never retry.
-        // A mid-stream failure with no committed output stays retryable.
-        ProviderError::StreamError {
-            partial_response: Some(_),
-            ..
-        } => OrchestrationError::VisibleStreamFailure,
-        ProviderError::StreamError { .. } => OrchestrationError::RateLimited,
-        // 5xx server errors retry only when the provider flags them retryable.
-        ProviderError::ServerError {
-            is_retryable: true, ..
-        } => OrchestrationError::RateLimited,
-        ProviderError::ServerError { .. } => OrchestrationError::Other,
-        // A preserved real 4xx rejection keeps its own class (and therefore
-        // its terminal handling); an exhaustion without one is retryable
-        // under the recovery budget, like a fully empty/flaky sweep.
-        ProviderError::Exhausted {
-            last_rejection: Some(inner),
-            ..
-        } => classify_provider_error(inner),
-        ProviderError::Exhausted { .. } => OrchestrationError::RateLimited,
-        // Config/request-shape failures never fix themselves by retrying.
-        ProviderError::ContextOverflow { .. }
-        | ProviderError::ModelNotFound { .. }
-        | ProviderError::InvalidRequest { .. }
-        | ProviderError::ContentFiltered { .. }
-        | ProviderError::Other { .. } => OrchestrationError::Other,
+    match err.recovery_class() {
+        RecoveryClass::InvalidCredential => OrchestrationError::AuthFailed,
+        RecoveryClass::RateLimited | RecoveryClass::TransientProvider => {
+            OrchestrationError::RateLimited
+        }
+        RecoveryClass::QuotaExhausted => OrchestrationError::QuotaExceeded,
+        RecoveryClass::VisibleStreamFailure => OrchestrationError::VisibleStreamFailure,
+        RecoveryClass::ContextOverflow
+        | RecoveryClass::UnsupportedCapability
+        | RecoveryClass::MalformedRequest
+        | RecoveryClass::ContentFiltered
+        | RecoveryClass::ModelUnavailable
+        | RecoveryClass::Unknown => OrchestrationError::Other,
     }
 }
 
-/// Maximum wait honored for a provider-stated `retry_after` (seconds).
-/// Matches the cap the query loop historically applied to rate-limit sleeps.
-pub const MAX_RATE_LIMIT_BACKOFF_SECS: u64 = 120;
-
-/// Default backoff when a rate-limited error omits `retry_after` (seconds).
-/// The generic HTTP 429 path and free-chain timeouts both produce
-/// `RateLimited { retry_after: None }`, so this — not the provider-stated
-/// value — is the common case. A short fixed floor beats an instant retry
-/// that burns the whole budget on a still-warm window.
-pub const DEFAULT_RATE_LIMIT_BACKOFF_SECS: u64 = 5;
-
-/// How long to wait before retrying a provider error, if a backoff applies.
-///
-/// - `RateLimited` with a stated `retry_after` → the stated value, capped at
-///   [`MAX_RATE_LIMIT_BACKOFF_SECS`].
-/// - `RateLimited` without one → [`DEFAULT_RATE_LIMIT_BACKOFF_SECS`].
-/// - Any other error → `None` (no backoff; the caller retries or escalates
-///   immediately per `decide_recover`).
-pub fn rate_limit_backoff_secs(err: &ProviderError) -> Option<u64> {
-    match err {
-        ProviderError::RateLimited {
-            retry_after: Some(secs),
-            ..
-        } => Some((*secs).min(MAX_RATE_LIMIT_BACKOFF_SECS)),
-        ProviderError::RateLimited { .. } => Some(DEFAULT_RATE_LIMIT_BACKOFF_SECS),
-        ProviderError::Exhausted {
-            last_rejection: Some(_),
-            ..
-        } => None,
-        ProviderError::Exhausted {
-            retry_after_secs: Some(secs),
-            ..
-        } => Some((*secs).min(MAX_RATE_LIMIT_BACKOFF_SECS)),
-        ProviderError::Exhausted {
-            rate_limited: true, ..
-        } => Some(DEFAULT_RATE_LIMIT_BACKOFF_SECS),
-        ProviderError::Exhausted { .. } => None,
-        _ => None,
-    }
-}
+pub use clawde_api::retry_policy::{
+    rate_limit_backoff_secs, DEFAULT_RATE_LIMIT_BACKOFF_SECS, MAX_RATE_LIMIT_BACKOFF_SECS,
+};
 
 // ---------------------------------------------------------------------------
 // 4. decide_commit — bool

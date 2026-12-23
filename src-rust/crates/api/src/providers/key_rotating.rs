@@ -26,7 +26,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use clawde_core::key_ring::{KeyLease, KeyRing, KeyStatus};
+use clawde_core::key_ring::{CooldownReason, KeyLease, KeyRing, KeyStatus};
 use clawde_core::provider_id::ProviderId;
 use futures::{Stream, StreamExt};
 
@@ -37,72 +37,8 @@ use crate::provider_types::{
     StreamEvent, SystemPromptStyle,
 };
 use crate::providers::free::{local_quota_for, LocalQuota, ProviderProfiles};
-use crate::time_extract::estimate_cooldown;
+use crate::retry_policy::{error_message, key_cooldown, key_exhaust_signal, KeyExhaustSignal};
 use serde::{Deserialize, Serialize};
-
-// ---------------------------------------------------------------------------
-// Error classification
-// ---------------------------------------------------------------------------
-
-/// Which `ProviderError` variants should trigger a key rotation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExhaustSignal {
-    Quota,
-    RateLimit,
-    Auth,
-}
-
-fn classify_exhaust(err: &ProviderError) -> Option<ExhaustSignal> {
-    match err {
-        ProviderError::QuotaExceeded { .. } => Some(ExhaustSignal::Quota),
-        ProviderError::RateLimited { .. } => Some(ExhaustSignal::RateLimit),
-        ProviderError::AuthFailed { .. } => Some(ExhaustSignal::Auth),
-        // Provider adapaters may fall back to Other when they can't precisely
-        // classify the error. Treat HTTP 429 as rate-limit and 401/403 as auth
-        // so the key still gets rotated and the full response body (which
-        // Other carries) is passed to the cooldown estimator.
-        // HTTP 402 (Payment Required / insufficient credits) is intentionally
-        // NOT classified — Cline's negative-balance 402 is a known display
-        // issue that does not actually block free-model usage, so exhausting
-        // the key would unnecessarily remove a working upstream from rotation.
-        ProviderError::Other {
-            status: Some(429), ..
-        } => Some(ExhaustSignal::RateLimit),
-        ProviderError::Other {
-            status: Some(401 | 403),
-            ..
-        } => Some(ExhaustSignal::Auth),
-        _ => None,
-    }
-}
-
-/// Extract a message string from a `ProviderError` for cooldown estimation.
-fn error_message(err: &ProviderError) -> &str {
-    match err {
-        ProviderError::QuotaExceeded { message, .. } => message.as_str(),
-        ProviderError::RateLimited { .. } => "rate limited",
-        ProviderError::AuthFailed { message, .. } => message.as_str(),
-        ProviderError::ServerError { message, .. } => message.as_str(),
-        ProviderError::Other { message, .. } => message.as_str(),
-        _ => "",
-    }
-}
-
-fn default_cooldown_for_signal(signal: ExhaustSignal) -> u64 {
-    match signal {
-        ExhaustSignal::Quota => 3600,
-        ExhaustSignal::RateLimit => 60,
-        ExhaustSignal::Auth => 300, // 5 min — key won't be retried immediately
-    }
-}
-
-/// Whether this provider enforces its rate limits per model (TPM/RPM buckets
-/// keyed by model id) rather than per key. When true, a RateLimited error
-/// benches the key only for the model it was hit on — the key stays usable
-/// for every other model. Global signals (quota, auth) are never model-scoped.
-fn limit_scope_is_per_model(provider_id: &str, profiles: &ProviderProfiles) -> bool {
-    profiles.profile_for(provider_id).limit_scope == "per-model"
-}
 
 /// When ALL keys are exhausted and the shortest cooldown is at most this
 /// many seconds, the loop will wait and retry instead of returning an error.
@@ -390,7 +326,13 @@ fn current_unix_secs() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Factory function type that builds a provider instance from an API key.
-pub type ProviderFactory = Arc<dyn Fn(&str) -> Arc<dyn LlmProvider> + Send + Sync>;
+///
+/// A fallible factory returns `None` when the provider id has no construction
+/// path for that key; dispatch turns that into an error instead of panicking.
+pub type ProviderFactory = Arc<dyn Fn(&str) -> Option<Arc<dyn LlmProvider>> + Send + Sync>;
+
+/// One selected key slot, its in-flight lease, and the provider built for it.
+type KeySelection = (usize, KeyLease, Arc<dyn LlmProvider>);
 
 /// Stream wrapper that keeps the selected key's in-flight lease alive until
 /// the response stream ends or is dropped. Releasing the lease at header time
@@ -449,6 +391,21 @@ impl KeyRotatingProvider {
         keys: Vec<String>,
         build_provider: impl Fn(&str) -> Arc<dyn LlmProvider> + Send + Sync + 'static,
     ) -> Self {
+        Self::new_with_factory(provider_id, provider_name, keys, move |key| {
+            Some(build_provider(key))
+        })
+    }
+
+    /// Create a new key-rotating provider from a fallible per-key factory.
+    ///
+    /// The factory may return `None` when a provider id has no construction
+    /// path; dispatch reports that as a provider error instead of panicking.
+    pub fn new_with_factory(
+        provider_id: impl Into<String>,
+        provider_name: impl Into<String>,
+        keys: Vec<String>,
+        build_provider: impl Fn(&str) -> Option<Arc<dyn LlmProvider>> + Send + Sync + 'static,
+    ) -> Self {
         let pid = provider_id.into();
         let key_count = keys.len();
         let local_quota = local_quota_for(&pid);
@@ -476,6 +433,19 @@ impl KeyRotatingProvider {
         provider_name: impl Into<String>,
         keys: Vec<String>,
         build_provider: impl Fn(&str) -> Arc<dyn LlmProvider> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new_with_persistence_and_factory(provider_id, provider_name, keys, move |key| {
+            Some(build_provider(key))
+        })
+    }
+
+    /// Create a key-rotating provider with persisted cooldown state and a
+    /// fallible per-key factory.
+    pub fn new_with_persistence_and_factory(
+        provider_id: impl Into<String>,
+        provider_name: impl Into<String>,
+        keys: Vec<String>,
+        build_provider: impl Fn(&str) -> Option<Arc<dyn LlmProvider>> + Send + Sync + 'static,
     ) -> Self {
         let pid: String = provider_id.into();
         let key_count = keys.len();
@@ -551,7 +521,7 @@ impl KeyRotatingProvider {
     fn next_available_provider_for_model(
         &self,
         model: &str,
-    ) -> Option<(usize, KeyLease, Arc<dyn LlmProvider>)> {
+    ) -> Result<Option<KeySelection>, ProviderError> {
         let local_quota = self.local_quota;
         let ranks = self
             .key_capacity
@@ -562,17 +532,37 @@ impl KeyRotatingProvider {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let mut ring = self.ring.lock().ok()?;
+        let Ok(mut ring) = self.ring.lock() else {
+            return Ok(None);
+        };
         let selection = if model.is_empty() {
             ring.next_available_by(|idx| ranks.get(idx).copied().unwrap_or(0))
         } else {
             ring.next_available_for_model_by(model, |idx| ranks.get(idx).copied().unwrap_or(0))
         };
-        let (idx, key) = selection?;
-        let provider = (self.build_provider)(key);
+        let Some((idx, key)) = selection else {
+            return Ok(None);
+        };
+        let Some(provider) = (self.build_provider)(key) else {
+            return Err(self.factory_missing_error());
+        };
         ring.acquire_lease(idx);
         let lease = KeyLease::new(Arc::clone(&self.ring), idx);
-        Some((idx, lease, provider))
+        Ok(Some((idx, lease, provider)))
+    }
+
+    /// Error returned when a ring slot resolves to a provider id whose
+    /// fallible factory has no construction path.
+    fn factory_missing_error(&self) -> ProviderError {
+        ProviderError::Other {
+            provider: self.provider_id.clone(),
+            message: format!(
+                "provider '{}' has no factory for the selected key",
+                self.provider_id
+            ),
+            status: None,
+            body: None,
+        }
     }
 
     /// Get the next available key, build a provider, and call `try_provider`.
@@ -598,7 +588,7 @@ impl KeyRotatingProvider {
 
         loop {
             // Get the next available key (lock scope ends before any .await).
-            let provider = self.next_available_provider_for_model(model);
+            let provider = self.next_available_provider_for_model(model)?;
 
             let (active_idx, lease, provider) = match provider {
                 Some(selection) => selection,
@@ -671,7 +661,8 @@ impl KeyRotatingProvider {
             match try_provider(active_idx, provider, lease).await {
                 Ok(response) => return Ok(response),
                 Err(err) => {
-                    let Some(signal) = classify_exhaust(&err) else {
+                    let profile = self.profiles.profile_for(&self.provider_id);
+                    let Some(signal) = key_exhaust_signal(&err, profile) else {
                         return Err(err);
                     };
                     last_exhaustible_error = Some(err.clone());
@@ -683,44 +674,13 @@ impl KeyRotatingProvider {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let msg = error_message(&err);
-                        let cooldown = default_cooldown_for_signal(signal);
-
-                        // If the provider adapter already parsed a retry_after
-                        // value from the HTTP response (e.g. RateLimited carries
-                        // it), use that directly. Otherwise fall back to body
-                        // text parsing, then the default for the signal type.
-                        let retry_from_error = match &err {
-                            ProviderError::RateLimited { retry_after, .. } => *retry_after,
-                            _ => None,
-                        };
-
-                        // Extract raw response body from ProviderError::Other
-                        // for better cooldown text matching (the error message
-                        // itself is often shorter/less detailed than the full
-                        // response body).
-                        let body_from_error = match &err {
-                            ProviderError::Other { body, .. } => body.as_deref(),
-                            _ => None,
-                        };
-
-                        let final_cooldown = crate::time_extract::clamp_retry_after_secs(
-                            retry_from_error.unwrap_or_else(|| {
-                                let extracted = estimate_cooldown(None, msg, body_from_error);
-                                extracted.or_secs(cooldown)
-                            }),
-                        );
-
-                        // Scope the cooldown: on per-model providers a rate
-                        // limit only benches this key for the model it was hit
-                        // on; quota and auth are always global (they reflect
-                        // the account/key itself, not a model bucket).
-                        let scope_model = match signal {
-                            ExhaustSignal::RateLimit
-                                if limit_scope_is_per_model(&self.provider_id, &self.profiles) =>
-                            {
-                                Some(model)
-                            }
-                            _ => None,
+                        let decision = key_cooldown(&err, signal, profile);
+                        let final_cooldown = decision.secs;
+                        let scope_model = decision.per_model.then_some(model);
+                        let reason = match signal {
+                            KeyExhaustSignal::Quota => CooldownReason::Quota,
+                            KeyExhaustSignal::RateLimit => CooldownReason::RateLimit,
+                            KeyExhaustSignal::Auth => CooldownReason::Auth,
                         };
 
                         // Mark the exact slot selected before the await. A
@@ -728,11 +688,12 @@ impl KeyRotatingProvider {
                         // ring while this provider call was in flight; picking
                         // the first currently-active slot would exhaust the
                         // wrong credential.
-                        ring.mark_exhausted_for_model(
+                        ring.mark_exhausted_for_model_with_reason(
                             active_idx,
                             final_cooldown,
                             Some(msg.to_string()),
                             scope_model,
+                            Some(reason),
                         );
 
                         // Persist cooldown state immediately so a 12-hour
@@ -912,10 +873,10 @@ impl LlmProvider for KeyRotatingProvider {
             ring.next_available().map(|(_, k)| k.to_string())
         };
         match key {
-            Some(k) => {
-                let provider = (self.build_provider)(&k);
-                provider.discover_models().await
-            }
+            Some(k) => match (self.build_provider)(&k) {
+                Some(provider) => provider.discover_models().await,
+                None => Err(self.factory_missing_error()),
+            },
             None => Ok(Vec::new()),
         }
     }
@@ -945,7 +906,10 @@ impl LlmProvider for KeyRotatingProvider {
                 reason: "no keys configured".to_string(),
             });
         for key in keys {
-            let provider = (self.build_provider)(&key);
+            let Some(provider) = (self.build_provider)(&key) else {
+                last_status = Err(self.factory_missing_error());
+                continue;
+            };
             match provider.health_check().await {
                 Ok(ProviderStatus::Healthy) => return Ok(ProviderStatus::Healthy),
                 Ok(other) => last_status = Ok(other),
@@ -968,8 +932,10 @@ impl LlmProvider for KeyRotatingProvider {
     }
 
     fn mark_key_healthy(&self, _upstream_id: Option<&str>, key_idx: usize) -> bool {
+        // A credential probe must not clear a rate-limit or quota cooldown set
+        // by a live request; it only clears a credential (auth) cooldown.
         let ok = match self.ring.lock() {
-            Ok(mut ring) => ring.mark_healthy(key_idx),
+            Ok(mut ring) => ring.mark_credential_healthy(key_idx),
             Err(_) => false,
         };
         // Persist the cleared cooldown so a restart doesn't resurrect stale
@@ -997,7 +963,15 @@ impl LlmProvider for KeyRotatingProvider {
     ) -> bool {
         match self.ring.lock() {
             Ok(mut ring) => {
-                let changed = ring.mark_exhausted(key_idx, cooldown_secs, reason);
+                // The LlmProvider hook is called by the health poller with a
+                // credential verdict, so tag the cooldown as an auth failure.
+                let changed = ring.mark_exhausted_for_model_with_reason(
+                    key_idx,
+                    cooldown_secs,
+                    reason,
+                    None,
+                    Some(CooldownReason::Auth),
+                );
                 if changed {
                     if let Some(ref persist_path) = self.state_path {
                         ring.save_to_file(persist_path);
@@ -1017,11 +991,9 @@ impl LlmProvider for KeyRotatingProvider {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             ring.next_available().map(|(_, k)| k.to_string())
         };
-        match key {
-            Some(k) => {
-                let provider = (self.build_provider)(&k);
-                provider.capabilities()
-            }
+        let provider = key.and_then(|k| (self.build_provider)(&k));
+        match provider {
+            Some(provider) => provider.capabilities(),
             None => ProviderCapabilities {
                 streaming: true,
                 tool_calling: true,
@@ -1045,10 +1017,7 @@ impl LlmProvider for KeyRotatingProvider {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             ring.next_available().map(|(_, k)| k.to_string())
         };
-        key.and_then(|k| {
-            let provider = (self.build_provider)(&k);
-            provider.tool_calling_for(model)
-        })
+        key.and_then(|k| (self.build_provider)(&k)?.tool_calling_for(model))
     }
 
     fn max_tokens_cap_for(&self, model: &str) -> Option<u32> {
@@ -1059,10 +1028,7 @@ impl LlmProvider for KeyRotatingProvider {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             ring.next_available().map(|(_, k)| k.to_string())
         };
-        key.and_then(|k| {
-            let provider = (self.build_provider)(&k);
-            provider.max_tokens_cap_for(model)
-        })
+        key.and_then(|k| (self.build_provider)(&k)?.max_tokens_cap_for(model))
     }
 }
 
@@ -1608,6 +1574,16 @@ mod tests {
 
         let result = provider.create_message(dummy_request()).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_factory_returns_error_without_benching_the_key() {
+        let provider =
+            KeyRotatingProvider::new_with_factory("mock", "Mock", vec!["key0".into()], |_| None);
+
+        let result = provider.create_message(dummy_request()).await;
+        assert!(matches!(result.unwrap_err(), ProviderError::Other { .. }));
+        assert_eq!(provider.active_key_count(), 1);
     }
 
     #[tokio::test]
@@ -2815,6 +2791,79 @@ mod tests {
             elapsed < std::time::Duration::from_millis(200),
             "skip_recovery_loop should return immediately, took {:?}",
             elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn long_quota_hint_is_not_clamped_to_ten_minutes() {
+        let counters = Arc::new(vec![
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ]);
+        let build = {
+            let c = counters.clone();
+            move |key: &str| {
+                let fail = if key == "key0" {
+                    Some(ProviderError::RateLimited {
+                        provider: ProviderId::new("cline"),
+                        retry_after: Some(75_240),
+                    })
+                } else {
+                    None
+                };
+                build_mock_provider(key, fail, &c)
+            }
+        };
+        let provider =
+            KeyRotatingProvider::new("cline", "Cline", vec!["key0".into(), "key1".into()], build);
+        provider
+            .create_message(dummy_request())
+            .await
+            .expect("key1 serves the request");
+        let statuses = provider.key_statuses();
+        let remaining = statuses[0].cooldown_remaining_secs.expect("key0 benched");
+        assert!(
+            remaining >= 75_000,
+            "20h54m cooldown must survive, got {remaining}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_without_hint_uses_profile_cooldown() {
+        let counters = Arc::new(vec![
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ]);
+        let build = {
+            let c = counters.clone();
+            move |key: &str| {
+                let fail = if key == "key0" {
+                    Some(ProviderError::RateLimited {
+                        provider: ProviderId::new("nvidia"),
+                        retry_after: None,
+                    })
+                } else {
+                    None
+                };
+                build_mock_provider(key, fail, &c)
+            }
+        };
+        let provider = KeyRotatingProvider::new(
+            "nvidia",
+            "NVIDIA",
+            vec!["key0".into(), "key1".into()],
+            build,
+        );
+        provider
+            .create_message(dummy_request())
+            .await
+            .expect("key1 serves the request");
+        let remaining = provider.key_statuses()[0]
+            .cooldown_remaining_secs
+            .expect("key0 benched");
+        assert!(
+            (80..=90).contains(&remaining),
+            "nvidia profile default is 90s, got {remaining}s"
         );
     }
 }

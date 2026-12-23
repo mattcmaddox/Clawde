@@ -18,6 +18,17 @@ use std::time::{Duration, Instant};
 // KeyRing
 // ---------------------------------------------------------------------------
 
+/// Why a key slot was benched. Health probes use this to clear only
+/// credential cooldowns, and snapshots persist it so a restart keeps the
+/// distinction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CooldownReason {
+    Auth,
+    Quota,
+    RateLimit,
+}
+
 /// One entry in a [`KeyRing`].
 #[derive(Debug, Clone)]
 struct KeyRingEntry {
@@ -33,6 +44,8 @@ struct KeyRingEntry {
     cooldown_model: Option<String>,
     /// Human-readable description of the last exhaustion reason, if any.
     last_error: Option<String>,
+    /// Failure class that set the cooldown, when known.
+    cooldown_reason: Option<CooldownReason>,
     /// Requests currently in flight on this key. Runtime only — never
     /// persisted in snapshots. Selection prefers the least-busy key so
     /// concurrent requests spread across the ring instead of piling onto
@@ -95,6 +108,7 @@ impl KeyRing {
                     cooldown_until: None,
                     cooldown_model: None,
                     last_error: None,
+                    cooldown_reason: None,
                     in_flight: 0,
                 })
                 .collect(),
@@ -138,6 +152,7 @@ impl KeyRing {
                     entry.cooldown_until = None;
                     entry.cooldown_model = None;
                     entry.last_error = None;
+                    entry.cooldown_reason = None;
                 }
             }
         }
@@ -298,16 +313,77 @@ impl KeyRing {
         error_message: Option<String>,
         model: Option<&str>,
     ) -> bool {
-        if let Some(entry) = self.entries.get_mut(index) {
-            // Floor cooldown at 1s to prevent prune_expired from immediately
-            // re-activating the key (which would create an infinite retry loop).
-            let clamped = cooldown_secs.max(1);
-            entry.cooldown_until = Some(Instant::now() + std::time::Duration::from_secs(clamped));
-            entry.cooldown_model = model.map(|m| m.to_string());
-            entry.last_error = error_message;
-            true
-        } else {
-            false
+        self.mark_exhausted_for_model_with_reason(index, cooldown_secs, error_message, model, None)
+    }
+
+    /// Mark the key at `index` as exhausted for `cooldown_secs` seconds,
+    /// scoped to `model` when given, and tag the cooldown with `reason`.
+    ///
+    /// Cooldowns never shorten within the same scope, and a global cooldown is
+    /// never narrowed to one model by a later model-scoped error. An entry
+    /// holds one cooldown scope: a later global cooldown replaces a
+    /// model-scoped one, and a cooldown for a different model replaces the
+    /// previous model scope so the newly throttled model is actually blocked.
+    ///
+    /// Returns `false` if `index` is out of bounds.
+    pub fn mark_exhausted_for_model_with_reason(
+        &mut self,
+        index: usize,
+        cooldown_secs: u64,
+        error_message: Option<String>,
+        model: Option<&str>,
+        reason: Option<CooldownReason>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return false;
+        };
+        // Floor cooldown at 1s to prevent prune_expired from immediately
+        // re-activating the key (which would create an infinite retry loop).
+        let now = Instant::now();
+        let clamped = cooldown_secs.max(1);
+        let new_until = now + Duration::from_secs(clamped);
+        let new_model = model.map(str::to_string);
+
+        match entry.cooldown_until {
+            Some(existing_until) if existing_until > now => {
+                let existing_global = entry.cooldown_model.is_none();
+                let new_global = new_model.is_none();
+                match (existing_global, new_global) {
+                    // A global cooldown already covers every model; a
+                    // model-scoped error must not narrow it.
+                    (true, false) => return true,
+                    // Both global: only a later deadline replaces the active
+                    // one, so a shorter cooldown cannot unbench the key early.
+                    (true, true) => {
+                        if new_until > existing_until {
+                            entry.cooldown_until = Some(new_until);
+                            entry.last_error = error_message;
+                            entry.cooldown_reason = reason;
+                        }
+                    }
+                    // A model-scoped cooldown does not cover a global failure
+                    // or a different model. Replace the scope so the new
+                    // failure is enforced; keeping the old model scope would
+                    // leave the failed model selectable again immediately.
+                    (false, _) => {
+                        let same_model = !new_global && entry.cooldown_model == new_model;
+                        if !same_model || new_until > existing_until {
+                            entry.cooldown_until = Some(new_until);
+                            entry.cooldown_model = new_model;
+                            entry.last_error = error_message;
+                            entry.cooldown_reason = reason;
+                        }
+                    }
+                }
+                true
+            }
+            _ => {
+                entry.cooldown_until = Some(new_until);
+                entry.cooldown_model = new_model;
+                entry.last_error = error_message;
+                entry.cooldown_reason = reason;
+                true
+            }
         }
     }
 
@@ -353,11 +429,35 @@ impl KeyRing {
     pub fn mark_healthy(&mut self, index: usize) -> bool {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.cooldown_until = None;
+            entry.cooldown_model = None;
             entry.last_error = None;
+            entry.cooldown_reason = None;
             true
         } else {
             false
         }
+    }
+
+    /// Clear a credential (auth) cooldown after a health probe confirmed the
+    /// key works. Live request cooldowns (rate limit, quota) stay in place:
+    /// a credential probe says nothing about a model's rate-limit window.
+    /// An untagged cooldown (a snapshot from an older build) is treated as
+    /// credential so the probe can still clear it, matching the old behavior.
+    ///
+    /// Returns `false` only when `index` is out of bounds; an already active
+    /// key or a live request cooldown is left untouched and still reports
+    /// success for the index.
+    pub fn mark_credential_healthy(&mut self, index: usize) -> bool {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return false;
+        };
+        if matches!(entry.cooldown_reason, Some(CooldownReason::Auth) | None) {
+            entry.cooldown_until = None;
+            entry.cooldown_model = None;
+            entry.last_error = None;
+            entry.cooldown_reason = None;
+        }
+        true
     }
 
     /// Returns `true` when every key in the ring is in cooldown (none usable).
@@ -514,6 +614,10 @@ pub struct KeyRingEntrySnapshot {
     /// Last error message, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Failure class that set the cooldown, when known. Health probes only
+    /// clear `Auth` cooldowns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_reason: Option<CooldownReason>,
 }
 
 /// Serializable snapshot of a single provider's key ring cooldown state.
@@ -689,6 +793,7 @@ impl KeyRing {
                         cooldown_remaining_secs: remaining,
                         cooldown_model: e.cooldown_model.clone(),
                         last_error: e.last_error.clone(),
+                        cooldown_reason: e.cooldown_reason,
                     }
                 })
                 .collect(),
@@ -728,6 +833,7 @@ impl KeyRing {
                     entry.cooldown_until = Some(now + std::time::Duration::from_secs(adjusted));
                     entry.cooldown_model = saved.cooldown_model.clone();
                     entry.last_error = saved.last_error.clone();
+                    entry.cooldown_reason = saved.cooldown_reason;
                 }
                 // If adjusted ≤ 0, the cooldown already expired while the app
                 // was closed — leave the key active (clear last_error too).
@@ -1142,12 +1248,14 @@ mod tests {
                     cooldown_remaining_secs: 0,
                     cooldown_model: None,
                     last_error: None,
+                    cooldown_reason: None,
                 },
                 KeyRingEntrySnapshot {
                     key: "k-ghost".into(),
                     cooldown_remaining_secs: 60,
                     cooldown_model: None,
                     last_error: Some("deleted key".into()),
+                    cooldown_reason: None,
                 },
             ],
             saved_at_unix: None,
@@ -1171,6 +1279,7 @@ mod tests {
                 cooldown_remaining_secs: 60,
                 cooldown_model: None,
                 last_error: Some("rate limited".into()),
+                cooldown_reason: None,
             }],
             saved_at_unix: None,
         };
@@ -1305,6 +1414,7 @@ mod tests {
                 cooldown_remaining_secs: 0, // expired
                 cooldown_model: None,
                 last_error: Some("rate limited".into()),
+                cooldown_reason: None,
             }],
             saved_at_unix: None,
         };
@@ -1341,6 +1451,7 @@ mod tests {
                 cooldown_remaining_secs: 300,
                 cooldown_model: None,
                 last_error: Some("rate limited".into()),
+                cooldown_reason: None,
             }],
             saved_at_unix: Some(saved_at),
         };
@@ -1388,6 +1499,7 @@ mod tests {
                 cooldown_remaining_secs: 60, // less than elapsed
                 cooldown_model: None,
                 last_error: Some("rate limited".into()),
+                cooldown_reason: None,
             }],
             saved_at_unix: Some(saved_at),
         };
@@ -1581,6 +1693,7 @@ mod tests {
                 cooldown_remaining_secs: 0,
                 cooldown_model: Some("llama-70b".into()),
                 last_error: Some("TPM".into()),
+                cooldown_reason: None,
             }],
             saved_at_unix: snapshot.saved_at_unix,
         };
@@ -1588,5 +1701,146 @@ mod tests {
         fresh.apply_snapshot(&expired);
         assert!(fresh.statuses()[0].active);
         assert_eq!(fresh.statuses()[0].cooldown_model, None);
+    }
+
+    #[test]
+    fn new_cooldown_never_shortens_an_active_one() {
+        let mut ring = make_ring(&["k1"]);
+        ring.mark_exhausted(0, 600, Some("quota".into()));
+        ring.mark_exhausted(0, 60, Some("rate limit".into()));
+
+        let remaining = ring.statuses()[0]
+            .cooldown_remaining_secs
+            .expect("still benched");
+        assert!(
+            remaining >= 590,
+            "a shorter cooldown must not shorten the active one, got {remaining}s"
+        );
+        assert_eq!(ring.statuses()[0].last_error.as_deref(), Some("quota"));
+    }
+
+    #[test]
+    fn model_scoped_error_does_not_narrow_a_global_cooldown() {
+        let mut ring = make_ring(&["k1", "k2"]);
+        ring.mark_exhausted(0, 600, Some("quota".into()));
+        ring.mark_exhausted_for_model(0, 60, Some("TPM".into()), Some("model-a"));
+
+        assert!(
+            ring.next_available_for_model("model-b")
+                .is_none_or(|(idx, _)| idx != 0),
+            "global cooldown must still block every model"
+        );
+        let statuses = ring.statuses();
+        assert_eq!(statuses[0].cooldown_model, None);
+        assert!(
+            statuses[0].cooldown_remaining_secs.unwrap_or(0) >= 590,
+            "global deadline must be preserved"
+        );
+    }
+
+    #[test]
+    fn different_model_cooldown_replaces_the_previous_model_scope() {
+        let mut ring = make_ring(&["k1"]);
+        ring.mark_exhausted_for_model(0, 600, Some("model-a TPM".into()), Some("model-a"));
+        ring.mark_exhausted_for_model(0, 60, Some("model-b TPM".into()), Some("model-b"));
+
+        assert_eq!(
+            ring.statuses()[0].cooldown_model.as_deref(),
+            Some("model-b")
+        );
+        assert!(
+            ring.next_available_for_model("model-b").is_none(),
+            "the newly throttled model must be blocked"
+        );
+        let secs = ring
+            .earliest_retry_secs_for_model("model-b")
+            .expect("model-b is cooled");
+        assert!((50..=60).contains(&secs), "got {secs}s");
+    }
+
+    #[test]
+    fn global_cooldown_replaces_a_model_scoped_one() {
+        let mut ring = make_ring(&["k1"]);
+        ring.mark_exhausted_for_model(0, 600, Some("model-a TPM".into()), Some("model-a"));
+        ring.mark_exhausted_for_model_with_reason(
+            0,
+            300,
+            Some("invalid key".into()),
+            None,
+            Some(CooldownReason::Auth),
+        );
+
+        let status = &ring.statuses()[0];
+        assert_eq!(status.cooldown_model, None);
+        assert_eq!(
+            ring.to_snapshot().entries[0].cooldown_reason,
+            Some(CooldownReason::Auth)
+        );
+        let remaining = status.cooldown_remaining_secs.expect("auth cooldown set");
+        assert!(
+            remaining <= 300,
+            "a global cooldown must not inherit the longer model deadline, got {remaining}s"
+        );
+        assert!(ring.next_available_for_model("model-b").is_none());
+        assert!(ring.mark_credential_healthy(0));
+        assert!(ring.statuses()[0].active);
+    }
+
+    #[test]
+    fn health_probe_clears_untagged_legacy_cooldowns() {
+        let mut ring = make_ring(&["k1"]);
+        ring.mark_exhausted(0, 300, Some("legacy cooldown".into()));
+        assert!(ring.mark_credential_healthy(0));
+        assert!(ring.statuses()[0].active);
+    }
+
+    #[test]
+    fn health_probe_clears_credential_cooldowns_only() {
+        let mut ring = make_ring(&["k1", "k2"]);
+        ring.mark_exhausted_for_model_with_reason(
+            0,
+            300,
+            Some("invalid key".into()),
+            None,
+            Some(CooldownReason::Auth),
+        );
+        ring.mark_exhausted_for_model_with_reason(
+            1,
+            300,
+            Some("rate limited".into()),
+            None,
+            Some(CooldownReason::RateLimit),
+        );
+
+        assert!(ring.mark_credential_healthy(0));
+        assert!(ring.statuses()[0].active, "credential cooldown cleared");
+        assert!(ring.mark_credential_healthy(1));
+        assert!(
+            !ring.statuses()[1].active,
+            "a live rate-limit cooldown must survive a health probe"
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_cooldown_reason() {
+        let mut ring = make_ring(&["k1"]);
+        ring.mark_exhausted_for_model_with_reason(
+            0,
+            300,
+            Some("invalid key".into()),
+            None,
+            Some(CooldownReason::Auth),
+        );
+        let snapshot = ring.to_snapshot();
+        assert_eq!(
+            snapshot.entries[0].cooldown_reason,
+            Some(CooldownReason::Auth)
+        );
+
+        let mut fresh = make_ring(&["k1"]);
+        fresh.apply_snapshot(&snapshot);
+        assert!(!fresh.statuses()[0].active);
+        assert!(fresh.mark_credential_healthy(0));
+        assert!(fresh.statuses()[0].active);
     }
 }

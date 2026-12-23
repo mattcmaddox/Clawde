@@ -37,7 +37,7 @@ use std::time::Instant;
 use clawde_core::provider_id::ProviderId;
 
 use crate::provider::LlmProvider;
-use crate::provider_error::ProviderError;
+use crate::provider_error::{ProviderError, RecoveryClass};
 use crate::provider_types::ProviderRequest;
 use serde::{Deserialize, Serialize}; // Sub-modules split out of this file to keep the provider core readable.
                                      // Everything that was previously `pub` in this file is re-exported so
@@ -1040,6 +1040,21 @@ impl Liveness {
     }
 }
 
+/// The outcome of one upstream dispatch attempt, as fed to the liveness gate.
+///
+/// Both the non-streaming and streaming paths report through this type so the
+/// liveness cache sees the same verdicts regardless of how a request was made.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AttemptOutcome<'a> {
+    /// The upstream answered (or accepted a streaming request).
+    Success,
+    /// The upstream returned a provider error.
+    Failure(&'a ProviderError),
+    /// The attempt was abandoned after its deadline; this says nothing about
+    /// whether the model exists, so the liveness cache is left unchanged.
+    Timeout,
+}
+
 /// One upstream's cached observation.
 #[derive(Debug, Clone)]
 pub struct LivenessRecord {
@@ -1052,10 +1067,15 @@ pub struct LivenessRecord {
 
 /// Process-wide liveness cache. Cheap to read on the plan path: a lock and a
 /// map lookup, never a network call.
-static LIVENESS: OnceLock<Mutex<Vec<LivenessRecord>>> = OnceLock::new();
+///
+/// There is one store for the whole process. Production providers point at it
+/// through [`shared_liveness_store`]; the free reader functions
+/// ([`liveness_of`], [`liveness_records`], [`clear_liveness`]) use the same
+/// handle so the TUI and the startup log see what dispatch observed.
+static SHARED_LIVENESS: OnceLock<Arc<Mutex<Vec<LivenessRecord>>>> = OnceLock::new();
 
-fn liveness_store() -> &'static Mutex<Vec<LivenessRecord>> {
-    LIVENESS.get_or_init(|| Mutex::new(Vec::new()))
+fn liveness_store() -> Arc<Mutex<Vec<LivenessRecord>>> {
+    shared_liveness_store()
 }
 
 fn now_unix() -> u64 {
@@ -1079,10 +1099,16 @@ fn is_model_quarantine(state: Liveness) -> bool {
     matches!(state, Liveness::Quarantined { .. })
 }
 
-/// Record a probe result. Terminal states (`Gone`, `Unauthorized`) are sticky
-/// for [`TERMINAL_TTL_SECS`]; anything else is replaced immediately.
-pub fn record_liveness(upstream_id: &str, model: &str, state: Liveness) {
-    let mut store = match liveness_store().lock() {
+/// Record a probe result in a liveness store. Terminal states (`Gone`,
+/// `Unauthorized`) are sticky for [`TERMINAL_TTL_SECS`]; anything else is
+/// replaced immediately.
+pub(crate) fn record_liveness_in(
+    store: &Mutex<Vec<LivenessRecord>>,
+    upstream_id: &str,
+    model: &str,
+    state: Liveness,
+) {
+    let mut store = match store.lock() {
         Ok(store) => store,
         // A poisoned lock must not take down routing.
         Err(poisoned) => poisoned.into_inner(),
@@ -1111,11 +1137,16 @@ pub fn record_liveness(upstream_id: &str, model: &str, state: Liveness) {
     });
 }
 
-/// The cached upstream-level state for an upstream, or [`Liveness::Unknown`]
-/// when unprobed. Model quarantine records are skipped here; consult
-/// [`model_quarantine_remaining_secs`] for those.
-pub fn liveness_of(upstream_id: &str) -> Liveness {
-    let store = match liveness_store().lock() {
+/// Record a probe result in the process-wide liveness store.
+pub fn record_liveness(upstream_id: &str, model: &str, state: Liveness) {
+    record_liveness_in(&liveness_store(), upstream_id, model, state);
+}
+
+/// The cached upstream-level state for an upstream in a liveness store, or
+/// [`Liveness::Unknown`] when unprobed. Model quarantine records are skipped
+/// here; consult [`model_quarantine_remaining_secs_in`] for those.
+pub(crate) fn liveness_of_in(store: &Mutex<Vec<LivenessRecord>>, upstream_id: &str) -> Liveness {
+    let store = match store.lock() {
         Ok(store) => store,
         Err(poisoned) => poisoned.into_inner(),
     };
@@ -1124,6 +1155,83 @@ pub fn liveness_of(upstream_id: &str) -> Liveness {
         .find(|r| r.upstream_id == upstream_id && !is_model_quarantine(r.state))
         .map(|r| r.state)
         .unwrap_or(Liveness::Unknown)
+}
+
+/// The cached upstream-level state for an upstream, or [`Liveness::Unknown`]
+/// when unprobed. Model quarantine records are skipped here; consult
+/// [`model_quarantine_remaining_secs`] for those.
+pub fn liveness_of(upstream_id: &str) -> Liveness {
+    liveness_of_in(&liveness_store(), upstream_id)
+}
+
+/// Feed one dispatch outcome into a liveness store.
+///
+/// A success clears a model's quarantine and failure streak and records it as
+/// dispatchable. A timeout changes nothing. A failure records only decisive
+/// verdicts: retired model, rejected credentials, per-model rate limit, or a
+/// terminal out-of-credits response. A model/request rejection counts toward
+/// the quarantine streak for that exact `(upstream, model)` row.
+pub(crate) fn observe_attempt_liveness_in(
+    records: &Mutex<Vec<LivenessRecord>>,
+    failure_streaks: &Mutex<HashMap<(String, String), u32>>,
+    upstream_id: &str,
+    model: &str,
+    outcome: AttemptOutcome<'_>,
+) {
+    let err = match outcome {
+        AttemptOutcome::Success => {
+            let streak_key = (upstream_id.to_string(), model.to_string());
+            failure_streaks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&streak_key);
+            clear_model_quarantine_in(records, upstream_id, model);
+            record_liveness_in(records, upstream_id, model, Liveness::Dispatchable);
+            return;
+        }
+        AttemptOutcome::Timeout => return,
+        AttemptOutcome::Failure(err) => err,
+    };
+    let state = match err.recovery_class() {
+        RecoveryClass::ModelUnavailable => Liveness::Gone,
+        RecoveryClass::InvalidCredential => Liveness::Unauthorized,
+        RecoveryClass::RateLimited => Liveness::RateLimited {
+            retry_after_secs: err.retry_after_secs(),
+        },
+        // A model/request rejection is not upstream-wide evidence: one
+        // bad model row must not drop the whole upstream. Repeated
+        // rejections (two in a row) quarantine just that model for a TTL.
+        RecoveryClass::MalformedRequest | RecoveryClass::UnsupportedCapability => {
+            let streak_key = (upstream_id.to_string(), model.to_string());
+            let failures = {
+                let mut streaks = failure_streaks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let count = streaks.entry(streak_key).or_insert(0);
+                *count = count.saturating_add(1);
+                *count
+            };
+            if failures >= 2 {
+                record_model_quarantine_in(records, upstream_id, model);
+            }
+            return;
+        }
+        // Out of credits. This is only evidence that the whole upstream
+        // is finished when the provider's profile says so: cerebras'
+        // $5 trial never refills, while a Cline 402 just means a paid
+        // model id was requested and its free models still work.
+        RecoveryClass::QuotaExhausted
+            if cooldown_profiles()
+                .profile_for(upstream_id)
+                .no_credits_is_terminal =>
+        {
+            Liveness::Unauthorized
+        }
+        // Quota, 5xx, context overflow, and everything else are not
+        // evidence about whether the model exists.
+        _ => return,
+    };
+    record_liveness_in(records, upstream_id, model, state);
 }
 
 /// Record a temporary `(upstream_id, model)` quarantine in a liveness store.
@@ -1203,36 +1311,41 @@ pub(crate) fn clear_model_quarantine_in(
 
 /// Record a broken-model quarantine in the process-wide liveness store.
 pub fn record_model_quarantine(upstream_id: &str, model: &str) {
-    record_model_quarantine_in(liveness_store(), upstream_id, model);
+    record_model_quarantine_in(&liveness_store(), upstream_id, model);
 }
 
 /// Remaining quarantine time in seconds in the process-wide liveness store.
 pub fn model_quarantine_remaining_secs(upstream_id: &str, model: &str) -> Option<u64> {
-    model_quarantine_remaining_secs_in(liveness_store(), upstream_id, model)
+    model_quarantine_remaining_secs_in(&liveness_store(), upstream_id, model)
 }
 
-/// Every cached record, for the TUI.
-pub fn liveness_records() -> Vec<LivenessRecord> {
-    match liveness_store().lock() {
+/// Every cached record in a liveness store, for the TUI and startup log.
+pub(crate) fn liveness_records_in(store: &Mutex<Vec<LivenessRecord>>) -> Vec<LivenessRecord> {
+    match store.lock() {
         Ok(store) => store.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
 
-/// The process-wide liveness store, shared by the production chain and read by
-/// the TUI. Tests use their own provider-scoped store instead.
-static SHARED_LIVENESS: OnceLock<Arc<Mutex<Vec<LivenessRecord>>>> = OnceLock::new();
+/// Every cached record, for the TUI.
+pub fn liveness_records() -> Vec<LivenessRecord> {
+    liveness_records_in(&liveness_store())
+}
 
-/// Handle to the process-wide liveness store.
+/// Handle to the process-wide liveness store, shared by the production chain,
+/// the free reader functions, and the dispatch paths. Tests use their own
+/// provider-scoped store instead.
 pub fn shared_liveness_store() -> Arc<Mutex<Vec<LivenessRecord>>> {
     Arc::clone(SHARED_LIVENESS.get_or_init(|| Arc::new(Mutex::new(Vec::new()))))
 }
 
 /// Drop all cached observations. Exposed for `clawde --refresh`.
 pub fn clear_liveness() {
-    if let Ok(mut store) = liveness_store().lock() {
-        store.clear();
-    }
+    let store = liveness_store();
+    match store.lock() {
+        Ok(mut store) => store.clear(),
+        Err(poisoned) => poisoned.into_inner().clear(),
+    };
 }
 
 /// Routing configuration for a [`FreeProvider`].
@@ -4188,7 +4301,8 @@ fn calculate_exponential_backoff(base_secs: u64, failure_count: u32, max_secs: u
 #[cfg(test)]
 mod cooldown_profile_audit {
     use super::{
-        clear_liveness, liveness_of, record_liveness, Liveness, ProviderProfiles, FREE_CATALOG,
+        clear_liveness, liveness_of, record_liveness, shared_liveness_store, Liveness,
+        ProviderProfiles, FREE_CATALOG,
     };
 
     /// The only `limit_scope` value that enables model-scoped cooldowns.
@@ -4326,6 +4440,23 @@ mod cooldown_profile_audit {
         );
         clear_liveness();
         assert_eq!(liveness_of("groq"), Liveness::Unknown);
+    }
+
+    #[test]
+    fn free_readers_and_shared_store_are_one_store() {
+        clear_liveness();
+        let shared = shared_liveness_store();
+        record_liveness("groq", "shared-model", Liveness::Gone);
+        assert_eq!(
+            liveness_of("groq"),
+            Liveness::Gone,
+            "the production shared handle must feed the TUI reader"
+        );
+        clear_liveness();
+        assert!(
+            shared.lock().unwrap().is_empty(),
+            "clear_liveness must clear the store dispatch writes to"
+        );
     }
 
     #[test]
