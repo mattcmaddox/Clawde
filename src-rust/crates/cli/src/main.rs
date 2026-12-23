@@ -229,6 +229,7 @@ mod outcome_notification_tests {
     version = display_version(),
     about = "Clawde - AI-powered coding assistant",
     long_about = None,
+    after_help = "Vault commands:\n  clawde vault status              Show vault paths and published encoding\n  clawde vault init [--encrypt]    Sync auth.json/vault.json and publish\n  clawde vault publish [--encrypt] Alias for init"
 )]
 struct Cli {
     /// Initial prompt to send (enables headless/print mode)

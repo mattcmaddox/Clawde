@@ -756,8 +756,10 @@ pub fn save_published_encrypted(
     password: &str,
     path: &Path,
 ) -> Result<(), VaultError> {
-    let envelope = Vault::create(password, payload.clone())?.to_envelope()?;
-    let json = serde_json::to_vec_pretty(&envelope)
+    // `Vault::create` already derives the key and encrypts once. Serialize its
+    // envelope directly; calling `to_envelope` here would run Argon2id twice.
+    let vault = Vault::create(password, payload.clone())?;
+    let json = serde_json::to_vec_pretty(&vault.envelope)
         .map_err(|e| VaultError::Payload(format!("failed to serialize vault envelope: {e}")))?;
     write_vault_file_atomic(path, &json, 0o644)
 }
