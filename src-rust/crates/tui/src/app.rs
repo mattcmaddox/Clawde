@@ -10694,6 +10694,9 @@ impl App {
                     self.spinner_verb = None;
                     self.streaming_text.clear();
                     self.streaming_thinking.clear();
+                    self.paused_text_buffer.clear();
+                    self.paused_thinking_buffer.clear();
+                    self.stream_paused = false;
                     self.assistant_output_received = false;
                     self.tool_use_blocks.clear();
                     self.status_message = Some("Cancelled.".to_string());

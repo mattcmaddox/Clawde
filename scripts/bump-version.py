@@ -7,7 +7,7 @@ Usage:
 
 Touches:
   - src-rust/Cargo.toml                 workspace.package.version
-  - src-rust/Cargo.lock                 12 clawde* workspace package entries
+  - src-rust/Cargo.lock                 every clawde* workspace package entry
   - npm/package.json                    version field
   - README.md                           shields.io badge (text + alt) + Beta callout
   - docs/index.md                       **Version:** line
@@ -21,10 +21,9 @@ changed and the script needs updating, not silently producing a half-stamped
 release.
 
 SURFACE_PATHS is the single source of truth for *which* files this script
-stamps. Callers that must stage exactly those files (scripts/build.sh,
-.github/workflows/release.yml) read it through `--list-paths` rather than
-repeating the list by hand, so adding a surface here is the only edit a new
-stamped file needs.
+stamps. Callers that must stage exactly those files (scripts/build.sh) read
+it through `--list-paths` rather than repeating the list by hand, so adding a
+surface here is the only edit a new stamped file needs.
 """
 from __future__ import annotations
 

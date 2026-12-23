@@ -3,6 +3,7 @@
 
 const https = require('https');
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -63,12 +64,49 @@ function download(url, dest) {
   });
 }
 
+function sha256File(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+async function verifyChecksum(archivePath, archiveName, pidPrefix) {
+  const sumsPath = path.join(os.tmpdir(), `${pidPrefix}.SHA256SUMS`);
+  const sumsUrl = `${BASE_URL}/SHA256SUMS`;
+  await download(sumsUrl, sumsPath);
+  let lines;
+  try {
+    lines = fs.readFileSync(sumsPath, 'utf8').split(/\r?\n/);
+  } finally {
+    try { fs.unlinkSync(sumsPath); } catch (_) {}
+  }
+
+  let expected = null;
+  for (const line of lines) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length >= 2 && parts[1] === archiveName) {
+      expected = parts[0];
+      break;
+    }
+  }
+  if (!expected) {
+    throw new Error(`SHA256SUMS has no checksum for ${archiveName}`);
+  }
+
+  const actual = sha256File(archivePath);
+  if (actual !== expected) {
+    throw new Error(
+      `checksum mismatch for ${archiveName}: expected ${expected}, got ${actual}`
+    );
+  }
+  console.log('clawde: checksum verified.');
+}
+
 async function main() {
   const { artifact } = getPlatform();
   const archive = '.tar.gz';
   const archiveName = `${artifact}${archive}`;
   const url = `${BASE_URL}/${archiveName}`;
-  const tmpPath = path.join(os.tmpdir(), `clawde-install-${process.pid}${archive}`);
+  const tmpPrefix = `clawde-install-${process.pid}`;
+  const tmpPath = path.join(os.tmpdir(), `${tmpPrefix}${archive}`);
   const binaryDest = path.join(NATIVE_DIR, 'clawde');
 
   if (fs.existsSync(binaryDest)) {
@@ -81,6 +119,13 @@ async function main() {
   console.log(`clawde: downloading v${VERSION} for ${process.platform}/${process.arch}`);
   console.log(`         ${url}`);
   await download(url, tmpPath);
+
+  try {
+    await verifyChecksum(tmpPath, archiveName, tmpPrefix);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch (_) {}
+    throw err;
+  }
 
   console.log('clawde: extracting...');
   execFileSync('tar', ['-xzf', tmpPath, '-C', NATIVE_DIR]);

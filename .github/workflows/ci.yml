@@ -24,7 +24,6 @@ on:
       - 'scripts/build.sh'
       - 'scripts/docker/**'
       - '.github/workflows/ci.yml'
-      - '.github/workflows/release.yml'
   pull_request:
     branches: [main]
     paths:
@@ -48,7 +47,6 @@ on:
       - 'scripts/build.sh'
       - 'scripts/docker/**'
       - '.github/workflows/ci.yml'
-      - '.github/workflows/release.yml'
 
 concurrency:
   group: ci-${{ github.ref }}

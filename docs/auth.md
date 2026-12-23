@@ -636,7 +636,6 @@ providers. Each provider looks for credentials in this order:
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `togetherai` | `TOGETHER_API_KEY` |
 | `perplexity` | `PERPLEXITY_API_KEY` |
-| `cohere` | `COHERE_API_KEY` |
 | `deepinfra` | `DEEPINFRA_API_KEY` |
 | `venice` | `VENICE_API_KEY` |
 | `github-copilot` | `GITHUB_TOKEN` |

@@ -35,7 +35,7 @@ errors with a "build from source" hint.
 
 ## Links
 
-- [Homepage](https://mattcmaddox.github.io/Clawde)
+- [Homepage](https://github.com/mattcmaddox/Clawde#readme)
 - [GitHub](https://github.com/mattcmaddox/Clawde)
-- [Documentation](https://mattcmaddox.github.io/Clawde/docs)
+- [Documentation](https://github.com/mattcmaddox/Clawde/tree/main/docs)
 - [Issues](https://github.com/mattcmaddox/Clawde/issues)

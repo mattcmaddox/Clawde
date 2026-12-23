@@ -2,7 +2,8 @@
 
 Clawde is a Rust reimplementation of the Claude Code CLI. The fastest way
 to install it is via the one-liner installers below. They drop the binary
-into `~/.clawde/bin` and add that directory to your `PATH` automatically.
+into `~/.local/bin` (or `$XDG_BIN_HOME` when set) and add that directory
+to your `PATH` automatically.
 
 ---
 
@@ -30,7 +31,7 @@ The installer:
 
 1. Detects your architecture.
 2. Downloads the matching archive from the latest GitHub release.
-3. Extracts `clawde` into `~/.clawde/bin/`.
+3. Extracts `clawde` into `~/.local/bin/` (or `$XDG_BIN_HOME` when set).
 4. Appends that directory to your shell config (`.bashrc`, `.zshrc`,
    `.config/fish/config.fish`).
 
@@ -108,8 +109,8 @@ If you'd rather not run an install script, grab archives directly from
 | `clawde-linux-x86_64.tar.gz` | Linux x86_64 |
 | `clawde-linux-aarch64.tar.gz` | Linux ARM64 |
 
-Every archive contains a single binary named `clawde`.
-Extract it and put it somewhere on your `PATH`. For example on Linux:
+Every archive contains the `clawde` binary plus `LICENSE.md` and `NOTICE`.
+Extract `clawde` and put it somewhere on your `PATH`. For example on Linux:
 
 ```bash
 curl -L https://github.com/mattcmaddox/Clawde/releases/latest/download/clawde-linux-x86_64.tar.gz \
@@ -153,28 +154,19 @@ which clawde
 
 ## Building from Source
 
-Building from source requires the Rust toolchain (stable channel, 1.75 or
-later). Install Rust via [rustup](https://rustup.rs/):
+Building from source requires the Rust toolchain (1.100 or later). Install
+Rust via [rustup](https://rustup.rs/):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 ```
 
-### Option A: Install via Cargo
-
-```bash
-cargo install clawde --force
-```
-
-This downloads, compiles, and installs the binary to `~/.cargo/bin/clawde`.
-That directory is added to `PATH` automatically by `rustup`.
-
-### Option B: Clone and Build
+### Clone and Build
 
 ```bash
 git clone https://github.com/mattcmaddox/Clawde.git
-cd clawde/src-rust
+cd Clawde/src-rust
 
 # Debug build (fast to compile, larger binary, extra runtime checks)
 cargo build --package clawde-cli
@@ -193,18 +185,19 @@ Copy it to a directory on your `PATH` as described above.
 
 ### Linux system dependencies
 
-On Linux, the build requires ALSA development headers (for the optional voice
-feature) and OpenSSL:
+On Linux, the build requires ALSA headers (for the optional voice feature),
+a C/C++ toolchain, CMake, Ninja, Go, and libclang (BoringSSL builds from
+source). On Debian / Ubuntu the release build installs:
 
 ```bash
 # Debian / Ubuntu
-sudo apt-get install -y libasound2-dev libssl-dev pkg-config
+sudo apt-get install -y libasound2-dev pkg-config cmake golang-go ninja-build libclang-dev
 
 # Fedora / RHEL
-sudo dnf install -y alsa-lib-devel openssl-devel
+sudo dnf install -y alsa-lib-devel pkgconf-pkg-config cmake golang ninja-build clang-devel
 
 # Arch
-sudo pacman -S alsa-lib openssl
+sudo pacman -S alsa-lib pkgconf cmake go ninja clang
 ```
 
 ### Optional cargo features
@@ -239,15 +232,12 @@ when a declared feature gates no code.
 ### Cross-compiling for Linux aarch64
 
 Use `scripts/build.sh`, the single source of truth for building and
-releasing clawde (see `docs/build-release-refactor-spec.md`). It builds
-ARM64 Linux via [cross](https://github.com/cross-rs/cross) under Docker,
-which manages the sysroot, OpenSSL, and ALSA headers automatically:
+releasing clawde (see `docs/build-release-refactor-spec.md`). Both Linux
+legs build inside the pinned Docker image `rust:1.100.0-bookworm`, which
+carries the cross toolchain and installs the required packages itself:
 
 ```bash
-# one-time cross install
-cargo install cross --git https://github.com/cross-rs/cross
-
-# build the ARM64 Linux leg
+# build the ARM64 Linux leg (Docker must be running)
 scripts/build.sh build-one linux-aarch64
 
 # build every leg this machine can, or package + publish a release
@@ -278,8 +268,12 @@ Richer completion scripts may be added in a future release.
 ## Upgrading a source install
 
 ```bash
-cargo install clawde --force
+git pull
+cd src-rust
+cargo build --release --package clawde-cli
 ```
+
+Then copy `target/release/clawde` to a directory on your `PATH`.
 
 For binary installs (the recommended path), use `clawde upgrade` — see
 the [Upgrading](#upgrading) section above.
@@ -288,10 +282,11 @@ the [Upgrading](#upgrading) section above.
 
 ## Uninstalling
 
-If you used the install script, remove the install directory:
+If you used the install script, remove the binary it installed (default
+`~/.local/bin`, or your `--install-dir`):
 
 ```bash
-rm -rf ~/.clawde/bin
+rm ~/.local/bin/clawde
 ```
 
 For manual installs:

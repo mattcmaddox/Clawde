@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "tmp/clawde_ollama_probe",
     "crates/core",
     "crates/api",
     "crates/tools",
@@ -11,7 +10,6 @@ members = [
     "crates/mcp",
     "crates/bridge",
     "crates/cli",
-    "crates/buddy",
     "crates/plugins",
     "crates/acp",
     "crates/gateway",
@@ -22,7 +20,7 @@ members = [
 version = "0.4.0"
 edition = "2021"
 authors = ["Clawde"]
-license = "GPL-3.0"
+license = "GPL-3.0-only"
 
 # Workspace lint policy. Every member opts in with `[lints] workspace = true`,
 # so a plain `cargo clippy` locally reports exactly what CI's `-D warnings`

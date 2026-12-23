@@ -7,7 +7,7 @@
     "type": "git",
     "url": "git+https://github.com/mattcmaddox/Clawde.git"
   },
-  "homepage": "https://mattcmaddox.github.io/Clawde",
+  "homepage": "https://github.com/mattcmaddox/Clawde#readme",
   "bugs": {
     "url": "https://github.com/mattcmaddox/Clawde/issues"
   },
@@ -37,7 +37,9 @@
   "files": [
     "bin/",
     "install.js",
-    "README.md"
+    "README.md",
+    "LICENSE.md",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=16"

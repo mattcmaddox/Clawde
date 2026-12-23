@@ -74,7 +74,7 @@ Legend:
 
 ### 5. Already-wired / non-issues
 
-- Followup remediation (`TODO-followups-audit.md`) — closed (commit `272f2f6`).
+- Followup remediation (`docs/audits/followups-feature-audit.md`) — closed (commit `272f2f6`).
 - TUI tab-status OSC 21337 (`stash@{0}`) — **already on main**; stash is stale, safe to drop.
 - `session_branching`, `token_budget` (TUI uses its own `u32`, not the `core` type), `auto_dream`,
   `ShadowSnapshot` (used by `/undo /revert /checkpoints`) — all live.

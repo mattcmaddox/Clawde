@@ -3,7 +3,7 @@
 Clawde supports a wide range of LLM providers through a unified provider abstraction. Every provider implements the same `LlmProvider` trait, so switching between them requires only a configuration change.
 
 > Running a model on your own machine (llama.cpp, LM Studio, Ollama, vLLM)? See
-> the dedicated [Local Models](local-models) guide for recommended server flags,
+> the dedicated [Local Models](local-models.md) guide for recommended server flags,
 > tool-calling setup, model guidance, and cache accounting.
 
 ---
@@ -281,7 +281,7 @@ override uses it verbatim; tasks without one keep their built-in defaults:
         "routing": {
           "strategy": "task_based",
           "task_preferences": {
-            "code_generation": ["groq", "cerebras"],
+            "code_generation": ["groq", "nvidia"],
             "verification": ["groq", "cloudflare"]
           }
         }
@@ -606,29 +606,6 @@ Uses the GitHub Copilot Chat Completions API (`https://api.githubcopilot.com/cha
   "providers": {
     "github-copilot": {
       "api_key": "ghu_..."
-    }
-  }
-}
-```
-
----
-
-### Cohere
-
-Native Cohere API adapter.
-
-**Authentication:** `COHERE_API_KEY` environment variable.
-
-**Default model:** `command-r-plus`
-
-**Configuration:**
-
-```json
-{
-  "provider": "cohere",
-  "providers": {
-    "cohere": {
-      "api_key": "..."
     }
   }
 }
@@ -989,7 +966,7 @@ Start llama.cpp with the `--server` flag before use.
 
 For recommended `llama-server` flags (tool calling, context sizing, prompt
 caching), model guidance, and cache-accounting details, see the
-[Local Models](local-models) guide.
+[Local Models](local-models.md) guide.
 
 ---
 
@@ -1073,7 +1050,7 @@ OpenAI-compatible API with extended reasoning output via a `reasoning_content` f
 
 ### OpenRouter
 
-Unified API gateway to many models. Sends `HTTP-Referer: https://mattcmaddox.github.io/Clawde/` and `X-Title: Clawde` headers automatically.
+Unified API gateway to many models. Sends `HTTP-Referer: https://github.com/mattcmaddox/Clawde` and `X-Title: Clawde` headers automatically.
 
 **Authentication:** `OPENROUTER_API_KEY` environment variable.
 

@@ -359,7 +359,11 @@ package() {
         mkdir -p "$stage"
         cp "$bin" "$stage/$BIN_NAME"
         chmod +x "$stage/$BIN_NAME"
-        tar -czf "$out" -C "$stage" "$BIN_NAME"
+        # GPL-3.0 requires the license text to travel with the binary; NOTICE
+        # carries the MIT attributions for adapted code.
+        cp "$REPO_ROOT/LICENSE.md" "$stage/LICENSE.md"
+        cp "$REPO_ROOT/NOTICE" "$stage/NOTICE"
+        tar -czf "$out" -C "$stage" "$BIN_NAME" LICENSE.md NOTICE
         rm -rf "$stage"
         echo ":: Packaged $(archive_name "$id")"
         found=$((found + 1))
@@ -463,7 +467,9 @@ release() {
             echo ":: dry-run: would build all legs this machine can"
         else
             echo ":: Building all legs this machine can ..."
-            build_all || true   # manual legs are skipped, not fatal
+            # A failed leg must abort the release: package() would otherwise
+            # reuse a stale binary left in target/ and ship the wrong code.
+            build_all || die "one or more build legs failed — refusing to package stale binaries"
         fi
     fi
 

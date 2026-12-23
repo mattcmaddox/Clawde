@@ -607,7 +607,6 @@ via the `provider` key in settings or the `--provider` CLI flag.
 | `openrouter` | `anthropic/claude-sonnet-4` |
 | `togetherai` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
 | `perplexity` | `sonar-pro` |
-| `cohere` | `command-r-plus` |
 | `deepinfra` | `meta-llama/Llama-3.3-70B-Instruct` |
 | `github-copilot` | `gpt-4o` |
 | `ollama` | `llama3.2` |
@@ -671,7 +670,6 @@ and `api_base` override the corresponding environment variables.
 | `XAI_API_KEY` | API key for the `xai` provider. |
 | `OPENROUTER_API_KEY` | API key for the `openrouter` provider. |
 | `DEEPSEEK_API_KEY` | API key for the `deepseek` provider. |
-| `COHERE_API_KEY` | API key for the `cohere` provider. |
 | `DEEPINFRA_API_KEY` | API key for the `deepinfra` provider. |
 | `VENICE_API_KEY` | API key for the `venice` provider. |
 | `GITHUB_TOKEN` | Token for the `github-copilot` provider. |

@@ -191,6 +191,10 @@ mod tests {
 
     #[tokio::test]
     async fn large_result_writes_artifact_and_returns_bounded_structured_output() {
+        // Other tests in this crate temporarily set CLAWDE_HOME under this
+        // lock; hold it so state_dir() cannot change between the artifact
+        // write and the path assertion.
+        let _env = crate::tests::ENV_LOCK.lock().await;
         let content = "x".repeat(MAX_INLINE_TOOL_RESULT_CHARS + 5_000);
         let rendered = render_tool_result_for_model(
             "Bash",

@@ -5475,6 +5475,16 @@ async fn run_interactive(
             break 'main;
         }
 
+        // The second Esc sets `stream_cancel_requested` inside the key handler
+        // below. Cancel the query here on the next frame instead of waiting
+        // for another key event — otherwise the run keeps going (and the UI
+        // sits on "Cancelling…") until the user presses another key.
+        if app.stream_cancel_requested {
+            if let Some(ref ct) = cancel {
+                ct.cancel();
+            }
+        }
+
         app.frame_count = app.frame_count.wrapping_add(1);
         app.tick_rustail_pose();
         app.rustail_editor.tick_blink();
@@ -8942,6 +8952,9 @@ async fn run_interactive(
                     clawde_api::effective_model_for_config(&cmd_ctx.config, &model_registry);
                 session.working_dir = Some(tool_ctx.working_dir.display().to_string());
                 app.is_streaming = false;
+                app.stream_paused = false;
+                app.paused_text_buffer.clear();
+                app.paused_thinking_buffer.clear();
                 app.status_message = None;
                 // The query task has fully unwound — re-enable normal event
                 // handling after a second-Esc cancel.

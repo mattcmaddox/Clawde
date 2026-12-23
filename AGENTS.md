@@ -474,7 +474,7 @@ When posting issue/PR comments:
 - If a comment is malformed, delete it immediately, then post one corrected comment.
 - Keep comments concise, technical, and in the user's tone.
 
-When creating issues, add labels that map to the relevant crate(s) — `crate:<name>` for any of `acp api bridge buddy cli commands core gateway katban mcp plugins query tools tui`. Only `crate:core`, `crate:tui`, and `crate:tools` exist on GitHub today; create a missing one with `gh label create crate:<name> --color <hex> --description "..."` (match the existing ones) rather than skipping the label. If an issue spans multiple crates, add all relevant labels.
+When creating issues, add labels that map to the relevant crate(s) — `crate:<name>` for any of `acp api bridge cli commands core gateway katban mcp plugins query tools tui`. Only `crate:core`, `crate:tui`, and `crate:tools` exist on GitHub today; create a missing one with `gh label create crate:<name> --color <hex> --description "..."` (match the existing ones) rather than skipping the label. If an issue spans multiple crates, add all relevant labels.
 
 When closing issues via commit, include `fixes #<number>` or `closes #<number>` in the commit message — GitHub closes the issue automatically on merge to main.
 

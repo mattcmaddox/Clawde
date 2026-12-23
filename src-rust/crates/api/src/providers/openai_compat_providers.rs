@@ -298,7 +298,7 @@ pub fn openrouter() -> OpenAiCompatProvider {
         "https://openrouter.ai/api/v1",
     )
     .with_api_key(key)
-    .with_header("HTTP-Referer", "https://mattcmaddox.github.io/Clawde/")
+    .with_header("HTTP-Referer", "https://github.com/mattcmaddox/Clawde")
     .with_header("X-Title", "Clawde")
     .with_quirks(ProviderQuirks {
         include_usage_in_stream: true,

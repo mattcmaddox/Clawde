@@ -8,8 +8,8 @@ the same box. See `docs/build-release-refactor-spec.md` for the overall design.
 
 | Leg (`build-one <id>`) | Build machine | Prerequisites | Produces |
 |---|---|---|---|
-| `linux-x86_64` | Linux x86_64 (the release box) | Rust, `libasound2-dev`, `pkg-config` | `target/x86_64-unknown-linux-gnu/release/clawde` |
-| `linux-aarch64` | Linux (the release box) | Rust, `cross`, Docker | `target/aarch64-unknown-linux-gnu/release/clawde` |
+| `linux-x86_64` | Linux x86_64 (the release box) | Docker | `target/x86_64-unknown-linux-gnu/release/clawde` |
+| `linux-aarch64` | Linux x86_64 (the release box) | Docker | `target/aarch64-unknown-linux-gnu/release/clawde` |
 
 Windows and macOS are not built or published at all (see
 `docs/decisions/drop-windows-support.md`); the flow builds Linux only.
@@ -29,8 +29,7 @@ Windows and macOS are not built or published at all (see
 ### Linux release box (already set up)
 
 ```bash
-cargo install cross --git https://github.com/cross-rs/cross   # one-time
-sudo apt-get install -y libasound2-dev pkg-config             # one-time
+# Docker must be running; both legs build inside rust:1.100.0-bookworm.
 scripts/build.sh build-all      # linux-x86_64 + linux-aarch64
 ```
 
@@ -50,8 +49,7 @@ scripts/release-keygen.sh          # writes .local/release-signing-key.pem (0600
 Add the printed public key hex to `RELEASE_SIGNING_PUBLIC_KEYS`. `build.sh`
 uses `CLAWDE_RELEASE_SIGNING_KEY_FILE` if set, otherwise
 `.local/release-signing-key.pem`. Back up the private key securely; never
-commit it. For the manual GitHub release workflow, store the full PEM contents
-as the repository secret `CLAWDE_RELEASE_SIGNING_KEY`.
+commit it.
 
 To rotate a key, first ship a release whose binary trusts both the old and
 new public keys (signed with the old private key). Then switch the signing

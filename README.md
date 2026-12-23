@@ -16,7 +16,7 @@
 
 ---
 
-Clawde is an **open-source, multi-provider terminal coding agent** built from the ground up in Rust. It started as a clean-room reimplementation of Claude Code's behavior (from [spec](https://github.com/mattcmaddox/Clawde/tree/main/spec)) and has since evolved into an amazing TUI pair programmer with multi-provider support, a rich UI, plugin system, a companion named Rustail, chat forking, memory consolidation, and much more.
+Clawde is an **open-source, multi-provider terminal coding agent** built from the ground up in Rust. It started as a clean-room reimplementation of Claude Code's behavior from a behavioral specification and has since evolved into an amazing TUI pair programmer with multi-provider support, a rich UI, plugin system, a companion named Rustail, chat forking, memory consolidation, and much more.
 
 It's fast, it's memory-efficient, it's yours to run however you want, and there's no tracking or telemetry.
 
@@ -61,7 +61,7 @@ Clawde's Free Mode now routes each request across your configured free upstreams
 curl -fsSL https://github.com/mattcmaddox/Clawde/releases/latest/download/install.sh | bash
 ```
 
-This drops `clawde` into `~/.clawde/bin` and adds it to your `PATH` automatically. Open a new terminal and run `clawde`.
+This drops `clawde` into `~/.local/bin` (or `$XDG_BIN_HOME` when set) and adds it to your `PATH` automatically. Open a new terminal and run `clawde`.
 
 ## Via npm / bun
 
@@ -113,13 +113,13 @@ If you'd rather grab the binary yourself, the latest archives are on [**GitHub R
 | **Linux** x86_64 | `clawde-linux-x86_64.tar.gz` |
 | **Linux** aarch64 | `clawde-linux-aarch64.tar.gz` |
 
-Each archive contains a single `clawde` binary. Extract it and put it on your `PATH`.
+Each archive contains the `clawde` binary, `LICENSE.md`, and `NOTICE`. Extract it and put `clawde` on your `PATH`.
 
 ## Build from source
 
 ```bash
 git clone https://github.com/mattcmaddox/Clawde.git
-cd clawde/src-rust
+cd Clawde/src-rust
 cargo build --release --package clawde-cli
 
 # Binary is at target/release/clawde
@@ -212,7 +212,7 @@ After merge, Zed and other ACP-aware editors will pick up Clawde on their next r
 
 ## Documentation
 
-For more info on how to configure Clawde, [head over to our docs](https://mattcmaddox.github.io/Clawde/docs).
+For more info on how to configure Clawde, [read the documentation](docs/index.md).
 
 >**PS:** The original breakdown of the findings from Claude Code's source that started this project is on [the upstream project's writeup](https://kuber.studio/blog/AI/Claude-Code's-Entire-Source-Code-Got-Leaked-via-a-Sourcemap-in-npm,-Let's-Talk-About-it) - the full technical breakdown of what was found, how the leak happened, and what it revealed.
 

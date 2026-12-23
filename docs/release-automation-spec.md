@@ -4,7 +4,7 @@ Status: **Abandoned** — kept as the design record for the auto-release idea.
 
 > **Historical — do not follow this document.** The zero-command pipeline it
 > describes was tried and then turned off:
-> - **Auto-release on push was disabled 2026-08-30** (`.github/workflows/release.yml`).
+> - **Auto-release on push was disabled 2026-08-30 and the workflow was deleted 2026-12-23** (formerly `.github/workflows/release.yml`).
 >   It force-bumped the patch version on every merge and clobbered deliberate
 >   re-anchors. Releases are now deliberate only: `scripts/build.sh release
 >   --version vX.Y.Z` (see `docs/build-release-refactor-spec.md`).

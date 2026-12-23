@@ -625,11 +625,11 @@ pub fn is_system_scoped_source(id: &str) -> bool {
 
 /// Filter a list of imported sessions to those relevant to `cwd`.
 ///
-/// - Sessions whose `working_dir` matches `cwd` or its ancestor/descendant are
-///   included (this covers Cline sessions that record a `workspacePath`).
-/// - **Freebuff** snapshots are system-wide context, so they are always
-///   included (a developer running in a project still benefits from the most
-///   recent host/network recon).
+/// - Sessions whose `working_dir` belongs to the same project as `cwd` are
+///   included: same git repository root, or the same directory outside a
+///   repository. A launch from a subdirectory still matches its project's
+///   history, but a launch from `$HOME` no longer matches every project under
+///   it (that pulled all their histories into one prompt).
 /// - Sessions with **no** `working_dir` (e.g. Opencode, whose `history.json`
 ///   does not record a cwd) are **excluded**. They cannot be attributed to a
 ///   project, and including them would prepend every Opencode session from
@@ -659,12 +659,15 @@ pub fn session_relevant_to_cwd(session: &ImportedSession, cwd_canonical: &Path) 
     let Some(wd) = session.working_dir.as_ref() else {
         return false;
     };
-    std::fs::canonicalize(wd)
-        .ok()
-        .map(|wd| {
-            wd == cwd_canonical || cwd_canonical.starts_with(&wd) || wd.starts_with(cwd_canonical)
-        })
-        .unwrap_or(false)
+    let Ok(wd_canonical) = std::fs::canonicalize(wd) else {
+        return false;
+    };
+    // Compare project roots, not raw paths: a parent directory such as $HOME
+    // or /tmp must never pull in sessions from every nested project, while a
+    // subdirectory inside one git repository still matches that repository.
+    let wd_project = crate::git_utils::project_root(&wd_canonical);
+    let cwd_project = crate::git_utils::project_root(cwd_canonical);
+    wd_project == cwd_project
 }
 
 // ---------------------------------------------------------------------------
@@ -987,6 +990,51 @@ mod tests {
         // The cwd-matching cline session + the cwd-matching freebuff chat.
         assert_eq!(kept.len(), 2, "kept: {kept_sources:?}");
         assert_eq!(kept_sources.iter().filter(|s| **s == "freebuff").count(), 1);
+    }
+
+    #[test]
+    fn parent_directory_does_not_match_nested_projects() {
+        // Launching in a parent such as $HOME must only match history recorded
+        // for that exact directory, not every project nested below it.
+        let parent = tempdir().unwrap();
+        let nested = parent.path().join("nested-project");
+        std::fs::create_dir_all(&nested).unwrap();
+        let parent_str = parent.path().display().to_string();
+        let sessions = vec![
+            session("freebuff", Some(nested.display().to_string())),
+            session("cline", Some(nested.display().to_string())),
+            session("freebuff", Some(parent_str.clone())),
+        ];
+        let kept = filter_sessions_by_cwd(sessions, parent.path());
+        assert_eq!(
+            kept.len(),
+            1,
+            "only the session for the cwd itself must match"
+        );
+        assert_eq!(kept[0].working_dir.as_deref(), Some(parent_str.as_str()));
+    }
+
+    #[test]
+    fn git_subdirectory_matches_its_repository_root() {
+        let repo = tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["init", "-q"])
+            .output()
+            .expect("git binary available");
+        assert!(init.status.success());
+        let subdir = repo.path().join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let sessions = vec![
+            session("freebuff", Some(repo.path().display().to_string())),
+            session("cline", Some(subdir.display().to_string())),
+        ];
+        let kept = filter_sessions_by_cwd(sessions, &subdir);
+        assert_eq!(
+            kept.len(),
+            2,
+            "repository history matches from a subdirectory"
+        );
     }
 
     /// Build a fake Freebuff chat dir: `projects/<slug>/chats/<chatId>/`.

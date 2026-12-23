@@ -15,7 +15,7 @@ No API key is required for a local server. The rest of this page focuses on
 model guidance apply to every OpenAI-compatible backend.
 
 For the short per-provider reference (env vars, default ports), see
-[Providers](providers). This page is the practical guide to getting an
+[Providers](providers.md). This page is the practical guide to getting an
 agentic loop working locally.
 
 ---
@@ -125,7 +125,7 @@ without changing the saved option.
 
 ### Any other OpenAI-compatible server
 
-LM Studio has a dedicated provider id (`lmstudio`) — see [Providers](providers).
+LM Studio has a dedicated provider id (`lmstudio`) — see [Providers](providers.md).
 For vLLM, LocalAI, llama.cpp, and other compatible servers, use the generic
 `openai` provider and override the base URL:
 
@@ -193,7 +193,7 @@ llama-server -m model.gguf --ctx-size 32768 --parallel 1
   model keeps losing context" and of a tiny effective prompt cache.
 
 Clawde also auto-compacts the conversation as it approaches the window (see
-`auto_compact` / `compact_threshold` in [Configuration](configuration)), so
+`auto_compact` / `compact_threshold` in [Configuration](configuration.md)), so
 you generally want the server window comfortably larger than a couple of tool
 round-trips.
 
@@ -349,7 +349,7 @@ Details, from grepping this repository:
 
 - The string `CLAWDE_COORDINATOR_MODE` appears exactly once in the Rust
   runtime, as a constant in `crates/query/src/coordinator.rs`. There is a
-  `coordinator` module (multi-worker orchestration) and a [Agents](agents) doc
+  `coordinator` module (multi-worker orchestration) and a [Agents](agents.md) doc
   page describing a coordinator/worker model.
 - **But nothing in the live agent loop reads it.** `is_coordinator_mode()` (the
   function that would check the env var) has no callers outside the module's own
@@ -362,7 +362,7 @@ Details, from grepping this repository:
   agentic workflows," that advice was wrong.
 
 If you specifically want parallel sub-agent orchestration, see
-[Agents](agents) and [`/managed-agents`](commands) for what is actually wired
+[Agents](agents.md) and [`/managed-agents`](commands.md) for what is actually wired
 up today. Note that orchestration multiplies context and demands strong,
 reliable tool calling, so it is generally a poor fit for small local models.
 

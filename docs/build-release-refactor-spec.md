@@ -12,8 +12,10 @@ Status: **Implemented** (verified Aug 2026) — kept as the design record.
 > 2. **macOS legs remain excluded** (already true here), so the manifest/docs
 >    must not advertise `darwin-*` archives.
 > 3. The `.github/workflows/release.yml` referenced below was **disabled
->    2026-08-30** (auto-release-on-push clobbered deliberate re-anchors);
->    `scripts/build.sh release --version vX.Y.Z` is the only release path.
+>    2026-08-30** (auto-release-on-push clobbered deliberate re-anchors) and
+>    **deleted 2026-12-23**; `scripts/build.sh release --version vX.Y.Z` is
+>    the only release path. No `pages.yml` workflow exists; the documentation
+>    pages live in the repository under `docs/`.
 > Platform rows marked *(historical)* describe the pre-drop state.
 
 ## 1. Motivation
@@ -118,7 +120,7 @@ release flow** (no Apple hardware; decided 2026-08-22).
 | `auto-release.yml` | **delete** | Commit-marker + GITHUB_TOKEN dispatch chain is the fragile part |
 | `ci.yml` | **keep**, fix line 107 | `--package clawde` → `--package clawde-cli`; CI stays the safety net |
 | `npm-publish.yml` | **keep**, drop `workflow_run` trigger | release.yml is gone; script dispatches it after publishing |
-| `pages.yml` | keep | docs site, unrelated to releases |
+| `pages.yml` | (not present) | Docs live in the repository under `docs/`; no Pages workflow exists. |
 
 ## 3. Why this is the right shape
 
@@ -207,7 +209,7 @@ release flow** (no Apple hardware; decided 2026-08-22).
 | `docs/cheatsheet.md` | (no change needed — `clawde build` already documented) |
 
 **Post-implementation deltas:** the Windows leg and `install.ps1` were removed
-and `release.yml` was disabled (see the banner at the top). The `package` output
+and `release.yml` was disabled and later deleted (see the banner at the top). The `package` output
 is now Linux-only (`install.sh` + two `.tar.gz` archives + `SHA256SUMS`).
 
 **Verification performed:** native + cross legs built (x86_64 and ARM64 ELF

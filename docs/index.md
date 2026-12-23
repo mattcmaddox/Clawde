@@ -37,16 +37,16 @@ Clawde runs a multi-turn loop: it streams a response from the model, executes an
 - **Task management** — create, track, and complete tasks
 
 ### 15+ LLM providers
-Free Mode (`free/auto`) across configured free upstreams by default, plus Anthropic Claude, OpenAI, Google Gemini, AWS Bedrock, Azure OpenAI, Ollama, Groq, DeepSeek, xAI, Cohere, OpenRouter, Together AI, Perplexity, GitHub Copilot, Cerebras, LM Studio, and LLaMA.cpp.
+Free Mode (`free/auto`) across configured free upstreams by default, plus Anthropic Claude, OpenAI, Google Gemini, AWS Bedrock, Azure OpenAI, Ollama, Groq, DeepSeek, xAI, OpenRouter, Together AI, Perplexity, GitHub Copilot, Cerebras, LM Studio, and LLaMA.cpp.
 
 ### AMOLED terminal UI
 A ratatui-based TUI with real-time streaming, syntax-highlighted code blocks, diff viewer, permission dialogs, slash command autocomplete, session browser, and a full keybinding system.
 
 ### Multi-account credentials
-Store multiple named Anthropic (Claude.ai / Console) and Codex (ChatGPT) accounts in one install and switch between them instantly with `/switch` or `clawde auth switch <id>`. Identity is detected from the OAuth JWT, so re-logging-in the same account is idempotent. See [Authentication](auth#multi-account-profiles).
+Store multiple named Anthropic (Claude.ai / Console) and Codex (ChatGPT) accounts in one install and switch between them instantly with `/switch` or `clawde auth switch <id>`. Identity is detected from the OAuth JWT, so re-logging-in the same account is idempotent. See [Authentication](auth.md#multi-account-profiles).
 
 ### @file injection
-Type `@path/to/file` anywhere in a prompt to inject the file's contents inline. Typeahead autocomplete suggests paths as you type, with size/binary safety checks before submit. See [@file Injection](keybindings#file-injection-with-typeahead).
+Type `@path/to/file` anywhere in a prompt to inject the file's contents inline. Typeahead autocomplete suggests paths as you type, with size/binary safety checks before submit. See [@file Injection](keybindings.md#file-injection-with-typeahead).
 
 ### Plugin system
 Extend Clawde with TOML-manifest plugins that add custom slash commands, MCP servers, hooks, output styles, and tool overlays.
@@ -74,8 +74,8 @@ curl -fsSL https://github.com/mattcmaddox/Clawde/releases/latest/download/instal
 ```
 
 The installer auto-detects your platform/arch, drops `clawde` into
-`~/.clawde/bin/`, and adds it to your `PATH`. See
-[Installation](installation) for flags, manual download, and uninstall steps.
+`~/.local/bin/` (or `$XDG_BIN_HOME` when set), and adds it to your `PATH`. See
+[Installation](installation.md) for flags, manual download, and uninstall steps.
 
 **2. Set your API key**
 
@@ -112,7 +112,7 @@ Clawde reads `~/.clawde/settings.json` at startup. The most common settings:
 }
 ```
 
-See [Configuration](configuration) for the full reference.
+See [Configuration](configuration.md) for the full reference.
 
 ---
 
@@ -126,8 +126,8 @@ OLLAMA_HOST=http://gpu-host.example:11434 clawde --provider ollama --model llama
 OPENAI_API_KEY=sk-... clawde --provider openai --model gpt-4o
 ```
 
-See [Providers](providers) for setup instructions for every supported provider,
-or the [Local Models](local-models) guide for running against llama.cpp,
+See [Providers](providers.md) for setup instructions for every supported provider,
+or the [Local Models](local-models.md) guide for running against llama.cpp,
 LM Studio, Ollama, or any OpenAI-compatible server on your own machine.
 
 ---
@@ -174,24 +174,24 @@ Inside the interactive TUI, type `/` to see all available commands. Common ones:
 | `/update` | Check for and download updates |
 | `/exit` | Quit |
 
-See [Slash Commands](commands) for the complete reference.
+See [Slash Commands](commands.md) for the complete reference.
 
 ---
 
 ## Next steps
 
-- [Installation](installation) — download, build from source, system requirements
-- [Authentication](auth) — API keys and OAuth
-- [Configuration](configuration) — settings.json reference
-- [Slash Commands](commands) — all 70+ commands
-- [Tools Reference](tools) — all 40+ tools and permission levels
-- [Providers](providers) — configuring each LLM provider
-- [Local Models](local-models) — llama.cpp, LM Studio, Ollama, and other OpenAI-compatible servers
-- [MCP Integration](mcp) — Model Context Protocol servers
-- [Plugins](plugins) — building and using plugins
-- [Agents](agents) — multi-agent orchestration
-- [Hooks](hooks) — event-driven automation
-- [Advanced Features](advanced) — extended thinking, sessions, and more
+- [Installation](installation.md) — download, build from source, system requirements
+- [Authentication](auth.md) — API keys and OAuth
+- [Configuration](configuration.md) — settings.json reference
+- [Slash Commands](commands.md) — all 70+ commands
+- [Tools Reference](tools.md) — all 40+ tools and permission levels
+- [Providers](providers.md) — configuring each LLM provider
+- [Local Models](local-models.md) — llama.cpp, LM Studio, Ollama, and other OpenAI-compatible servers
+- [MCP Integration](mcp.md) — Model Context Protocol servers
+- [Plugins](plugins.md) — building and using plugins
+- [Agents](agents.md) — multi-agent orchestration
+- [Hooks](hooks.md) — event-driven automation
+- [Advanced Features](advanced.md) — extended thinking, sessions, and more
 
 ---
 
