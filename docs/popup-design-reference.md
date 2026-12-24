@@ -261,7 +261,8 @@ Migrated in this first pass: `export_dialog`, `import_config_dialog`,
 the help overlay, and the keybindings overlay (frame, header, footer, palette).
 The buf-rendered style C popups `hooks_config_menu`, `agents_view`,
 `diff_viewer`, and `stats_dialog` now use the shared header/frame; their bodies
-still use the fixed `CLAWDE_*` constants and need token conversion.
+still use the fixed `CLAWDE_*` constants and need token conversion. `/theme
+create` now reaches the TUI creator (the CLI arg gate had skipped it).
 
 Still open: migrate style A and style B popups to the kit; add a neutral
 `selected_bg` palette token for list/button selection; convert the four buf
@@ -349,7 +350,8 @@ from the active keybindings.
   `paste_into_open_modal`, `get_active_popup_rect`, `needs_fast_repaint`).
 - Render order: `src-rust/crates/tui/src/render.rs`.
 - Shared frame helpers: `src-rust/crates/tui/src/overlays.rs`
-  (`render_dark_overlay`, `begin_modal_frame`, `render_modal_title_frame`).
+  (`begin_modal_frame`/`begin_modal_buf`, `render_popup_header`/`_buf`,
+  `render_popup_footer`/`_buf`, `render_popup_message`/`_buf`).
 - Palette: `src-rust/crates/tui/src/theme_colors.rs`.
 - CLI paste and permission loop: `src-rust/crates/cli/src/main.rs`.
 - HTML prototype: `docs/popup-model/index.html`.

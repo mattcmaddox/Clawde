@@ -2738,6 +2738,29 @@ fn model_args_use_tui_dialog(args: &str) -> bool {
     matches!(args.split_whitespace().next(), Some("compare"))
 }
 
+/// `/theme create` opens the interactive theme creator in the TUI; every
+/// other `/theme <arg>` sets the theme directly (no overlay).
+fn theme_args_use_tui_dialog(args: &str) -> bool {
+    args.trim() == "create"
+}
+
+#[cfg(test)]
+mod theme_args_use_tui_dialog_tests {
+    use super::theme_args_use_tui_dialog;
+
+    #[test]
+    fn create_opens_the_theme_creator() {
+        assert!(theme_args_use_tui_dialog("create"));
+        assert!(theme_args_use_tui_dialog(" create "));
+    }
+
+    #[test]
+    fn theme_names_stay_on_the_set_theme_path() {
+        assert!(!theme_args_use_tui_dialog("dark"));
+        assert!(!theme_args_use_tui_dialog(""));
+    }
+}
+
 #[cfg(test)]
 mod model_args_use_tui_dialog_tests {
     use super::model_args_use_tui_dialog;
@@ -5808,7 +5831,8 @@ async fn run_interactive(
                             let skip_tui_for_args = !cmd_args.is_empty()
                                 && match cmd_name.as_str() {
                                     "model" => !model_args_use_tui_dialog(&cmd_args),
-                                    "theme" | "resume" | "session" | "vim" | "vi" | "voice" => true,
+                                    "theme" => !theme_args_use_tui_dialog(&cmd_args),
+                                    "resume" | "session" | "vim" | "vi" | "voice" => true,
                                     _ => false,
                                 };
                             let handled_by_tui = if skip_tui_for_args {

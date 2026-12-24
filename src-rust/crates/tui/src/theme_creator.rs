@@ -1239,7 +1239,7 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
             frame,
             layout.footer_area,
             &[
-                ("↑↓/hjkl", "navigate"),
+                ("↑↓/hjkl", "move"),
                 ("shift", "fast"),
                 ("enter", "apply"),
                 ("n", "new"),
@@ -1258,7 +1258,7 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
 
     // Sized for the slot list, the hue-ordered grid, and the full-width live
     // preview — narrower and shorter than before.
-    // Compact: 98 wide x 28 tall with a 2-row header and 1-row footer, so
+    // Compact: 92 wide x 28 tall with a 2-row header and 1-row footer, so
     // the body is 23 rows — top section 18 (grid title+blank+16 rows) and
     // the live preview 5 (info + prompt bar + chips + sample).
     let layout = begin_modal_frame(frame, area, POPUP_WIDTH_WIDE, 28, 2, 1);
@@ -1338,11 +1338,7 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
         let is_active = editor.focus == EditorFocus::Slots && i == editor.slot;
         let color = slot_color(&editor.palette, i);
         let bg = if is_active { p.accent } else { p.panel_bg };
-        let fg = if is_active {
-            Color::White
-        } else {
-            p.text_light
-        };
+        let fg = if is_active { p.panel_bg } else { p.text_light };
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
             if is_active { "▸" } else { " " },
@@ -1362,20 +1358,13 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
         if Some(i) == editor.last_assigned {
             spans.push(Span::styled(
                 "✓",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
             ));
         }
         // Compact: hex only — no ANSI number, so rows never clip.
         spans.push(Span::styled(
             format!(" {}", color_hex(color)),
-            Style::default().fg(if is_active {
-                Color::Rgb(248, 220, 236)
-            } else {
-                p.disabled
-            }),
+            Style::default().fg(if is_active { p.panel_bg } else { p.disabled }),
         ));
         left_lines.push(Line::from(spans));
     }
@@ -1582,7 +1571,7 @@ fn preview_chip_line(pal: &ColorPalette, names: &[&str], panel_bg: Color) -> Lin
 fn preview_sample_line(pal: &ColorPalette) -> Line<'static> {
     Line::from(vec![
         Span::styled(
-            "  The quick brown fox jumps over the lazy dog 1234567890",
+            "  The quick brown fox jumps over the lazy dog",
             Style::default().fg(pal.text_light).bg(pal.panel_bg),
         ),
         Span::styled(" error ", Style::default().fg(pal.error).bg(pal.panel_bg)),
