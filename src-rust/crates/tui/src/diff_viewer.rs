@@ -20,8 +20,8 @@ use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_modal_title_buf, CLAWDE_ACCENT, CLAWDE_MUTED,
-    CLAWDE_PANEL_BG, CLAWDE_TEXT,
+    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
+    CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT,
 };
 
 static SYNTAX_SET: Lazy<SyntaxSet> = Lazy::new(SyntaxSet::load_defaults_newlines);
@@ -551,7 +551,7 @@ pub fn render_diff_dialog(state: &mut DiffViewerState, area: Rect, buf: &mut Buf
         DiffType::GitDiff => "Review changes",
         DiffType::TurnDiff => "Changes from this turn",
     };
-    render_modal_title_buf(buf, layout.header_area, title, "esc");
+    render_popup_header_buf(buf, layout.header_area, title, "esc", PopupTone::Normal);
     let total_added: u32 = state.files.iter().map(|file| file.added).sum();
     let total_removed: u32 = state.files.iter().map(|file| file.removed).sum();
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {

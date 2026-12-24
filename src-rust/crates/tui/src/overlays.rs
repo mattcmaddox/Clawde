@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::theme_colors::current_palette;
+use crate::theme_colors::{current_palette, ColorPalette};
 use crate::vim_search::VimSearch;
 
 pub const CLAWDE_ACCENT: Color = crate::app::ACCENT_BUILD;
@@ -21,6 +21,51 @@ pub const CLAWDE_PANEL_BORDER: Color = Color::Rgb(72, 72, 80);
 pub const CLAWDE_TEXT: Color = Color::Rgb(235, 235, 240);
 pub const CLAWDE_MUTED: Color = Color::Rgb(110, 110, 118);
 pub const CLAWDE_OVERLAY_BG: Color = Color::Rgb(10, 10, 14);
+
+// ---------------------------------------------------------------------------
+// Unified popup model tokens (docs/popup-design-reference.md)
+// ---------------------------------------------------------------------------
+
+/// Panel width tokens in columns for the unified themed popup frame.
+pub const POPUP_WIDTH_COMPACT: u16 = 56;
+pub const POPUP_WIDTH_STANDARD: u16 = 72;
+pub const POPUP_WIDTH_WIDE: u16 = 92;
+
+/// Header tone for the unified popup title row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupTone {
+    Normal,
+    Danger,
+}
+
+impl PopupTone {
+    fn color(self, p: &ColorPalette) -> Color {
+        match self {
+            Self::Normal => p.accent,
+            Self::Danger => p.error,
+        }
+    }
+}
+
+/// Inline message-slot kind for the unified popup frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupMessageKind {
+    Error,
+    Success,
+    Warning,
+    Helper,
+}
+
+impl PopupMessageKind {
+    fn color(self, p: &ColorPalette) -> Color {
+        match self {
+            Self::Error => p.error,
+            Self::Success => p.success,
+            Self::Warning => p.warning,
+            Self::Helper => p.disabled,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Geometry helper (shared)
@@ -138,11 +183,14 @@ pub fn begin_modal_frame(
     header_height: u16,
     footer_height: u16,
 ) -> ModalLayout {
-    let layout = compute_modal_layout(area, width, height, header_height, footer_height);
-    render_dark_overlay(frame, area);
-    frame.render_widget(Clear, layout.dialog_area);
-    render_dialog_bg(frame, layout.dialog_area);
-    layout
+    begin_modal_buf(
+        frame.buffer_mut(),
+        area,
+        width,
+        height,
+        header_height,
+        footer_height,
+    )
 }
 
 pub fn begin_modal_buf(
@@ -157,26 +205,45 @@ pub fn begin_modal_buf(
     render_dark_overlay_buf(buf, area);
     Clear.render(layout.dialog_area, buf);
     render_dialog_bg_buf(buf, layout.dialog_area);
+    render_popup_rule_buf(buf, layout.dialog_area);
     layout
 }
 
-#[allow(dead_code)]
-pub fn modal_title_line(title: &str, right_hint: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!(" {}", title),
-            Style::default()
-                .fg(CLAWDE_TEXT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  {}", right_hint),
-            Style::default().fg(CLAWDE_MUTED),
-        ),
-    ])
+/// Draw the thin accent rule along the top edge of the popup panel.
+fn render_popup_rule_buf(buf: &mut Buffer, dialog_area: Rect) {
+    if dialog_area.width < 2 || dialog_area.height == 0 {
+        return;
+    }
+    let p = current_palette();
+    let y = dialog_area.y;
+    let end_x = dialog_area.x + dialog_area.width - 1;
+    for x in (dialog_area.x + 1)..end_x {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol("\u{2500}");
+            cell.set_fg(p.accent);
+            cell.set_bg(p.panel_bg);
+        }
+    }
 }
 
-pub fn render_modal_title_frame(frame: &mut Frame, area: Rect, title: &str, right_hint: &str) {
+/// Unified popup header: accent-bold title on the left, dim hint on the right.
+pub fn render_popup_header(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    right_hint: &str,
+    tone: PopupTone,
+) {
+    render_popup_header_buf(frame.buffer_mut(), area, title, right_hint, tone);
+}
+
+pub fn render_popup_header_buf(
+    buf: &mut Buffer,
+    area: Rect,
+    title: &str,
+    right_hint: &str,
+    tone: PopupTone,
+) {
     if area.height == 0 {
         return;
     }
@@ -190,44 +257,85 @@ pub fn render_modal_title_frame(frame: &mut Frame, area: Rect, title: &str, righ
         Span::styled(
             format!(" {}", title),
             Style::default()
-                .fg(p.text_light)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ".repeat(padding), Style::default().fg(p.text_light)),
-        Span::styled(right_hint.to_string(), Style::default().fg(p.disabled)),
-    ]);
-    frame.render_widget(
-        Paragraph::new(line),
-        Rect {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: 1,
-        },
-    );
-}
-
-pub fn render_modal_title_buf(buf: &mut Buffer, area: Rect, title: &str, right_hint: &str) {
-    if area.height == 0 {
-        return;
-    }
-    let p = current_palette();
-    let title_width = UnicodeWidthStr::width(title);
-    let hint_width = UnicodeWidthStr::width(right_hint);
-    let padding = area
-        .width
-        .saturating_sub((title_width + hint_width + 3) as u16) as usize;
-    let line = Line::from(vec![
-        Span::styled(
-            format!(" {}", title),
-            Style::default()
-                .fg(p.text_light)
+                .fg(tone.color(&p))
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" ".repeat(padding), Style::default().fg(p.text_light)),
         Span::styled(right_hint.to_string(), Style::default().fg(p.disabled)),
     ]);
     Paragraph::new(line).render(
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+        buf,
+    );
+}
+
+/// One footer hint line in the shared grammar: `key` in bold, `label` dim,
+/// separated by ` · ` (`enter save · esc cancel`).
+pub fn popup_footer_line(hints: &[(&str, &str)]) -> Line<'static> {
+    let p = current_palette();
+    let label_style = Style::default().fg(p.disabled);
+    let key_style = Style::default()
+        .fg(p.text_light)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = vec![Span::styled(" ", label_style)];
+    for (i, (key, label)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" \u{b7} ", label_style));
+        }
+        spans.push(Span::styled((*key).to_string(), key_style));
+        spans.push(Span::styled(format!(" {}", label), label_style));
+    }
+    Line::from(spans)
+}
+
+/// Render footer key hints on the bottom row of `area`.
+pub fn render_popup_footer(frame: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
+    render_popup_footer_buf(frame.buffer_mut(), area, hints);
+}
+
+pub fn render_popup_footer_buf(buf: &mut Buffer, area: Rect, hints: &[(&str, &str)]) {
+    if area.height == 0 {
+        return;
+    }
+    Paragraph::new(popup_footer_line(hints)).render(
+        Rect {
+            x: area.x,
+            y: area.y + area.height - 1,
+            width: area.width,
+            height: 1,
+        },
+        buf,
+    );
+}
+
+/// Inline message slot: one colored row for error, success, or helper text.
+pub fn popup_message_line(message: &str, kind: PopupMessageKind) -> Line<'static> {
+    let p = current_palette();
+    Line::from(Span::styled(
+        format!(" {}", message),
+        Style::default().fg(kind.color(&p)),
+    ))
+}
+
+pub fn render_popup_message(frame: &mut Frame, area: Rect, message: &str, kind: PopupMessageKind) {
+    render_popup_message_buf(frame.buffer_mut(), area, message, kind);
+}
+
+pub fn render_popup_message_buf(
+    buf: &mut Buffer,
+    area: Rect,
+    message: &str,
+    kind: PopupMessageKind,
+) {
+    if area.height == 0 {
+        return;
+    }
+    Paragraph::new(popup_message_line(message, kind)).render(
         Rect {
             x: area.x,
             y: area.y,
@@ -447,7 +555,13 @@ pub fn render_help_overlay(frame: &mut Frame, overlay: &HelpOverlay, area: Rect)
     let p = current_palette();
 
     let layout = begin_modal_frame(frame, area, 100, 36, 3, 1);
-    render_modal_title_frame(frame, layout.header_area, "Shortcuts & commands", "esc");
+    render_popup_header(
+        frame,
+        layout.header_area,
+        "Shortcuts & commands",
+        &format!("v{} · esc", APP_VERSION),
+        PopupTone::Normal,
+    );
     let search_line = modal_search_line_with_insert(
         &overlay.filter,
         "Search shortcuts or commands",
@@ -618,16 +732,15 @@ pub fn render_help_overlay(frame: &mut Frame, overlay: &HelpOverlay, area: Rect)
         col_chunks[2],
     );
 
-    let version_line = Line::from(vec![Span::styled(
-        format!(
-            " v{}  ·  type to filter  ·  ↑↓ scroll commands  ·  esc close",
-            APP_VERSION
-        ),
-        Style::default()
-            .fg(p.disabled)
-            .add_modifier(Modifier::ITALIC),
-    )]);
-    frame.render_widget(Paragraph::new(version_line), layout.footer_area);
+    render_popup_footer(
+        frame,
+        layout.footer_area,
+        &[
+            ("type", "filter"),
+            ("↑↓", "scroll commands"),
+            ("esc", "close"),
+        ],
+    );
 }
 
 // ============================================================================
@@ -2283,19 +2396,26 @@ pub fn render_keybindings_overlay(
         1.0
     };
 
-    let layout = begin_modal_frame(frame, area, 90, 32, 3, 1);
-    render_modal_title_frame(
+    let bindings = clawde_core::keybindings::preset_bindings(&state.preset);
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_WIDE, 32, 3, 1);
+    render_popup_header(
         frame,
         layout.header_area,
         "Keyboard Shortcuts",
-        &format!("preset: {}  ·  Esc: close", state.preset.label()),
+        &format!(
+            "preset: {} · {} bindings · esc",
+            state.preset.label(),
+            bindings.len()
+        ),
+        PopupTone::Normal,
     );
 
+    let p = current_palette();
     let search_line = modal_search_line_with_insert(
         &state.filter,
         "Filter keybindings...",
-        CLAWDE_MUTED,
-        CLAWDE_TEXT,
+        p.disabled,
+        p.text_light,
         state.vim_search.insert,
     );
     if let Some(search_area) = modal_header_line_area(layout.header_area, 2) {
@@ -2307,13 +2427,10 @@ pub fn render_keybindings_overlay(
         return;
     }
 
-    use clawde_core::keybindings::preset_bindings;
     use std::collections::HashMap;
 
     // Render the ACTIVE preset's bindings (not just the stock defaults) so
     // the cheat-sheet reflects the user's selected keybinding preset.
-    let bindings = preset_bindings(&state.preset);
-
     let mut by_context: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut context_order: Vec<String> = Vec::new();
 
@@ -2493,23 +2610,14 @@ pub fn render_keybindings_overlay(
     frame.render_widget(
         Paragraph::new(lines)
             .scroll((scroll, 0))
-            .style(Style::default().bg(CLAWDE_PANEL_BG)),
+            .style(Style::default().bg(p.panel_bg)),
         content_area,
     );
 
-    let footer_text = format!(
-        "  type to filter  \u{b7}  \u{2191}\u{2193} scroll  \u{b7}  {} bindings across {} contexts",
-        bindings.len(),
-        context_order.len()
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            footer_text,
-            Style::default()
-                .fg(CLAWDE_MUTED)
-                .add_modifier(Modifier::ITALIC),
-        ))),
+    render_popup_footer(
+        frame,
         layout.footer_area,
+        &[("type", "filter"), ("↑↓", "scroll")],
     );
 }
 
@@ -3029,5 +3137,106 @@ mod tests {
         terminal
             .draw(|frame| render_attachments_overlay(frame, &[], 0, frame.area()))
             .unwrap(); // no panic == pass
+    }
+
+    fn with_palette<R>(theme: &str, f: impl FnOnce() -> R) -> R {
+        let prev = crate::theme_colors::current_palette();
+        crate::theme_colors::CURRENT_PALETTE
+            .with(|p| *p.borrow_mut() = crate::theme_colors::ColorPalette::for_theme(theme));
+        let result = f();
+        crate::theme_colors::CURRENT_PALETTE.with(|p| *p.borrow_mut() = prev);
+        result
+    }
+
+    fn row_text(buf: &Buffer, y: u16, x: u16, width: u16) -> String {
+        (x..x + width)
+            .filter_map(|cx| buf.cell((cx, y)).map(|c| c.symbol().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn unified_popup_frame_uses_green_accent_by_default() {
+        use ratatui::{backend::TestBackend, Terminal};
+        with_palette("default", || {
+            let accent = Color::Rgb(57, 211, 83);
+            let danger = Color::Rgb(255, 87, 51);
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, 12, 2, 1);
+                    render_popup_header(
+                        frame,
+                        layout.header_area,
+                        "Test title",
+                        "esc",
+                        PopupTone::Normal,
+                    );
+                    render_popup_message(
+                        frame,
+                        layout.body_area,
+                        "Something broke",
+                        PopupMessageKind::Error,
+                    );
+                    render_popup_footer(
+                        frame,
+                        layout.footer_area,
+                        &[("enter", "save"), ("esc", "cancel")],
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            // Area 100x30, dialog 72x12 centred at (14, 9).
+            let dialog_x = 14;
+            let dialog_y = 9;
+            let rule = buf.cell((dialog_x + 1, dialog_y)).unwrap();
+            assert_eq!(rule.symbol(), "\u{2500}");
+            assert_eq!(rule.fg, accent);
+            let header = row_text(buf, dialog_y + 1, dialog_x + 1, 40);
+            assert!(header.contains("Test title"), "{header}");
+            let title_cell = buf.cell((dialog_x + 2, dialog_y + 1)).unwrap();
+            assert_eq!(title_cell.fg, accent);
+            let msg_cell = buf.cell((dialog_x + 2, dialog_y + 3)).unwrap();
+            assert_eq!(msg_cell.fg, danger);
+            let footer = row_text(buf, dialog_y + 10, dialog_x + 1, 48);
+            assert!(footer.contains("enter save"), "{footer}");
+            assert!(footer.contains("esc cancel"), "{footer}");
+        });
+    }
+
+    #[test]
+    fn unified_popup_header_follows_theme_accent_and_danger_tone() {
+        use ratatui::{backend::TestBackend, Terminal};
+        with_palette("dark", || {
+            let dark_accent = Color::Rgb(100, 181, 246);
+            let dark_error = Color::Rgb(239, 83, 80);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let layout = begin_modal_frame(frame, area, 40, 10, 2, 1);
+                    let top = Rect {
+                        x: layout.header_area.x,
+                        y: layout.header_area.y,
+                        width: layout.header_area.width,
+                        height: 1,
+                    };
+                    render_popup_header(frame, top, "Normal", "esc", PopupTone::Normal);
+                    let danger = Rect {
+                        y: top.y + 1,
+                        ..top
+                    };
+                    render_popup_header(frame, danger, "Danger", "esc", PopupTone::Danger);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            // Dialog 40x10 centred in 80x24 at (20, 7).
+            let rule = buf.cell((21, 7)).unwrap();
+            assert_eq!(rule.fg, dark_accent);
+            let normal = buf.cell((22, 8)).unwrap();
+            assert_eq!(normal.fg, dark_accent);
+            let danger = buf.cell((22, 9)).unwrap();
+            assert_eq!(danger.fg, dark_error);
+        });
     }
 }

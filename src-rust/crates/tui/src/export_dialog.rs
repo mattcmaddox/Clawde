@@ -4,15 +4,16 @@
 // the caller writes the file or copies the transcript.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::overlays::{
-    begin_modal_frame, modal_header_line_area, render_modal_title_frame, CLAWDE_ACCENT,
-    CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT,
+    begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header, PopupTone,
+    POPUP_WIDTH_STANDARD,
 };
+use crate::theme_colors::{current_palette, ColorPalette};
 
 // ---------------------------------------------------------------------------
 // State
@@ -66,13 +67,20 @@ pub fn render_export_dialog(frame: &mut Frame, state: &ExportDialogState, area: 
         return;
     }
 
-    let layout = begin_modal_frame(frame, area, 66, 16, 2, 1);
-    render_modal_title_frame(frame, layout.header_area, "Export conversation", "esc");
+    let p = current_palette();
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, 16, 2, 1);
+    render_popup_header(
+        frame,
+        layout.header_area,
+        "Export conversation",
+        "esc",
+        PopupTone::Normal,
+    );
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 " Choose a format to export this session.",
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             )])),
             subtitle_area,
         );
@@ -86,6 +94,7 @@ pub fn render_export_dialog(frame: &mut Frame, state: &ExportDialogState, area: 
             "Structured export for tooling and replay",
             state.selected == ExportFormat::Json,
             layout.body_area.width,
+            &p,
         ),
         Line::from(""),
         export_option_row(
@@ -94,6 +103,7 @@ pub fn render_export_dialog(frame: &mut Frame, state: &ExportDialogState, area: 
             "Readable transcript for docs and sharing",
             state.selected == ExportFormat::Markdown,
             layout.body_area.width,
+            &p,
         ),
         Line::from(""),
         export_option_row(
@@ -102,6 +112,7 @@ pub fn render_export_dialog(frame: &mut Frame, state: &ExportDialogState, area: 
             "Portable transcript for terminals and plain files",
             state.selected == ExportFormat::PlainText,
             layout.body_area.width,
+            &p,
         ),
         Line::from(""),
         export_option_row(
@@ -110,28 +121,29 @@ pub fn render_export_dialog(frame: &mut Frame, state: &ExportDialogState, area: 
             "Copy transcript to system clipboard",
             state.selected == ExportFormat::Clipboard,
             layout.body_area.width,
+            &p,
         ),
         Line::from(""),
         Line::from(vec![Span::styled(
             " Saved to ./claude-export-<timestamp>.<ext>  or  copy to clipboard",
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         )]),
     ];
 
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .style(Style::default().bg(CLAWDE_PANEL_BG)),
+            .style(Style::default().bg(p.panel_bg)),
         layout.body_area,
     );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            " tab/←/→ switch  ·  enter export  ·  1/2/3/4 choose",
-            Style::default()
-                .fg(CLAWDE_MUTED)
-                .add_modifier(Modifier::ITALIC),
-        )])),
+    render_popup_footer(
+        frame,
         layout.footer_area,
+        &[
+            ("tab/←/→", "switch"),
+            ("enter", "export"),
+            ("1-4", "choose"),
+        ],
     );
 }
 
@@ -141,18 +153,11 @@ fn export_option_row(
     description: &str,
     selected: bool,
     width: u16,
+    p: &ColorPalette,
 ) -> Line<'static> {
-    let bg = if selected {
-        CLAWDE_ACCENT
-    } else {
-        CLAWDE_PANEL_BG
-    };
-    let fg = if selected { Color::White } else { CLAWDE_TEXT };
-    let desc_fg = if selected {
-        Color::Rgb(245, 220, 232)
-    } else {
-        CLAWDE_MUTED
-    };
+    let bg = if selected { p.accent } else { p.panel_bg };
+    let fg = if selected { p.panel_bg } else { p.text_light };
+    let desc_fg = if selected { p.panel_bg } else { p.disabled };
     let mut spans = vec![
         Span::styled(format!(" [{}] ", key), Style::default().fg(desc_fg).bg(bg)),
         Span::styled(

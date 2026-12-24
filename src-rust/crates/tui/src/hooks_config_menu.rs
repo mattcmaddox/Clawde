@@ -16,8 +16,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_modal_title_buf, CLAWDE_ACCENT, CLAWDE_MUTED,
-    CLAWDE_PANEL_BG, CLAWDE_TEXT,
+    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
+    CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT,
 };
 
 // ---------------------------------------------------------------------------
@@ -397,7 +397,13 @@ pub fn render_hooks_config_menu(state: &HooksConfigMenuState, area: Rect, buf: &
         HooksMenuMode::SelectHook => render_hook_list(state),
         HooksMenuMode::ViewHook => render_hook_detail(state),
     };
-    render_modal_title_buf(buf, layout.header_area, title.trim(), "esc");
+    render_popup_header_buf(
+        buf,
+        layout.header_area,
+        title.trim(),
+        "esc",
+        PopupTone::Normal,
+    );
     let breadcrumb = match state.mode {
         HooksMenuMode::SelectEvent => " Review configured hook events and matchers.".to_string(),
         HooksMenuMode::SelectMatcher => {

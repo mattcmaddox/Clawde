@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use unicode_width::UnicodeWidthStr;
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_modal_title_buf, CLAWDE_ACCENT, CLAWDE_MUTED,
-    CLAWDE_PANEL_BG, CLAWDE_TEXT,
+    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
+    CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT,
 };
 
 // ---------------------------------------------------------------------------
@@ -951,7 +951,7 @@ pub fn render_agents_menu(state: &AgentsMenuState, area: Rect, buf: &mut Buffer)
             " tab move  ·  ctrl+s save  ·  esc back".to_string(),
         ),
     };
-    render_modal_title_buf(buf, layout.header_area, &title, "esc");
+    render_popup_header_buf(buf, layout.header_area, &title, "esc", PopupTone::Normal);
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         Paragraph::new(Line::from(vec![Span::styled(
             subtitle,

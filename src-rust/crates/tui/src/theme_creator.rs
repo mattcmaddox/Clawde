@@ -14,7 +14,9 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::overlays::{
-    begin_modal_frame, modal_header_line_area, render_modal_title_frame, render_scrollbar,
+    begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header,
+    render_popup_message, render_scrollbar, PopupMessageKind, PopupTone, POPUP_WIDTH_STANDARD,
+    POPUP_WIDTH_WIDE,
 };
 use crate::theme_colors::{
     current_palette, delete_theme, list_custom_themes, save_theme, valid_theme_name, ColorPalette,
@@ -1132,8 +1134,14 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     // lines (row + blank), plus header/footer margins.
     let shown = creator.themes.len().min(LIST_VIEWPORT);
     let rows = ((shown as u16 * 2) + 2).min(area.height.saturating_sub(6));
-    let layout = begin_modal_frame(frame, area, 76, rows + 6, 2, 1);
-    render_modal_title_frame(frame, layout.header_area, "Theme Creator", "esc");
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, rows + 6, 2, 1);
+    render_popup_header(
+        frame,
+        layout.header_area,
+        "Theme Creator",
+        "esc",
+        PopupTone::Normal,
+    );
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
@@ -1159,15 +1167,11 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
         let is_selected = real_i == creator.selected;
         let bg = if is_selected { p.accent } else { p.panel_bg };
         let fg = if is_selected {
-            Color::White
+            p.panel_bg
         } else {
             p.text_light
         };
-        let desc_fg = if is_selected {
-            Color::Rgb(248, 220, 236)
-        } else {
-            p.disabled
-        };
+        let desc_fg = if is_selected { p.panel_bg } else { p.disabled };
 
         let swatch_spans: Vec<Span> = theme
             .swatch
@@ -1228,20 +1232,22 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
         );
     }
 
-    // The title frame already shows "esc" in the top-right corner, so the
-    // footer omits it — 72 display columns fits the 74-wide footer area.
-    let footer_text = creator.notice.clone().unwrap_or_else(|| {
-        " ↑↓/hjkl navigate (shift=fast) · enter apply · n new · e edit · d delete".to_string()
-    });
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            footer_text,
-            Style::default()
-                .fg(p.disabled)
-                .add_modifier(Modifier::ITALIC),
-        )])),
-        layout.footer_area,
-    );
+    if let Some(notice) = &creator.notice {
+        render_popup_message(frame, layout.footer_area, notice, PopupMessageKind::Helper);
+    } else {
+        render_popup_footer(
+            frame,
+            layout.footer_area,
+            &[
+                ("↑↓/hjkl", "navigate"),
+                ("shift", "fast"),
+                ("enter", "apply"),
+                ("n", "new"),
+                ("e", "edit"),
+                ("d", "delete"),
+            ],
+        );
+    }
 }
 
 fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
@@ -1255,12 +1261,13 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     // Compact: 98 wide x 28 tall with a 2-row header and 1-row footer, so
     // the body is 23 rows — top section 18 (grid title+blank+16 rows) and
     // the live preview 5 (info + prompt bar + chips + sample).
-    let layout = begin_modal_frame(frame, area, 98, 28, 2, 1);
-    render_modal_title_frame(
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_WIDE, 28, 2, 1);
+    render_popup_header(
         frame,
         layout.header_area,
         "Theme Creator — Editor",
         "esc back · ctrl+s save",
+        PopupTone::Normal,
     );
 
     // Name input row.
@@ -1522,22 +1529,24 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     );
 
     // ---- Footer -----------------------------------------------------------
-    // 87 display columns fits even when the dialog clamps on narrow
-    // terminals. Save/esc live in the title's right hint; tab-switch is
-    // implied by the focus indicator in the name row.
-    let footer_text = creator.notice.clone().unwrap_or_else(|| {
-        " ↑↓/jk slots · hjkl grid (shift=fast) · enter/space pick · o stay · r/R random · u undo"
-            .to_string()
-    });
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            footer_text,
-            Style::default()
-                .fg(p.disabled)
-                .add_modifier(Modifier::ITALIC),
-        )])),
-        layout.footer_area,
-    );
+    // Save/esc live in the title's right hint; tab-switch is implied by the
+    // focus indicator in the name row.
+    if let Some(notice) = &creator.notice {
+        render_popup_message(frame, layout.footer_area, notice, PopupMessageKind::Helper);
+    } else {
+        render_popup_footer(
+            frame,
+            layout.footer_area,
+            &[
+                ("↑↓/jk", "slots"),
+                ("hjkl", "grid (shift=fast)"),
+                ("enter", "pick"),
+                ("o", "stay"),
+                ("r/R", "random"),
+                ("u", "undo"),
+            ],
+        );
+    }
 }
 
 /// One line of labelled colour chips: each slot name in its colour followed

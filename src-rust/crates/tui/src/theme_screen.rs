@@ -12,7 +12,8 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::overlays::{
-    begin_modal_frame, modal_header_line_area, render_modal_title_frame, render_scrollbar,
+    begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header,
+    render_popup_message, render_scrollbar, PopupMessageKind, PopupTone, POPUP_WIDTH_STANDARD,
 };
 use crate::theme_colors::{current_palette, delete_theme, list_custom_themes, ColorPalette};
 
@@ -278,8 +279,14 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
     // lines (row + blank), plus header/footer margins.
     let shown = screen.themes.len().min(QUICK_PICK_VIEWPORT);
     let rows = ((shown as u16 * 2) + 2).min(area.height.saturating_sub(6));
-    let layout = begin_modal_frame(frame, area, 70, rows + 6, 2, 1);
-    render_modal_title_frame(frame, layout.header_area, "Choose a theme", "esc");
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, rows + 6, 2, 1);
+    render_popup_header(
+        frame,
+        layout.header_area,
+        "Choose a theme",
+        "esc",
+        PopupTone::Normal,
+    );
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         let subtitle = if screen.themes.len() > QUICK_PICK_VIEWPORT {
             format!(
@@ -306,15 +313,11 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
         let is_selected = real_i == screen.selected_idx;
         let bg = if is_selected { p.accent } else { p.panel_bg };
         let fg = if is_selected {
-            Color::White
+            p.panel_bg
         } else {
             p.text_light
         };
-        let desc_fg = if is_selected {
-            Color::Rgb(248, 220, 236)
-        } else {
-            p.disabled
-        };
+        let desc_fg = if is_selected { p.panel_bg } else { p.disabled };
 
         // Build the swatch using block characters with background colour
         let swatch_spans: Vec<Span> = theme
@@ -375,27 +378,26 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
         );
     }
     // Footer: transient notice (delete confirm / result) or the action hints.
-    let (footer_text, footer_style) = if let Some(notice) = &screen.notice {
-        let style = if screen.confirm_delete {
-            Style::default().fg(p.warning).add_modifier(Modifier::BOLD)
+    if let Some(notice) = &screen.notice {
+        let kind = if screen.confirm_delete {
+            PopupMessageKind::Warning
         } else {
-            Style::default()
-                .fg(p.disabled)
-                .add_modifier(Modifier::ITALIC)
+            PopupMessageKind::Helper
         };
-        (notice.clone(), style)
+        render_popup_message(frame, layout.footer_area, notice, kind);
     } else {
-        (
-            " j/k/h/l navigate · enter apply · n create · d delete · esc close".to_string(),
-            Style::default()
-                .fg(p.disabled)
-                .add_modifier(Modifier::ITALIC),
-        )
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(footer_text, footer_style)])),
-        layout.footer_area,
-    );
+        render_popup_footer(
+            frame,
+            layout.footer_area,
+            &[
+                ("j/k/h/l", "navigate"),
+                ("enter", "apply"),
+                ("n", "create"),
+                ("d", "delete"),
+                ("esc", "close"),
+            ],
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

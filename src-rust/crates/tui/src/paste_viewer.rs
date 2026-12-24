@@ -16,7 +16,10 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::overlays::{begin_modal_buf, render_modal_title_buf, CLAWDE_MUTED, CLAWDE_TEXT};
+use crate::overlays::{
+    begin_modal_buf, render_popup_footer_buf, render_popup_header_buf, PopupTone, POPUP_WIDTH_WIDE,
+};
+use crate::theme_colors::current_palette;
 
 /// Rows scrolled per PageUp/PageDown press.
 const PAGE_ROWS: usize = 10;
@@ -112,15 +115,17 @@ impl PasteViewer {
 /// Render the paste viewer modal into `buf`, clamping the scroll offset to
 /// the measured content height as a side effect.
 pub fn render_paste_viewer_buf(viewer: &PasteViewer, area: Rect, buf: &mut Buffer) {
-    let width = area.width.saturating_sub(6).clamp(20, 100);
+    let p = current_palette();
+    let width = area.width.saturating_sub(6).clamp(20, POPUP_WIDTH_WIDE);
     let height = area.height.saturating_sub(4).clamp(8, 40);
     let layout = begin_modal_buf(buf, area, width, height, 2, 1);
 
-    render_modal_title_buf(
+    render_popup_header_buf(
         buf,
         layout.header_area,
         &format!("Pasted text #{}", viewer.paste_id),
         &format!("{} lines", viewer.line_count()),
+        PopupTone::Normal,
     );
 
     let body = layout.body_area;
@@ -142,7 +147,7 @@ pub fn render_paste_viewer_buf(viewer: &PasteViewer, area: Rect, buf: &mut Buffe
         .take(body.height as usize)
         .enumerate()
     {
-        let line = Line::from(Span::styled(row.clone(), Style::default().fg(CLAWDE_TEXT)));
+        let line = Line::from(Span::styled(row.clone(), Style::default().fg(p.text_light)));
         Paragraph::new(line).render(
             Rect {
                 x: body.x + 1,
@@ -154,11 +159,17 @@ pub fn render_paste_viewer_buf(viewer: &PasteViewer, area: Rect, buf: &mut Buffe
         );
     }
 
-    let footer = Line::from(Span::styled(
-        " ↑/↓ scroll · PgUp/PgDn page · g/G top/bottom · Alt+E insert into prompt · Esc close",
-        Style::default().fg(CLAWDE_MUTED),
-    ));
-    Paragraph::new(footer).render(layout.footer_area, buf);
+    render_popup_footer_buf(
+        buf,
+        layout.footer_area,
+        &[
+            ("↑/↓", "scroll"),
+            ("PgUp/PgDn", "page"),
+            ("g/G", "top/bottom"),
+            ("Alt+E", "insert into prompt"),
+            ("esc", "close"),
+        ],
+    );
 }
 
 #[cfg(test)]

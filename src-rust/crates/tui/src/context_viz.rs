@@ -16,9 +16,10 @@ use ratatui::Frame;
 use clawde_tools::web_search::{collect_firecrawl_keys, firecrawl_key_health};
 
 use crate::overlays::{
-    begin_modal_frame, modal_header_line_area, render_modal_title_frame, render_scrollbar,
-    CLAWDE_ACCENT, CLAWDE_MUTED, CLAWDE_PANEL_BG,
+    begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header,
+    render_scrollbar, PopupTone, POPUP_WIDTH_STANDARD,
 };
+use crate::theme_colors::current_palette;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -139,13 +140,20 @@ pub fn render_context_viz(
         return;
     }
 
-    let layout = begin_modal_frame(frame, area, 72, 32, 2, 1);
-    render_modal_title_frame(frame, layout.header_area, "Context & usage", "esc");
+    let p = current_palette();
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, 32, 2, 1);
+    render_popup_header(
+        frame,
+        layout.header_area,
+        "Context & usage",
+        "esc",
+        PopupTone::Normal,
+    );
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 " Token window, key health, and session cost.",
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             )])),
             subtitle_area,
         );
@@ -161,22 +169,22 @@ pub fn render_context_viz(
         0.0
     };
     let ctx_color = if ctx_pct > 0.95 {
-        Color::Red
+        p.error
     } else if ctx_pct > 0.80 {
-        Color::Yellow
+        p.warning
     } else {
-        Color::Green
+        p.success
     };
 
     let ctx_warning = if ctx_pct > 0.95 {
         Some(Span::styled(
             " \u{26a0} CRITICAL — consider compacting or starting a new session",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.error).add_modifier(Modifier::BOLD),
         ))
     } else if ctx_pct > 0.80 {
         Some(Span::styled(
             " \u{26a0} High usage — compact soon to free space",
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(p.warning),
         ))
     } else {
         None
@@ -187,17 +195,15 @@ pub fn render_context_viz(
     // -- Context window ----------------------------------------------------------
     lines.push(Line::from(vec![Span::styled(
         " Context window",
-        Style::default()
-            .fg(CLAWDE_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
     )]));
 
     let filled = ((ctx_pct * bar_width as f32) as usize).min(bar_width);
     let empty = bar_width - filled;
     lines.push(Line::from(vec![
-        Span::styled(" [", Style::default().fg(CLAWDE_MUTED)),
+        Span::styled(" [", Style::default().fg(p.disabled)),
         Span::styled("\u{2588}".repeat(filled), Style::default().fg(ctx_color)),
-        Span::styled("\u{2591}".repeat(empty), Style::default().fg(CLAWDE_MUTED)),
+        Span::styled("\u{2591}".repeat(empty), Style::default().fg(p.disabled)),
         Span::styled(
             format!(
                 "]  {:.0}%  ({} / {})",
@@ -219,9 +225,7 @@ pub fn render_context_viz(
         use clawde_query::context_analyzer::ContextCategory;
         lines.push(Line::from(vec![Span::styled(
             " Context breakdown",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
         let categories = [
             (
@@ -256,7 +260,7 @@ pub fn render_context_viz(
                     context_analysis.category_pct(category),
                     format_tokens(tokens)
                 ),
-                Style::default().fg(Color::White),
+                Style::default().fg(p.text_light),
             )]));
         }
         lines.push(Line::from(""));
@@ -268,9 +272,7 @@ pub fn render_context_viz(
     if !free_model_defaults.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             " Free models",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
 
         // Index upstream key-health by id so the status dot can be drawn.
@@ -314,12 +316,9 @@ pub fn render_context_viz(
                 Span::styled(format!(" {} ", dot), Style::default().fg(dot_color)),
                 Span::styled(
                     format!("{:<16}", truncate_name(upstream_name, 16)),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(p.text_light),
                 ),
-                Span::styled(
-                    format!("  {}", truncated),
-                    Style::default().fg(Color::Green),
-                ),
+                Span::styled(format!("  {}", truncated), Style::default().fg(p.success)),
             ];
             // Persistent cooldown annotations — the /ctx-viz equivalent of
             // the transient status-row badges, so users can see *why* an
@@ -328,7 +327,7 @@ pub fn render_context_viz(
                 for (kind, secs) in annotations {
                     spans.push(Span::styled(
                         format!(" ({}-cooldown {}s)", kind, secs),
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(p.warning),
                     ));
                 }
             }
@@ -341,16 +340,16 @@ pub fn render_context_viz(
             match clawde_api::providers::free::liveness_of(upstream_id) {
                 clawde_api::providers::free::Liveness::Gone => spans.push(Span::styled(
                     " (model retired)".to_string(),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(p.error),
                 )),
                 clawde_api::providers::free::Liveness::Unauthorized => spans.push(Span::styled(
                     " (model blocked)".to_string(),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(p.error),
                 )),
                 clawde_api::providers::free::Liveness::RateLimited { .. } => {
                     spans.push(Span::styled(
                         " (capped)".to_string(),
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(p.warning),
                     ));
                 }
                 _ => {}
@@ -420,7 +419,7 @@ pub fn render_context_viz(
             }
             lines.push(Line::from(vec![Span::styled(
                 detail,
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             )]));
         }
 
@@ -431,9 +430,7 @@ pub fn render_context_viz(
     if let Some(insp) = thinking {
         lines.push(Line::from(vec![Span::styled(
             " Thinking",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
 
         let mode = match insp.mode {
@@ -443,30 +440,30 @@ pub fn render_context_viz(
         };
         lines.push(Line::from(vec![Span::styled(
             format!(" Mode: {mode}"),
-            Style::default().fg(Color::White),
+            Style::default().fg(p.text_light),
         )]));
         if let Some(ref wp) = insp.wire_param {
             lines.push(Line::from(vec![Span::styled(
                 format!(" Wire: {wp}"),
-                Style::default().fg(Color::White),
+                Style::default().fg(p.text_light),
             )]));
         }
         if let Some(budget) = insp.effective_budget {
             lines.push(Line::from(vec![Span::styled(
                 format!(" Budget: {budget} tokens"),
-                Style::default().fg(Color::White),
+                Style::default().fg(p.text_light),
             )]));
         }
         if let Some(cap) = insp.max_tokens_cap {
             lines.push(Line::from(vec![Span::styled(
                 format!(" Max tokens cap: {cap}"),
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             )]));
         }
         if let Some(ctx) = insp.context_window {
             lines.push(Line::from(vec![Span::styled(
                 format!(" Context window: {}", format_tokens(ctx as u64)),
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             )]));
         }
         let caps = match (insp.tool_calling, insp.vision) {
@@ -477,12 +474,12 @@ pub fn render_context_viz(
         };
         lines.push(Line::from(vec![Span::styled(
             format!(" Capabilities: {caps}"),
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         )]));
         for w in &insp.warnings {
             lines.push(Line::from(vec![Span::styled(
                 format!(" \u{26a0} {w}"),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(p.warning),
             )]));
         }
         if let Some(ref lr) = insp.last_response {
@@ -497,9 +494,9 @@ pub fn render_context_viz(
                     lr.stop_reason.as_deref().unwrap_or("-")
                 ),
                 Style::default().fg(if diag.is_empty() {
-                    CLAWDE_MUTED
+                    p.disabled
                 } else {
-                    Color::Yellow
+                    p.warning
                 }),
             )]));
         }
@@ -510,9 +507,7 @@ pub fn render_context_viz(
     if !key_ring_rows.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             " Key health",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
 
         // Column header
@@ -521,18 +516,18 @@ pub fn render_context_viz(
                 "  {:<16} {:>5} {:>5} {:>5} {:>7}",
                 "Provider", "Keys", "Tok%", "Req%", "Retry"
             ),
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         )]));
 
         for row in &key_ring_rows {
             let keys_color = if row.total == 0 {
-                CLAWDE_MUTED
+                p.disabled
             } else if row.active == 0 {
-                Color::Red
+                p.error
             } else if row.active < row.total {
-                Color::Yellow
+                p.warning
             } else {
-                Color::Green
+                p.success
             };
 
             let keys_text = if row.total == 0 {
@@ -561,9 +556,9 @@ pub fn render_context_viz(
             };
 
             let row_style = if row.total == 0 {
-                Style::default().fg(CLAWDE_MUTED)
+                Style::default().fg(p.disabled)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(p.text_light)
             };
 
             lines.push(Line::from(vec![
@@ -586,12 +581,10 @@ pub fn render_context_viz(
     if free_task_sort != crate::model_picker::FreeTask::All {
         lines.push(Line::from(vec![Span::styled(
             " Free model sort",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
         lines.push(Line::from(vec![
-            Span::styled("  Task: ", Style::default().fg(Color::White)),
+            Span::styled("  Task: ", Style::default().fg(p.text_light)),
             Span::styled(
                 free_task_sort.label(),
                 Style::default()
@@ -600,7 +593,7 @@ pub fn render_context_viz(
             ),
             Span::styled(
                 "  (rows pre-sorted; 1-7 jumps in /models)",
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             ),
         ]));
         lines.push(Line::from(""));
@@ -610,31 +603,26 @@ pub fn render_context_viz(
     if let Some(gh) = clawde_core::github::last_rate_limit() {
         lines.push(Line::from(vec![Span::styled(
             " GitHub API",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
 
         let gh_color = if gh.remaining == 0 {
-            Color::Red
+            p.error
         } else if gh.remaining <= 5 {
-            Color::Yellow
+            p.warning
         } else {
-            Color::Green
+            p.success
         };
         let reset_text =
             clawde_core::github::format_reset(gh.reset_unix, clawde_core::github::unix_now());
 
         lines.push(Line::from(vec![
-            Span::styled("  Requests: ", Style::default().fg(Color::White)),
+            Span::styled("  Requests: ", Style::default().fg(p.text_light)),
             Span::styled(
                 format!("{} / {}", gh.remaining, gh.limit),
                 Style::default().fg(gh_color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!("  ({reset_text})"),
-                Style::default().fg(CLAWDE_MUTED),
-            ),
+            Span::styled(format!("  ({reset_text})"), Style::default().fg(p.disabled)),
         ]));
 
         lines.push(Line::from(""));
@@ -652,14 +640,12 @@ pub fn render_context_viz(
 
         lines.push(Line::from(vec![Span::styled(
             " Firecrawl keys",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
 
         lines.push(Line::from(vec![Span::styled(
             format!("  {:<16} {:>5} {:>7}", "Key", "Status", "Retry"),
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         )]));
 
         for key in fc_keys.iter() {
@@ -670,24 +656,24 @@ pub fn render_context_viz(
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("  {:<16}", truncate_name(&preview, 16)),
-                        Style::default().fg(Color::White),
+                        Style::default().fg(p.text_light),
                     ),
-                    Span::styled(" EXHAU", Style::default().fg(Color::Red)),
+                    Span::styled(" EXHAU", Style::default().fg(p.error)),
                     Span::styled(
                         format!(" {:>6}s", remaining),
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(p.warning),
                     ),
                 ]));
             } else {
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("  {:<16}", truncate_name(&preview, 16)),
-                        Style::default().fg(Color::White),
+                        Style::default().fg(p.text_light),
                     ),
-                    Span::styled(" ACTIVE", Style::default().fg(Color::Green)),
+                    Span::styled(" ACTIVE", Style::default().fg(p.success)),
                     Span::styled(
                         format!(" {:>6}", "\u{2014}"),
-                        Style::default().fg(CLAWDE_MUTED),
+                        Style::default().fg(p.disabled),
                     ),
                 ]));
             }
@@ -698,24 +684,22 @@ pub fn render_context_viz(
     // -- Messages ---------------------------------------------------------------
     lines.push(Line::from(vec![Span::styled(
         " Messages",
-        Style::default()
-            .fg(CLAWDE_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
     )]));
 
     lines.push(Line::from(vec![
-        Span::styled("  Total:     ", Style::default().fg(Color::White)),
+        Span::styled("  Total:     ", Style::default().fg(p.text_light)),
         Span::styled(
             msg_total.to_string(),
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("  User:      ", Style::default().fg(Color::White)),
+        Span::styled("  User:      ", Style::default().fg(p.text_light)),
         Span::styled(msg_user.to_string(), Style::default()),
-        Span::styled("  Assistant: ", Style::default().fg(Color::White)),
+        Span::styled("  Assistant: ", Style::default().fg(p.text_light)),
         Span::styled(msg_assistant.to_string(), Style::default()),
-        Span::styled("  Tool calls: ", Style::default().fg(Color::White)),
+        Span::styled("  Tool calls: ", Style::default().fg(p.text_light)),
         Span::styled(tool_calls.to_string(), Style::default()),
     ]));
 
@@ -725,12 +709,10 @@ pub fn render_context_viz(
     // Free sessions price at $0.00 — hide the readout entirely when zero.
     if cost_usd > 0.0 {
         lines.push(Line::from(vec![
-            Span::styled(" Session cost:  ", Style::default().fg(Color::White)),
+            Span::styled(" Session cost:  ", Style::default().fg(p.text_light)),
             Span::styled(
                 format!("${:.4}", cost_usd),
-                Style::default()
-                    .fg(CLAWDE_ACCENT)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
         ]));
     }
@@ -759,7 +741,7 @@ pub fn render_context_viz(
     Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((scroll as u16, 0))
-        .style(Style::default().bg(CLAWDE_PANEL_BG))
+        .style(Style::default().bg(p.panel_bg))
         .render(inner, frame.buffer_mut());
 
     // Thin vertical scrollbar along the body's right edge when content
@@ -775,23 +757,14 @@ pub fn render_context_viz(
         );
     }
 
-    let footer_hint = if max_scroll > 0 {
-        format!(
-            " \u{2191}\u{2193}/j/k/pgup/pgdn scroll \u{00b7} {}/{} \u{00b7} enter/esc close",
-            scroll + 1,
-            total_rows
-        )
-    } else {
-        " enter/esc close".to_string()
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            footer_hint,
-            Style::default()
-                .fg(CLAWDE_MUTED)
-                .add_modifier(Modifier::ITALIC),
-        )])),
+    render_popup_footer(
+        frame,
         layout.footer_area,
+        &[
+            ("\u{2191}\u{2193}/j/k", "scroll"),
+            ("pgup/pgdn", "page"),
+            ("enter/esc", "close"),
+        ],
     );
 }
 
@@ -804,13 +777,14 @@ fn upstream_dot(
     health: &HashMap<&str, (usize, usize, Option<u64>)>,
     cooldowns: &HashMap<&str, Vec<(&str, u64)>>,
 ) -> (char, Color) {
+    let p = current_palette();
     if cooldowns.contains_key(id) {
-        return ('\u{25cb}', Color::Red); // ○
+        return ('\u{25cb}', p.error); // ○
     }
     match health.get(id) {
-        Some((active, total, _)) if *total > 0 && *active == 0 => ('\u{25cb}', Color::Red),
-        Some((active, total, _)) if *total > 0 && *active < *total => ('\u{25d0}', Color::Yellow), // ◐
-        _ => ('\u{25cf}', Color::Green), // ●
+        Some((active, total, _)) if *total > 0 && *active == 0 => ('\u{25cb}', p.error),
+        Some((active, total, _)) if *total > 0 && *active < *total => ('\u{25d0}', p.warning), // ◐
+        _ => ('\u{25cf}', p.success),                                                          // ●
     }
 }
 
@@ -832,11 +806,12 @@ pub fn key_ring_rows_from_registry(reg: &clawde_api::ProviderRegistry) -> Vec<Ke
 }
 
 fn pct_color(pct: Option<f32>) -> Color {
+    let pal = current_palette();
     match pct {
-        Some(p) if p > 0.90 => Color::Red,
-        Some(p) if p > 0.70 => Color::Yellow,
-        Some(_) => Color::Green,
-        None => CLAWDE_MUTED,
+        Some(v) if v > 0.90 => pal.error,
+        Some(v) if v > 0.70 => pal.warning,
+        Some(_) => pal.success,
+        None => pal.disabled,
     }
 }
 

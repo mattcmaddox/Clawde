@@ -23,8 +23,11 @@ Deep links select a style and state: `#target/0`, `#a/0`, `#b/1`, `#c/2`.
 The target model uses Clawde green (`CLAWDE_ACCENT`, `#39d353`) as its default
 accent. The mockup's Accent row mirrors the `/color` options (named colors plus
 `#RGB`/`#RRGGBB`) and stays wired to the preview; the target model uses the same
-accent everywhere, and Style C follows it as the theme palette accent. The page
-serves from `docs/popup-model/`; it has no external assets.
+accent everywhere, and Style C follows it as the theme palette accent. In the
+real TUI the default theme accent is now the same green, and the active theme's
+`palette.accent` controls popup accents (change it with `/theme`). `/color`
+still changes only the prompt bar in the CLI. The page serves from
+`docs/popup-model/`; it has no external assets.
 
 ## High-priority bug fixes (December 2026)
 
@@ -233,6 +236,38 @@ came from.
 
 The target is one borderless panel language that matches the current
 `vault_dialog` / `begin_modal_frame` direction and adaptable to every popup.
+
+### Refactor status (December 2026, started)
+
+The style C / themed modal family now uses the unified frame kit in
+`crates/tui/src/overlays.rs`:
+
+- `begin_modal_frame` and `begin_modal_buf` draw the accent rule along the top
+  edge of the panel and fill the panel with `current_palette().panel_bg`.
+- `render_popup_header` / `render_popup_header_buf` draw the accent-bold title
+  with a dim right meta hint; `PopupTone::Danger` switches the title to
+  `palette.error`.
+- `render_popup_footer` / `render_popup_footer_buf` render hints in one
+  grammar: bold key, dim label, ` · ` separators (`enter save · esc cancel`).
+- `render_popup_message` / `render_popup_message_buf` provide the one-line
+  message slot with `Error`, `Success`, `Warning`, and `Helper` kinds.
+- Width tokens: `POPUP_WIDTH_COMPACT` (56), `POPUP_WIDTH_STANDARD` (72),
+  `POPUP_WIDTH_WIDE` (92).
+- `ColorPalette::default_theme().accent` is Clawde green (`#39d353`); other
+  themes keep their own accent and every migrated popup follows it.
+
+Migrated in this first pass: `export_dialog`, `import_config_dialog`,
+`theme_screen`, `mode_panel`, `theme_creator`, `context_viz`, `paste_viewer`,
+the help overlay, and the keybindings overlay (frame, header, footer, palette).
+The buf-rendered style C popups `hooks_config_menu`, `agents_view`,
+`diff_viewer`, and `stats_dialog` now use the shared header/frame; their bodies
+still use the fixed `CLAWDE_*` constants and need token conversion.
+
+Still open: migrate style A and style B popups to the kit; add a neutral
+`selected_bg` palette token for list/button selection; convert the four buf
+popup bodies to palette tokens; move notices and validation errors into the
+shared message slot; adopt width tokens everywhere; and generate footer hints
+from the active keybindings.
 
 ### Anatomy
 

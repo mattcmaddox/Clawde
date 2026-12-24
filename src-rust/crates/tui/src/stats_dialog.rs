@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_modal_title_buf, CLAWDE_ACCENT, CLAWDE_MUTED,
-    CLAWDE_PANEL_BG,
+    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
+    CLAWDE_MUTED, CLAWDE_PANEL_BG,
 };
 
 // ---------------------------------------------------------------------------
@@ -646,7 +646,13 @@ pub fn render_stats_dialog(state: &StatsDialogState, area: Rect, buf: &mut Buffe
     }
 
     let layout = begin_modal_buf(buf, area, 92, 30, 2, 1);
-    render_modal_title_buf(buf, layout.header_area, "Cost & stats", "esc");
+    render_popup_header_buf(
+        buf,
+        layout.header_area,
+        "Cost & stats",
+        "esc",
+        PopupTone::Normal,
+    );
 
     let content_area = layout.body_area;
 

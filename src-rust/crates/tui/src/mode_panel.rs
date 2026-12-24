@@ -10,14 +10,15 @@
 use std::path::Path;
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::overlays::{
-    begin_modal_frame, modal_header_line_area, render_modal_title_frame, render_scrollbar,
+    begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header,
+    render_scrollbar, PopupTone, POPUP_WIDTH_WIDE,
 };
 use crate::theme_colors::current_palette;
 
@@ -183,8 +184,14 @@ pub fn render_mode_panel(frame: &mut Frame, panel: &ModePanel, area: Rect) {
     let p = current_palette();
     let shown = panel.modes.len().min(MODE_PICK_VIEWPORT);
     let rows = ((shown as u16 * 2) + 2).min(area.height.saturating_sub(6));
-    let layout = begin_modal_frame(frame, area, 86, rows + 6, 2, 1);
-    render_modal_title_frame(frame, layout.header_area, "Choose a mode", "esc");
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_WIDE, rows + 6, 2, 1);
+    render_popup_header(
+        frame,
+        layout.header_area,
+        "Choose a mode",
+        "esc",
+        PopupTone::Normal,
+    );
 
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         let subtitle = if panel.modes.len() > MODE_PICK_VIEWPORT {
@@ -212,15 +219,11 @@ pub fn render_mode_panel(frame: &mut Frame, panel: &ModePanel, area: Rect) {
         let is_selected = real_i == panel.selected_idx;
         let bg = if is_selected { p.accent } else { p.panel_bg };
         let fg = if is_selected {
-            Color::White
+            p.panel_bg
         } else {
             p.text_light
         };
-        let desc_fg = if is_selected {
-            Color::Rgb(232, 235, 244)
-        } else {
-            p.disabled
-        };
+        let desc_fg = if is_selected { p.panel_bg } else { p.disabled };
 
         let mut row_spans: Vec<Span> = Vec::new();
         row_spans.push(Span::styled(" ", Style::default().bg(bg)));
@@ -270,6 +273,15 @@ pub fn render_mode_panel(frame: &mut Frame, panel: &ModePanel, area: Rect) {
             MODE_PICK_VIEWPORT,
         );
     }
+    render_popup_footer(
+        frame,
+        layout.footer_area,
+        &[
+            ("j/k/h/l", "navigate"),
+            ("enter", "apply"),
+            ("esc", "close"),
+        ],
+    );
 }
 
 #[cfg(test)]

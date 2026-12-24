@@ -77,7 +77,9 @@ impl ColorPalette {
             info: Color::Cyan,
             action: Color::Cyan,
             disabled: Color::Rgb(110, 110, 118),
-            accent: Color::Rgb(233, 30, 99),
+            // Clawde green (`ACCENT_BUILD`, #39d353) is the default popup and
+            // UI accent. Themes replace it via `palette.accent`.
+            accent: Color::Rgb(57, 211, 83),
             secondary_accent: Color::Rgb(233, 30, 99),
             panel_bg: Color::Rgb(20, 20, 28),
             text_light: Color::Rgb(235, 235, 240),
@@ -552,6 +554,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn default_theme_accent_is_clawde_green() {
+        let pal = ColorPalette::for_theme("default");
+        assert_eq!(pal.accent, Color::Rgb(57, 211, 83));
     }
 
     #[test]
