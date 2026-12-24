@@ -17,6 +17,7 @@ mod build;
 mod codex_oauth_flow;
 mod diagnostics;
 mod disk_hygiene;
+mod gateway_cmd;
 mod katban;
 mod oauth_flow;
 mod upgrade;
@@ -592,6 +593,9 @@ Security:
   Non-loopback binds are rejected by default. Use --allow-non-loopback to
   bind elsewhere (e.g. behind an authenticated tunnel). Set CLAWDE_GATEWAY_KEY
   or use --key to configure the bearer key.
+
+Manage the systemd user service and key from the terminal with
+`clawde gateway help` (or run `/gateway` in the TUI).
 "#;
 
 /// Run the OpenAI-compatible gateway (`clawde serve`).
@@ -1138,7 +1142,7 @@ async fn main() -> anyhow::Result<()> {
     // vault must not make them fail or wait on Argon2id.
     let skips_vault = matches!(
         raw_args.get(1).map(String::as_str),
-        Some("upgrade" | "update" | "build" | "diagnostics")
+        Some("upgrade" | "update" | "build" | "diagnostics" | "gateway")
     );
     if !wants_help && !skips_vault {
         vault_cmd::early_unlock(vault_password_file.as_deref())?;
@@ -1283,6 +1287,12 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         return katban::run_catchat_command(&raw_args[2..]).await;
+    }
+
+    // Fast-path: `clawde gateway` — manage the gateway settings and its
+    // systemd user service. Plain management commands, so no credentials.
+    if raw_args.get(1).map(|s| s.as_str()) == Some("gateway") {
+        return gateway_cmd::run(&raw_args[2..]);
     }
 
     // Fast-path: `clawde serve` — start the OpenAI-compatible gateway.

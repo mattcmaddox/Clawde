@@ -130,6 +130,21 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
+/// OpenAI-compatible base URL clients use for the configured listen address.
+pub fn client_url(listen: &str) -> String {
+    let Some(port) = listen_port(listen) else {
+        return format!("http://{}/v1", listen.trim());
+    };
+    if is_lan_listen(listen) {
+        match local_ipv4() {
+            Some(ip) => format!("http://{ip}:{port}/v1"),
+            None => format!("http://<host-ip>:{port}/v1"),
+        }
+    } else {
+        format!("http://127.0.0.1:{port}/v1")
+    }
+}
+
 /// `$XDG_CONFIG_HOME/systemd/user`, falling back to `~/.config/systemd/user`.
 pub fn systemd_user_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
@@ -236,11 +251,17 @@ pub fn is_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Write the unit, reload systemd, enable it at boot, and (re)start it.
-pub fn install_and_start(exe: &Path) -> Result<PathBuf, String> {
+/// Write the unit, reload systemd, and enable it at boot. Does not start it.
+pub fn install_and_enable(exe: &Path) -> Result<PathBuf, String> {
     let path = write_unit(exe)?;
     systemctl_checked(&["daemon-reload"])?;
     systemctl_checked(&["enable", SERVICE_NAME])?;
+    Ok(path)
+}
+
+/// Write the unit, reload systemd, enable it at boot, and (re)start it.
+pub fn install_and_start(exe: &Path) -> Result<PathBuf, String> {
+    let path = install_and_enable(exe)?;
     systemctl_checked(&["restart", SERVICE_NAME])?;
     Ok(path)
 }
@@ -374,6 +395,19 @@ mod tests {
         assert_eq!(path, dir.path().join(SERVICE_NAME));
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("ExecStart=/bin/clawde serve"));
+    }
+
+    #[test]
+    fn client_url_uses_loopback_for_loopback_listen() {
+        assert_eq!(client_url("127.0.0.1:8792"), "http://127.0.0.1:8792/v1");
+        assert_eq!(client_url("localhost:9000"), "http://127.0.0.1:9000/v1");
+    }
+
+    #[test]
+    fn client_url_uses_port_for_lan_listen() {
+        let url = client_url("0.0.0.0:8792");
+        assert!(url.starts_with("http://"), "{url}");
+        assert!(url.ends_with(":8792/v1"), "{url}");
     }
 
     #[test]

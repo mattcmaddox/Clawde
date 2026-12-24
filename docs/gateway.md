@@ -78,6 +78,30 @@ A bearer key is required for every endpoint except `/healthz`; requests
 without a configured key get `401 authentication_error`. For personal LAN
 use, one unrestricted key in `gateway.allowedKeys` is the simplest option.
 
+## Manage from the terminal
+
+`clawde gateway` drives the same settings and systemd user unit from a
+shell:
+
+```bash
+clawde gateway status
+clawde gateway setup
+clawde gateway install
+clawde gateway start
+clawde gateway stop
+clawde gateway restart
+clawde gateway key show --reveal
+clawde gateway key rotate
+clawde gateway lan on
+```
+
+`status` prints the service state, listen address, client URL, masked key,
+and unit path. `setup` creates a key if needed, binds `0.0.0.0:8792`, and
+installs and starts the service. `install` writes the unit for the running
+`clawde` binary (or `--binary PATH`) and starts it; add `--no-start` to only
+write and enable the unit. `key rotate` prints the new key and restarts an
+active service. Run `clawde gateway help` for the full list.
+
 ## Endpoints
 
 | Endpoint | Auth | Description |
