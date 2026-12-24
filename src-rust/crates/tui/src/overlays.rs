@@ -2334,6 +2334,7 @@ fn context_label(ctx: &clawde_core::keybindings::KeyContext) -> &'static str {
         KeyContext::Keybindings => "/keybindings Overlay",
         KeyContext::PasteViewer => "Paste Viewer",
         KeyContext::KatbanControls => "Katban Controls",
+        KeyContext::GatewayDialog => "/gateway Popup",
         KeyContext::AgentsMenu => "/agents Menu",
         KeyContext::TextEditor => "Text Editor",
         KeyContext::SessionBrowser => "Session Browser",

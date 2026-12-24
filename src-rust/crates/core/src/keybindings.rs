@@ -94,6 +94,9 @@ pub enum KeyContext {
     /// (`select` submits the seeded `/katban` command, `cancel` just closes).
     /// The menu has no text entry, so `j`/`k` are unconditional.
     KatbanControls,
+    /// The `/gateway` popup. No text entry, so arrows and j/k navigate
+    /// unconditionally; `select` runs the highlighted gateway action.
+    GatewayDialog,
     /// The `/agents` popup. A dedicated context (not `Select`) because the menu
     /// owns three actions a generic list does not have — `activate`, `edit` and
     /// `delete` — and `Select` is shared with dialogs where those letters must
@@ -610,6 +613,18 @@ pub fn default_bindings() -> Vec<ParsedBinding> {
         ("home", "first", KeyContext::KatbanControls),
         ("end", "last", KeyContext::KatbanControls),
         ("enter", "select", KeyContext::KatbanControls),
+        // ========== GATEWAY POPUP (/gateway) ==========
+        // No text entry, so vim j/k are unconditional navigation. `select`
+        // runs the highlighted action (setup, key rotation, service control).
+        ("escape", "cancel", KeyContext::GatewayDialog),
+        ("q", "cancel", KeyContext::GatewayDialog),
+        ("up", "prev", KeyContext::GatewayDialog),
+        ("k", "prev", KeyContext::GatewayDialog),
+        ("down", "next", KeyContext::GatewayDialog),
+        ("j", "next", KeyContext::GatewayDialog),
+        ("home", "first", KeyContext::GatewayDialog),
+        ("end", "last", KeyContext::GatewayDialog),
+        ("enter", "select", KeyContext::GatewayDialog),
         // `/agents` popup: list → detail → editor, plus the two actions that
         // make it a CRUD surface. `d` only arms a confirmation; it never
         // deletes on the first press.

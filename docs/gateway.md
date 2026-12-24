@@ -61,6 +61,23 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
+## Set up from the TUI
+
+Run `/gateway` in Clawde to set up and control the gateway without editing
+files. The popup shows the service state, listen address, bearer key, and
+base URL. **Set up LAN gateway** generates a bearer key when none exists,
+binds `0.0.0.0:8792`, writes
+`~/.config/systemd/user/clawde-gateway.service` for the running binary,
+reloads systemd, enables the unit, and starts it. No sudo password is needed:
+the unit is a systemd user service. With lingering enabled
+(`loginctl enable-linger`) it starts at boot. The same popup can generate a
+new key, toggle LAN/loopback access, install or update the unit, and
+start/restart/stop the service.
+
+A bearer key is required for every endpoint except `/healthz`; requests
+without a configured key get `401 authentication_error`. For personal LAN
+use, one unrestricted key in `gateway.allowedKeys` is the simplest option.
+
 ## Endpoints
 
 | Endpoint | Auth | Description |

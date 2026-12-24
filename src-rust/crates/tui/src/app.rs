@@ -1752,6 +1752,8 @@ pub struct App {
     pub katban_controls: crate::katban_controls::KatbanControlsState,
     /// /chat Cat Chat popup (guest-link manager: list, new password, delete).
     pub cat_chat: crate::cat_chat::CatChatState,
+    /// /gateway popup (LAN setup, bearer key, systemd user service).
+    pub gateway_dialog: crate::gateway_dialog::GatewayDialogState,
     /// Device code / browser auth dialog (GitHub Copilot device flow, Anthropic OAuth).
     pub device_auth_dialog: crate::device_auth_dialog::DeviceAuthDialogState,
     /// When set, the main loop should spawn the async auth task for this provider.
@@ -2533,6 +2535,7 @@ impl App {
             ollama_discovery_last_result: None,
             katban_controls: crate::katban_controls::KatbanControlsState::default(),
             cat_chat: crate::cat_chat::CatChatState::default(),
+            gateway_dialog: crate::gateway_dialog::GatewayDialogState::new(),
             device_auth_dialog: crate::device_auth_dialog::DeviceAuthDialogState::new(),
             device_auth_pending: None,
             provider_registry: None,
@@ -6321,6 +6324,11 @@ impl App {
                 self.cat_chat.open();
                 true
             }
+            "gateway" => {
+                // Gateway: LAN setup, bearer key, systemd user service.
+                self.gateway_dialog.open();
+                true
+            }
             "export" => {
                 self.export_dialog.open();
                 true
@@ -6386,6 +6394,7 @@ impl App {
         self.command_palette.close();
         self.katban_controls.close();
         self.cat_chat.close();
+        self.gateway_dialog.close();
         self.key_input_dialog.close();
         self.vault_dialog.close();
         self.custom_provider_dialog.close();
@@ -6478,6 +6487,7 @@ impl App {
             || self.command_palette.visible
             || self.katban_controls.visible
             || self.cat_chat.visible
+            || self.gateway_dialog.visible
             || self.elicitation.visible
             || self.model_picker.visible
             || self.effort_picker.visible
@@ -9579,6 +9589,12 @@ impl App {
             return self.handle_katban_controls_navigation(&key);
         }
 
+        // Gateway popup (/gateway). Keys resolve through
+        // `KeyContext::GatewayDialog`.
+        if self.gateway_dialog.visible {
+            return self.handle_gateway_dialog_navigation(&key);
+        }
+
         // Cat Chat popup (/chat)
         if self.cat_chat.visible {
             match key.code {
@@ -11310,6 +11326,8 @@ impl App {
             KeyContext::TextEditor
         } else if self.katban_controls.visible {
             KeyContext::KatbanControls
+        } else if self.gateway_dialog.visible {
+            KeyContext::GatewayDialog
         } else if self.keys_dialog.visible {
             KeyContext::KeysDialog
         } else if self.models_menu.visible {
@@ -13403,6 +13421,11 @@ impl App {
             if r.area() > 0 {
                 return Some(r);
             }
+        } else if self.gateway_dialog.visible {
+            let r = self.gateway_dialog.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
         } else if self.routing_dialog.visible {
             let r = self.routing_dialog.last_rect.get();
             if r.area() > 0 {
@@ -13898,6 +13921,22 @@ impl App {
     /// interactive loop submits a prompt only when no modal is open
     /// (`crates/cli/src/main.rs`), so the run lands on the next Enter, after
     /// the menu has closed.
+    fn handle_gateway_dialog_navigation(&mut self, key: &KeyEvent) -> bool {
+        let Some(action) = self.resolve_dialog_action(key, &KeyContext::GatewayDialog) else {
+            return false;
+        };
+        match action.as_str() {
+            "cancel" => self.gateway_dialog.close(),
+            "prev" => self.gateway_dialog.select_prev(),
+            "next" => self.gateway_dialog.select_next(),
+            "first" => self.gateway_dialog.select_first(),
+            "last" => self.gateway_dialog.select_last(),
+            "select" => self.gateway_dialog.activate_selected(),
+            _ => {}
+        }
+        false
+    }
+
     fn handle_katban_controls_navigation(&mut self, key: &KeyEvent) -> bool {
         let Some(action) = self.resolve_dialog_action(key, &KeyContext::KatbanControls) else {
             return false;
@@ -14220,6 +14259,7 @@ impl App {
             || self.command_palette.visible
             || self.katban_controls.visible
             || self.cat_chat.visible
+            || self.gateway_dialog.visible
             || self.elicitation.visible
             || self.model_picker.visible
             || self.effort_picker.visible
@@ -21840,6 +21880,17 @@ mod tests {
             Some(value) => std::env::set_var("CLAWDE_HOME", value),
             None => std::env::remove_var("CLAWDE_HOME"),
         }
+    }
+
+    #[test]
+    fn test_gateway_slash_opens_popup_and_esc_closes() {
+        let mut app = make_app();
+        app.handle_key_event(press_key(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.prompt_input.replace_text("/gateway".to_string());
+        assert!(app.intercept_slash_command("gateway"));
+        assert!(app.gateway_dialog.visible);
+        app.handle_key_event(press_key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.gateway_dialog.visible);
     }
 
     #[test]

@@ -104,6 +104,7 @@ pub const PROMPT_COMMANDS: &[PromptCommand] = &[
     PromptCommand { name: "session", description: "Browse and manage sessions", category: "Session", tui_only: false },
     PromptCommand { name: "settings", description: "Open settings", category: "Workspace", tui_only: false },
     PromptCommand { name: "stats", description: "Open token and cost stats", category: "Diagnostics", tui_only: false },
+    PromptCommand { name: "gateway", description: "Set up and control the LAN gateway service", category: "Model & Provider", tui_only: true },
     PromptCommand { name: "survey", description: "Open session feedback survey", category: "Tools", tui_only: true },
     PromptCommand { name: "theme", description: "Open the theme picker", category: "Workspace", tui_only: false },
     PromptCommand { name: "ultrareview", description: "Run an exhaustive multi-dimensional code review", category: "Commands", tui_only: false },

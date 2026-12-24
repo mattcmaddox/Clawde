@@ -1296,6 +1296,11 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         crate::cat_chat::render_cat_chat(frame, &app.cat_chat);
     }
 
+    // /gateway popup (LAN setup, bearer key, systemd user service)
+    if app.gateway_dialog.visible {
+        crate::gateway_dialog::render_gateway_dialog(frame, &app.gateway_dialog);
+    }
+
     // MCP elicitation dialog (highest priority modal — rendered last to sit on top)
     if app.elicitation.visible {
         render_elicitation_dialog(
