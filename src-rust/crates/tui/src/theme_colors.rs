@@ -27,6 +27,8 @@ pub struct ColorPalette {
     pub secondary_accent: Color,
     /// The main panel/dialog background colour.
     pub panel_bg: Color,
+    /// Neutral selected-row / focused-option background.
+    pub selected_bg: Color,
     /// Text on dark backgrounds
     pub text_light: Color,
     /// Text on light backgrounds
@@ -82,6 +84,7 @@ impl ColorPalette {
             accent: Color::Rgb(57, 211, 83),
             secondary_accent: Color::Rgb(233, 30, 99),
             panel_bg: Color::Rgb(20, 20, 28),
+            selected_bg: Color::Rgb(55, 55, 90),
             text_light: Color::Rgb(235, 235, 240),
             text_dark: Color::Black,
             border: Color::DarkGray,
@@ -105,6 +108,7 @@ impl ColorPalette {
             accent: Color::Rgb(100, 181, 246),
             secondary_accent: Color::Rgb(229, 57, 53),
             panel_bg: Color::Rgb(33, 33, 33),
+            selected_bg: Color::Rgb(60, 63, 78),
             text_light: Color::Rgb(229, 229, 229),
             text_dark: Color::Rgb(33, 33, 33),
             border: Color::Rgb(66, 66, 66),
@@ -128,6 +132,7 @@ impl ColorPalette {
             accent: Color::Blue,
             secondary_accent: Color::Rgb(194, 24, 91),
             panel_bg: Color::White,
+            selected_bg: Color::Rgb(70, 90, 120),
             text_light: Color::White,
             text_dark: Color::Black,
             border: Color::Rgb(189, 189, 189),
@@ -151,6 +156,7 @@ impl ColorPalette {
             accent: Color::Rgb(38, 139, 210),
             secondary_accent: Color::Rgb(108, 113, 196),
             panel_bg: Color::Rgb(0, 43, 54),
+            selected_bg: Color::Rgb(20, 70, 84),
             text_light: Color::Rgb(131, 148, 150),
             text_dark: Color::Rgb(0, 43, 54),
             border: Color::Rgb(7, 54, 66),
@@ -174,6 +180,7 @@ impl ColorPalette {
             accent: Color::Rgb(136, 192, 208),
             secondary_accent: Color::Rgb(191, 97, 106),
             panel_bg: Color::Rgb(46, 52, 64),
+            selected_bg: Color::Rgb(59, 66, 82),
             text_light: Color::Rgb(236, 239, 244),
             text_dark: Color::Rgb(46, 52, 64),
             border: Color::Rgb(67, 76, 94),
@@ -197,6 +204,7 @@ impl ColorPalette {
             accent: Color::Rgb(139, 233, 253),
             secondary_accent: Color::Rgb(189, 147, 249),
             panel_bg: Color::Rgb(40, 42, 54),
+            selected_bg: Color::Rgb(68, 71, 90),
             text_light: Color::Rgb(248, 248, 242),
             text_dark: Color::Rgb(40, 42, 54),
             border: Color::Rgb(68, 71, 90),
@@ -220,6 +228,7 @@ impl ColorPalette {
             accent: Color::Rgb(102, 217, 239),
             secondary_accent: Color::Rgb(249, 38, 114),
             panel_bg: Color::Rgb(39, 40, 34),
+            selected_bg: Color::Rgb(62, 63, 54),
             text_light: Color::Rgb(248, 248, 242),
             text_dark: Color::Rgb(39, 40, 34),
             border: Color::Rgb(75, 75, 75),
@@ -243,6 +252,7 @@ impl ColorPalette {
             accent: Color::Rgb(0, 150, 200), // Blue accent
             secondary_accent: Color::Rgb(180, 140, 255), // Purple accent
             panel_bg: Color::Rgb(18, 18, 18),
+            selected_bg: Color::Rgb(50, 50, 50),
             text_light: Color::Rgb(220, 220, 220),
             text_dark: Color::Rgb(40, 40, 40),
             border: Color::Rgb(100, 100, 100),
@@ -266,6 +276,7 @@ impl ColorPalette {
             accent: Color::Rgb(203, 166, 247), // Catppuccin mauve
             secondary_accent: Color::Rgb(245, 194, 231), // Catppuccin pink
             panel_bg: Color::Rgb(30, 30, 46),
+            selected_bg: Color::Rgb(69, 71, 90),
             text_light: Color::Rgb(205, 214, 244),
             text_dark: Color::Rgb(30, 30, 46),
             border: Color::Rgb(69, 71, 90),
@@ -308,6 +319,9 @@ impl ColorPalette {
             panel_bg: color("panel_bg")
                 .or_else(|_| color("text_dark"))
                 .unwrap_or(Color::Rgb(20, 20, 28)),
+            selected_bg: color("selected_bg")
+                .or_else(|_| color("accent"))
+                .unwrap_or(Color::Rgb(55, 55, 90)),
             text_light: color("text_light")?,
             text_dark: color("text_dark")?,
             border: color("border")?,
@@ -346,6 +360,7 @@ impl ColorPalette {
             "accent": color_to_json(self.accent),
             "secondary_accent": color_to_json(self.secondary_accent),
             "panel_bg": color_to_json(self.panel_bg),
+            "selected_bg": color_to_json(self.selected_bg),
             "text_light": color_to_json(self.text_light),
             "text_dark": color_to_json(self.text_dark),
             "border": color_to_json(self.border),
@@ -544,6 +559,7 @@ mod tests {
                 ("effort", pal.effort),
                 ("routing", pal.routing),
                 ("vim_hint", pal.vim_hint),
+                ("selected_bg", pal.selected_bg),
             ] {
                 assert_ne!(
                     value,
@@ -574,6 +590,7 @@ mod tests {
             ("effort", pal.effort),
             ("routing", pal.routing),
             ("vim_hint", pal.vim_hint),
+            ("selected_bg", pal.selected_bg),
         ] {
             assert_eq!(
                 color_from_json(v.get(key).unwrap()),

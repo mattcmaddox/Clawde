@@ -253,6 +253,9 @@ The style C / themed modal family now uses the unified frame kit in
   message slot with `Error`, `Success`, `Warning`, and `Helper` kinds.
 - Width tokens: `POPUP_WIDTH_COMPACT` (56), `POPUP_WIDTH_STANDARD` (72),
   `POPUP_WIDTH_WIDE` (92).
+- `ColorPalette::selected_bg` is the neutral selected-row background; the theme
+  editor exposes it as slot 9, and the migrated list/option pickers use it with
+  `text_light` instead of the accent fill.
 - `ColorPalette::default_theme().accent` is Clawde green (`#39d353`); other
   themes keep their own accent and every migrated popup follows it.
 
@@ -260,15 +263,15 @@ Migrated in this first pass: `export_dialog`, `import_config_dialog`,
 `theme_screen`, `mode_panel`, `theme_creator`, `context_viz`, `paste_viewer`,
 the help overlay, and the keybindings overlay (frame, header, footer, palette).
 The buf-rendered style C popups `hooks_config_menu`, `agents_view`,
-`diff_viewer`, and `stats_dialog` now use the shared header/frame; their bodies
-still use the fixed `CLAWDE_*` constants and need token conversion. `/theme
-create` now reaches the TUI creator (the CLI arg gate had skipped it).
+`diff_viewer`, and `stats_dialog` now use palette tokens and the shared footer.
+Theme screen and theme creator show notices in a message row above the footer
+instead of replacing it; long list descriptions truncate with `…`; the help
+overlay uses `POPUP_WIDTH_WIDE`. `/theme create` now reaches the TUI creator
+(the CLI arg gate had skipped it).
 
-Still open: migrate style A and style B popups to the kit; add a neutral
-`selected_bg` palette token for list/button selection; convert the four buf
-popup bodies to palette tokens; move notices and validation errors into the
-shared message slot; adopt width tokens everywhere; and generate footer hints
-from the active keybindings.
+Still open: migrate style A and style B popups to the kit; generate footer
+hints from the active keybindings; add the shared text-input contract, popup
+registry, and popup mouse interaction from the feature gaps below.
 
 ### Anatomy
 

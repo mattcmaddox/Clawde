@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
-    CLAWDE_MUTED, CLAWDE_PANEL_BG,
+    begin_modal_buf, modal_header_line_area, render_popup_footer_buf, render_popup_header_buf,
+    PopupTone, POPUP_WIDTH_WIDE,
 };
+use crate::theme_colors::{current_palette, ColorPalette};
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -645,7 +646,8 @@ pub fn render_stats_dialog(state: &StatsDialogState, area: Rect, buf: &mut Buffe
         return;
     }
 
-    let layout = begin_modal_buf(buf, area, 92, 30, 2, 1);
+    let p = current_palette();
+    let layout = begin_modal_buf(buf, area, POPUP_WIDTH_WIDE, 30, 2, 1);
     render_popup_header_buf(
         buf,
         layout.header_area,
@@ -658,7 +660,7 @@ pub fn render_stats_dialog(state: &StatsDialogState, area: Rect, buf: &mut Buffe
 
     let Some(data) = &state.data else {
         Paragraph::new("Loading\u{2026}")
-            .style(Style::default().fg(CLAWDE_MUTED).bg(CLAWDE_PANEL_BG))
+            .style(Style::default().fg(p.disabled).bg(p.panel_bg))
             .render(content_area, buf);
         return;
     };
@@ -671,17 +673,17 @@ pub fn render_stats_dialog(state: &StatsDialogState, area: Rect, buf: &mut Buffe
     };
     let mut tab_spans = vec![
         tab_span("Overview", active_tab == StatsTab::Overview),
-        Span::styled("  ·  ", Style::default().fg(CLAWDE_MUTED)),
+        Span::styled("  ·  ", Style::default().fg(p.disabled)),
         tab_span("Daily Tokens", active_tab == StatsTab::DailyTokens),
     ];
     if cost_tab_available {
-        tab_spans.push(Span::styled("  ·  ", Style::default().fg(CLAWDE_MUTED)));
+        tab_spans.push(Span::styled("  ·  ", Style::default().fg(p.disabled)));
         tab_spans.push(tab_span(
             "Cost Heatmap",
             active_tab == StatsTab::CostHeatmap,
         ));
     }
-    tab_spans.push(Span::styled("  ·  ", Style::default().fg(CLAWDE_MUTED)));
+    tab_spans.push(Span::styled("  ·  ", Style::default().fg(p.disabled)));
     tab_spans.push(tab_span("Models", active_tab == StatsTab::Models));
     let tab_line = Line::from(tab_spans);
     if let Some(tab_area) = modal_header_line_area(layout.header_area, 1) {
@@ -694,25 +696,28 @@ pub fn render_stats_dialog(state: &StatsDialogState, area: Rect, buf: &mut Buffe
         StatsTab::CostHeatmap => render_cost_heatmap(data, content_area, buf),
         StatsTab::Models => render_models(state, content_area, buf),
     }
-    Paragraph::new(Line::from(vec![Span::styled(
-        " tab/←/→ switch tabs  ·  r cycle range  ·  ↑↓ scroll",
-        Style::default()
-            .fg(CLAWDE_MUTED)
-            .add_modifier(Modifier::ITALIC),
-    )]))
-    .render(layout.footer_area, buf);
+    render_popup_footer_buf(
+        buf,
+        layout.footer_area,
+        &[
+            ("tab/←/→", "switch tabs"),
+            ("r", "cycle range"),
+            ("↑↓", "scroll"),
+        ],
+    );
 }
 
 fn tab_span(label: &str, active: bool) -> Span<'static> {
+    let p = current_palette();
     if active {
         Span::styled(
             label.to_string(),
             Style::default()
-                .fg(CLAWDE_ACCENT)
+                .fg(p.accent)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
         )
     } else {
-        Span::styled(label.to_string(), Style::default().fg(CLAWDE_MUTED))
+        Span::styled(label.to_string(), Style::default().fg(p.disabled))
     }
 }
 
@@ -723,13 +728,17 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn format_capacity_badge(status: &clawde_api::UpstreamCapacityStatus, now: u64) -> (String, Color) {
+fn format_capacity_badge(
+    status: &clawde_api::UpstreamCapacityStatus,
+    now: u64,
+    p: &ColorPalette,
+) -> (String, Color) {
     let color = if status.utilization_pct >= 95.0 {
-        Color::Red
+        p.error
     } else if status.utilization_pct >= 80.0 {
-        Color::Yellow
+        p.warning
     } else {
-        Color::DarkGray
+        p.disabled
     };
     let reset = status
         .reset_at_unix
@@ -771,22 +780,23 @@ fn compact_duration(total_secs: u64) -> String {
 
 #[allow(clippy::vec_init_then_push)]
 fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     let total_tokens = data.total_input_tokens + data.total_output_tokens;
     let mut lines = Vec::new();
 
     lines.push(Line::from(vec![
-        Span::styled("  Input:    ", Style::default().fg(Color::DarkGray)),
+        Span::styled("  Input:    ", Style::default().fg(p.disabled)),
         Span::raw(format_tokens(data.total_input_tokens)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("  Output:   ", Style::default().fg(Color::DarkGray)),
+        Span::styled("  Output:   ", Style::default().fg(p.disabled)),
         Span::raw(format_tokens(data.total_output_tokens)),
     ]));
     if let Some(cache_summary) =
         format_cache_summary(data.total_cache_read_tokens, data.total_cache_write_tokens)
     {
         lines.push(Line::from(vec![
-            Span::styled("  Cache:    ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  Cache:    ", Style::default().fg(p.disabled)),
             Span::raw(cache_summary),
         ]));
     }
@@ -799,7 +809,7 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
     lines.push(Line::from(vec![Span::styled(
         usage_summary,
         Style::default()
-            .fg(Color::White)
+            .fg(p.text_light)
             .add_modifier(Modifier::BOLD),
     )]));
 
@@ -810,9 +820,7 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
         let longest = state.longest_streak_days;
         let streak_value = Span::styled(
             format!("● {} day{}", current, if current == 1 { "" } else { "s" }),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
         );
         let streak_longest = Span::styled(
             format!(
@@ -820,10 +828,10 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
                 longest,
                 if longest == 1 { "" } else { "s" }
             ),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         );
         lines.push(Line::from(vec![
-            Span::styled("Streak: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Streak: ", Style::default().fg(p.disabled)),
             streak_value,
             streak_longest,
         ]));
@@ -832,10 +840,10 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
     if let Some(peak) = &data.peak_day {
         lines.push(Line::default());
         lines.push(Line::from(vec![
-            Span::styled("Peak day: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Peak day: ", Style::default().fg(p.disabled)),
             Span::styled(
                 format!("{} ({} tokens)", peak, format_tokens(data.peak_day_tokens)),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(p.warning),
             ),
         ]));
     }
@@ -844,7 +852,7 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled(
             "Session provider activity:",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]));
         for row in state.provider_activity.iter().take(8) {
             let mut detail = format!(
@@ -872,11 +880,8 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
                 ));
             }
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{:<28}", row.model),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(detail, Style::default().fg(Color::White)),
+                Span::styled(format!("{:<28}", row.model), Style::default().fg(p.info)),
+                Span::styled(detail, Style::default().fg(p.text_light)),
             ]));
         }
     }
@@ -885,25 +890,23 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled(
             "Free mode (lifetime):",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]));
         lines.push(Line::from(vec![
-            Span::styled("  Saved:    ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  Saved:    ", Style::default().fg(p.disabled)),
             Span::styled(
                 format!("${:.4}", state.free_usage.estimated_savings_usd),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(p.success).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" vs {} list price", state.free_usage.baseline.model),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(p.disabled),
             ),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("  Requests: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("  Requests: ", Style::default().fg(p.disabled)),
             Span::raw(state.free_usage.totals.requests.to_string()),
-            Span::styled("   Tokens: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("   Tokens: ", Style::default().fg(p.disabled)),
             Span::raw(format_tokens(state.free_usage.totals.total_tokens)),
         ]));
         for (upstream, row) in state
@@ -914,10 +917,7 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
             .take(6)
         {
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {:<16}", upstream),
-                    Style::default().fg(Color::Cyan),
-                ),
+                Span::styled(format!("  {:<16}", upstream), Style::default().fg(p.info)),
                 Span::raw(format!(
                     "{} req  {} tokens  ${:.4}",
                     row.requests,
@@ -932,7 +932,7 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled(
             "Live key health:",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]));
         let now = current_unix_secs();
         for row in state.live_provider_health.iter().take(8) {
@@ -942,17 +942,17 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
             // (the `active_keys == 0` branch would otherwise fire).
             let color = if row.total_keys == 0 {
                 match row.success_rate {
-                    Some(r) if r >= 0.99 => Color::Green,
-                    Some(r) if r > 0.0 => Color::Yellow,
-                    Some(_) => Color::Red,
-                    None => Color::DarkGray,
+                    Some(r) if r >= 0.99 => p.success,
+                    Some(r) if r > 0.0 => p.warning,
+                    Some(_) => p.error,
+                    None => p.disabled,
                 }
             } else if row.active_keys == 0 {
-                Color::Red
+                p.error
             } else if row.active_keys < row.total_keys {
-                Color::Yellow
+                p.warning
             } else {
-                Color::Green
+                p.success
             };
             let retry = row
                 .retry_secs
@@ -974,10 +974,10 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
             // glance. Em-dashes pad to the same column width as the numeric
             // rates so rows stay aligned.
             let (success, success_color) = match row.success_rate {
-                Some(r) if r >= 0.99 => (format!("  {:>3.0}%", r * 100.0), Color::Green),
-                Some(r) if r > 0.0 => (format!("  {:>3.0}%", r * 100.0), Color::Yellow),
-                Some(_) => (format!("  {:>3.0}%", 0.0), Color::Red),
-                None => ("     —".to_string(), Color::DarkGray),
+                Some(r) if r >= 0.99 => (format!("  {:>3.0}%", r * 100.0), p.success),
+                Some(r) if r > 0.0 => (format!("  {:>3.0}%", r * 100.0), p.warning),
+                Some(_) => (format!("  {:>3.0}%", 0.0), p.error),
+                None => ("     —".to_string(), p.disabled),
             };
             let latency = row
                 .avg_latency
@@ -994,21 +994,18 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
                 .capacity
                 .as_ref()
                 .map(|status| {
-                    let (text, color) = format_capacity_badge(status, now);
+                    let (text, color) = format_capacity_badge(status, now, &p);
                     Span::styled(text, Style::default().fg(color))
                 })
                 .unwrap_or_else(|| Span::raw(""));
             lines.push(Line::from(vec![
                 Span::styled("  ● ", Style::default().fg(color)),
-                Span::styled(
-                    format!("{:<28}", row.label),
-                    Style::default().fg(Color::Cyan),
-                ),
+                Span::styled(format!("{:<28}", row.label), Style::default().fg(p.info)),
                 Span::styled(keys, Style::default().fg(color)),
-                Span::styled(retry, Style::default().fg(Color::Yellow)),
-                Span::styled(cooldowns, Style::default().fg(Color::DarkGray)),
+                Span::styled(retry, Style::default().fg(p.warning)),
+                Span::styled(cooldowns, Style::default().fg(p.disabled)),
                 Span::styled(success, Style::default().fg(success_color)),
-                Span::styled(latency, Style::default().fg(Color::White)),
+                Span::styled(latency, Style::default().fg(p.text_light)),
                 capacity,
             ]));
         }
@@ -1018,16 +1015,13 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled(
             "Live model probes:",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]));
         for (upstream, model) in state.live_probe_picks.iter().take(8) {
             lines.push(Line::from(vec![
-                Span::styled("  ● ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!("{:<28}", upstream),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(model, Style::default().fg(Color::White)),
+                Span::styled("  ● ", Style::default().fg(p.success)),
+                Span::styled(format!("{:<28}", upstream), Style::default().fg(p.info)),
+                Span::styled(model, Style::default().fg(p.text_light)),
             ]));
         }
     }
@@ -1036,7 +1030,7 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled(
             "By model:",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]));
         let mut models: Vec<_> = data.by_model.iter().collect();
         models.sort_by(|a, b| {
@@ -1046,19 +1040,19 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
         });
         for (model, stats) in models.iter().take(5) {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {:40} ", model), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("  {:40} ", model), Style::default().fg(p.info)),
                 Span::styled(
                     format!(
                         "{} turns  {}",
                         stats.turns,
                         format_tokens(stats.input_tokens + stats.output_tokens)
                     ),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(p.text_light),
                 ),
                 if data.total_cost_cents > 0.0 {
                     Span::styled(
                         format!("  ${:.2}", stats.cost_cents / 100.0),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(p.disabled),
                     )
                 } else {
                     Span::raw("")
@@ -1075,6 +1069,7 @@ fn render_overview(data: &AggregatedStats, state: &StatsDialogState, area: Rect,
 // ---------------------------------------------------------------------------
 
 fn render_daily_tokens(data: &AggregatedStats, range_days: u32, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     // Filter to range
     let filtered: Vec<_> = if range_days == 0 {
         data.daily_tokens.iter().collect()
@@ -1091,7 +1086,7 @@ fn render_daily_tokens(data: &AggregatedStats, range_days: u32, area: Rect, buf:
 
     if filtered.is_empty() {
         Paragraph::new("No data yet.")
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(p.disabled))
             .render(area, buf);
         return;
     }
@@ -1103,7 +1098,7 @@ fn render_daily_tokens(data: &AggregatedStats, range_days: u32, area: Rect, buf:
     };
     let label_line = Line::from(vec![Span::styled(
         format!("Range: {} [r: cycle]", range_label),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(p.disabled),
     )]);
     Paragraph::new(label_line).render(
         Rect {
@@ -1148,12 +1143,12 @@ fn render_daily_tokens(data: &AggregatedStats, range_days: u32, area: Rect, buf:
             let cell = buf.cell_mut((x + 1, y));
             if let Some(c) = cell {
                 c.set_symbol("\u{2588}");
-                c.set_style(Style::default().fg(Color::Cyan));
+                c.set_style(Style::default().fg(p.info));
             }
             let cell2 = buf.cell_mut((x + 2, y));
             if let Some(c) = cell2 {
                 c.set_symbol("\u{2588}");
-                c.set_style(Style::default().fg(Color::Cyan));
+                c.set_style(Style::default().fg(p.info));
             }
         }
         // Label
@@ -1163,7 +1158,7 @@ fn render_daily_tokens(data: &AggregatedStats, range_days: u32, area: Rect, buf:
             let cell = buf.cell_mut((x + j as u16, y));
             if let Some(c) = cell {
                 c.set_symbol(&ch.to_string());
-                c.set_style(Style::default().fg(Color::DarkGray));
+                c.set_style(Style::default().fg(p.disabled));
             }
         }
     }
@@ -1174,9 +1169,10 @@ fn render_daily_tokens(data: &AggregatedStats, range_days: u32, area: Rect, buf:
 // ---------------------------------------------------------------------------
 
 fn render_cost_heatmap(data: &AggregatedStats, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     if data.daily_costs.is_empty() || !data.daily_costs.values().any(|cost| *cost > 0.0) {
         Paragraph::new("No paid cost data yet.")
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(p.disabled))
             .render(area, buf);
         return;
     }
@@ -1192,15 +1188,21 @@ fn render_cost_heatmap(data: &AggregatedStats, area: Rect, buf: &mut Buffer) {
     Paragraph::new(Line::from(vec![
         Span::styled(
             "Cost Heatmap (last 12 weeks)   no activity ",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         ),
-        Span::styled("\u{25a0}", Style::default().fg(Color::Rgb(30, 30, 30))),
-        Span::styled(" low ", Style::default().fg(Color::DarkGray)),
-        Span::styled("\u{25a0}", Style::default().fg(Color::Rgb(0, 100, 0))),
-        Span::styled(" med ", Style::default().fg(Color::DarkGray)),
-        Span::styled("\u{25a0}", Style::default().fg(Color::Rgb(0, 200, 0))),
-        Span::styled(" high ", Style::default().fg(Color::DarkGray)),
-        Span::styled("\u{25a0}", Style::default().fg(Color::Rgb(0, 255, 0))),
+        Span::styled("\u{25a0}", Style::default().fg(p.border)),
+        Span::styled(" low ", Style::default().fg(p.disabled)),
+        Span::styled(
+            "\u{25a0}",
+            Style::default().fg(blend_color(p.panel_bg, p.success, 0.3)),
+        ),
+        Span::styled(" med ", Style::default().fg(p.disabled)),
+        Span::styled(
+            "\u{25a0}",
+            Style::default().fg(blend_color(p.panel_bg, p.success, 0.6)),
+        ),
+        Span::styled(" high ", Style::default().fg(p.disabled)),
+        Span::styled("\u{25a0}", Style::default().fg(p.success)),
     ]))
     .render(
         Rect {
@@ -1228,7 +1230,7 @@ fn render_cost_heatmap(data: &AggregatedStats, area: Rect, buf: &mut Buffer) {
         }
         Paragraph::new(Line::from(vec![Span::styled(
             label.to_string(),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]))
         .render(
             Rect {
@@ -1265,7 +1267,7 @@ fn render_cost_heatmap(data: &AggregatedStats, area: Rect, buf: &mut Buffer) {
                 break;
             }
             let intensity = (*cost / max_cost).min(1.0);
-            let color = heatmap_color(intensity);
+            let color = heatmap_color(intensity, &p);
             let cell = buf.cell_mut((x, y));
             if let Some(c) = cell {
                 c.set_symbol("\u{25a0}");
@@ -1275,18 +1277,35 @@ fn render_cost_heatmap(data: &AggregatedStats, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Map a 0..=1 intensity to a green-shade color matching the GitHub heatmap spec.
-fn heatmap_color(intensity: f64) -> Color {
+/// Blend two colours; falls back to `to` when either is not RGB.
+fn blend_color(from: Color, to: Color, t: f32) -> Color {
+    let rgb = |c: Color| -> Option<(u8, u8, u8)> {
+        match c {
+            Color::Rgb(r, g, b) => Some((r, g, b)),
+            Color::White => Some((255, 255, 255)),
+            Color::Black => Some((0, 0, 0)),
+            _ => None,
+        }
+    };
+    let (Some(a), Some(b)) = (rgb(from), rgb(to)) else {
+        return to;
+    };
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// Map a 0..=1 intensity to a theme-tinted heatmap shade.
+fn heatmap_color(intensity: f64, p: &ColorPalette) -> Color {
     if intensity < 0.01 {
-        Color::Rgb(30, 30, 30)
+        p.border
     } else if intensity < 0.25 {
-        Color::Rgb(0, 100, 0)
+        blend_color(p.panel_bg, p.success, 0.3)
     } else if intensity < 0.50 {
-        Color::Rgb(0, 150, 0)
+        blend_color(p.panel_bg, p.success, 0.5)
     } else if intensity < 0.75 {
-        Color::Rgb(0, 200, 0)
+        blend_color(p.panel_bg, p.success, 0.75)
     } else {
-        Color::Rgb(0, 255, 0)
+        p.success
     }
 }
 
@@ -1295,9 +1314,10 @@ fn heatmap_color(intensity: f64) -> Color {
 // ---------------------------------------------------------------------------
 
 fn render_models(state: &StatsDialogState, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     if state.model_breakdown.is_empty() {
         Paragraph::new("No model usage data yet.")
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(p.disabled))
             .render(area, buf);
         return;
     }
@@ -1311,23 +1331,19 @@ fn render_models(state: &StatsDialogState, area: Rect, buf: &mut Buffer) {
     // Table header
     let mut header_spans = vec![Span::styled(
         format!("{:<42} {:>12} {:>13}", "Model", "Input", "Output"),
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(p.disabled).add_modifier(Modifier::BOLD),
     )];
     if show_cost {
         header_spans.push(Span::styled(
             format!(" {:>10}", "Cost"),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.disabled).add_modifier(Modifier::BOLD),
         ));
     }
     lines.push(Line::from(header_spans));
     // Separator
     lines.push(Line::from(vec![Span::styled(
         "\u{2500}".repeat(area.width.saturating_sub(2) as usize),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(p.disabled),
     )]));
 
     let mut total_input: u64 = 0;
@@ -1349,21 +1365,21 @@ fn render_models(state: &StatsDialogState, area: Rect, buf: &mut Buffer) {
         let mut row_spans = vec![
             Span::styled(
                 format!("{:<42} ", model_display),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(p.info),
             ),
             Span::styled(
                 format!("{:>12} ", format_tokens(entry.input_tokens)),
-                Style::default().fg(Color::White),
+                Style::default().fg(p.text_light),
             ),
             Span::styled(
                 format!("{:>13} ", format_tokens(entry.output_tokens)),
-                Style::default().fg(Color::White),
+                Style::default().fg(p.text_light),
             ),
         ];
         if show_cost {
             row_spans.push(Span::styled(
                 format!("{:>9}", format!("${:.4}", entry.cost_usd)),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(p.warning),
             ));
         }
         lines.push(Line::from(row_spans));
@@ -1372,34 +1388,32 @@ fn render_models(state: &StatsDialogState, area: Rect, buf: &mut Buffer) {
     // Grand total separator + row
     lines.push(Line::from(vec![Span::styled(
         "\u{2500}".repeat(area.width.saturating_sub(2) as usize),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(p.disabled),
     )]));
     let mut total_spans = vec![
         Span::styled(
             format!("{:<42} ", "TOTAL"),
             Style::default()
-                .fg(Color::White)
+                .fg(p.text_light)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("{:>12} ", format_tokens(total_input)),
             Style::default()
-                .fg(Color::White)
+                .fg(p.text_light)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("{:>13} ", format_tokens(total_output)),
             Style::default()
-                .fg(Color::White)
+                .fg(p.text_light)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
     if show_cost {
         total_spans.push(Span::styled(
             format!("{:>9}", format!("${:.4}", total_cost)),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
         ));
     }
     lines.push(Line::from(total_spans));
@@ -2006,18 +2020,24 @@ mod tests {
 
     #[test]
     fn test_heatmap_color_zero() {
-        assert_eq!(heatmap_color(0.0), Color::Rgb(30, 30, 30));
+        let p = ColorPalette::for_theme("default");
+        assert_eq!(heatmap_color(0.0, &p), p.border);
     }
 
     #[test]
     fn test_heatmap_color_max() {
-        assert_eq!(heatmap_color(1.0), Color::Rgb(0, 255, 0));
+        let p = ColorPalette::for_theme("default");
+        assert_eq!(heatmap_color(1.0, &p), p.success);
     }
 
     #[test]
     fn test_heatmap_color_mid() {
         // 0.60 -> high bracket
-        assert_eq!(heatmap_color(0.60), Color::Rgb(0, 200, 0));
+        let p = ColorPalette::for_theme("default");
+        assert_eq!(
+            heatmap_color(0.60, &p),
+            blend_color(p.panel_bg, p.success, 0.75)
+        );
     }
 
     // ---- build_model_breakdown sorting -------------------------------------

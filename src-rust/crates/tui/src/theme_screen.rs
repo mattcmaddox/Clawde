@@ -13,7 +13,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::overlays::{
     begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header,
-    render_popup_message, render_scrollbar, PopupMessageKind, PopupTone, POPUP_WIDTH_STANDARD,
+    render_popup_message, render_scrollbar, truncate_to_width, PopupMessageKind, PopupTone,
+    POPUP_WIDTH_STANDARD,
 };
 use crate::theme_colors::{current_palette, delete_theme, list_custom_themes, ColorPalette};
 
@@ -279,7 +280,7 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
     // lines (row + blank), plus header/footer margins.
     let shown = screen.themes.len().min(QUICK_PICK_VIEWPORT);
     let rows = ((shown as u16 * 2) + 2).min(area.height.saturating_sub(6));
-    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, rows + 6, 2, 1);
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, rows + 7, 2, 2);
     render_popup_header(
         frame,
         layout.header_area,
@@ -311,13 +312,17 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
     for (i, theme) in screen.themes[start..end].iter().enumerate() {
         let real_i = start + i;
         let is_selected = real_i == screen.selected_idx;
-        let bg = if is_selected { p.accent } else { p.panel_bg };
-        let fg = if is_selected {
-            p.panel_bg
+        let bg = if is_selected {
+            p.selected_bg
         } else {
-            p.text_light
+            p.panel_bg
         };
-        let desc_fg = if is_selected { p.panel_bg } else { p.disabled };
+        let fg = p.text_light;
+        let desc_fg = if is_selected {
+            p.text_light
+        } else {
+            p.disabled
+        };
 
         // Build the swatch using block characters with background colour
         let swatch_spans: Vec<Span> = theme
@@ -332,12 +337,8 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
         row_spans.extend(swatch_spans);
         row_spans.push(Span::styled("  ", Style::default().bg(bg)));
         row_spans.push(Span::styled(
-            format!("{:<12}{}", theme.label, badge),
+            format!("{:<13}", format!("{}{}", theme.label, badge)),
             Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-        ));
-        row_spans.push(Span::styled(
-            theme.description.clone(),
-            Style::default().fg(desc_fg).bg(bg),
         ));
         // Reserve one column for the scrollbar when the list overflows.
         let bar_col = if screen.themes.len() > QUICK_PICK_VIEWPORT {
@@ -345,6 +346,17 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
         } else {
             0
         };
+        let fixed: usize = row_spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        let desc_width = (layout.body_area.width as usize)
+            .saturating_sub(fixed + bar_col)
+            .max(1);
+        row_spans.push(Span::styled(
+            truncate_to_width(&theme.description, desc_width),
+            Style::default().fg(desc_fg).bg(bg),
+        ));
         let used: usize = row_spans
             .iter()
             .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
@@ -377,27 +389,31 @@ pub fn render_theme_screen(frame: &mut Frame, screen: &ThemeScreen, area: Rect) 
             QUICK_PICK_VIEWPORT,
         );
     }
-    // Footer: transient notice (delete confirm / result) or the action hints.
+    // Footer: the message slot sits above the key hints so a notice never
+    // replaces the footer.
     if let Some(notice) = &screen.notice {
         let kind = if screen.confirm_delete {
             PopupMessageKind::Warning
         } else {
             PopupMessageKind::Helper
         };
-        render_popup_message(frame, layout.footer_area, notice, kind);
-    } else {
-        render_popup_footer(
-            frame,
-            layout.footer_area,
-            &[
-                ("j/k/h/l", "navigate"),
-                ("enter", "apply"),
-                ("n", "create"),
-                ("d", "delete"),
-                ("esc", "close"),
-            ],
-        );
+        let message_area = Rect {
+            height: 1,
+            ..layout.footer_area
+        };
+        render_popup_message(frame, message_area, notice, kind);
     }
+    render_popup_footer(
+        frame,
+        layout.footer_area,
+        &[
+            ("j/k/h/l", "navigate"),
+            ("enter", "apply"),
+            ("n", "create"),
+            ("d", "delete"),
+            ("esc", "close"),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------

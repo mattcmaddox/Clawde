@@ -554,7 +554,7 @@ pub fn render_help_overlay(frame: &mut Frame, overlay: &HelpOverlay, area: Rect)
 
     let p = current_palette();
 
-    let layout = begin_modal_frame(frame, area, 100, 36, 3, 1);
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_WIDE, 36, 3, 1);
     render_popup_header(
         frame,
         layout.header_area,
@@ -1484,7 +1484,7 @@ impl MessageSelectorOverlay {
 ///
 /// Byte-slicing here panics when a multibyte char straddles the cut, and a raw
 /// `usize` width subtraction underflow-panics on narrow terminals (#221).
-fn truncate_to_width(s: &str, max_width: usize) -> String {
+pub fn truncate_to_width(s: &str, max_width: usize) -> String {
     if UnicodeWidthStr::width(s) <= max_width {
         return s.to_string();
     }

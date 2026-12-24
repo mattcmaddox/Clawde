@@ -15,8 +15,8 @@ use ratatui::Frame;
 
 use crate::overlays::{
     begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header,
-    render_popup_message, render_scrollbar, PopupMessageKind, PopupTone, POPUP_WIDTH_STANDARD,
-    POPUP_WIDTH_WIDE,
+    render_popup_message, render_scrollbar, truncate_to_width, PopupMessageKind, PopupTone,
+    POPUP_WIDTH_STANDARD, POPUP_WIDTH_WIDE,
 };
 use crate::theme_colors::{
     current_palette, delete_theme, list_custom_themes, save_theme, valid_theme_name, ColorPalette,
@@ -39,6 +39,7 @@ pub const SLOT_NAMES: &[&str] = &[
     "accent",
     "secondary_accent",
     "panel_bg",
+    "selected_bg",
     "text_light",
     "text_dark",
     "border",
@@ -344,14 +345,15 @@ pub fn slot_color(pal: &ColorPalette, idx: usize) -> Color {
         6 => pal.accent,
         7 => pal.secondary_accent,
         8 => pal.panel_bg,
-        9 => pal.text_light,
-        10 => pal.text_dark,
-        11 => pal.border,
-        12 => pal.model_name,
-        13 => pal.hint,
-        14 => pal.effort,
-        15 => pal.routing,
-        16 => pal.vim_hint,
+        9 => pal.selected_bg,
+        10 => pal.text_light,
+        11 => pal.text_dark,
+        12 => pal.border,
+        13 => pal.model_name,
+        14 => pal.hint,
+        15 => pal.effort,
+        16 => pal.routing,
+        17 => pal.vim_hint,
         _ => pal.vim_hint,
     }
 }
@@ -368,14 +370,15 @@ fn set_slot_color(pal: &mut ColorPalette, idx: usize, c: Color) {
         6 => pal.accent = c,
         7 => pal.secondary_accent = c,
         8 => pal.panel_bg = c,
-        9 => pal.text_light = c,
-        10 => pal.text_dark = c,
-        11 => pal.border = c,
-        12 => pal.model_name = c,
-        13 => pal.hint = c,
-        14 => pal.effort = c,
-        15 => pal.routing = c,
-        16 => pal.vim_hint = c,
+        9 => pal.selected_bg = c,
+        10 => pal.text_light = c,
+        11 => pal.text_dark = c,
+        12 => pal.border = c,
+        13 => pal.model_name = c,
+        14 => pal.hint = c,
+        15 => pal.effort = c,
+        16 => pal.routing = c,
+        17 => pal.vim_hint = c,
         _ => pal.vim_hint = c,
     }
 }
@@ -1134,7 +1137,7 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     // lines (row + blank), plus header/footer margins.
     let shown = creator.themes.len().min(LIST_VIEWPORT);
     let rows = ((shown as u16 * 2) + 2).min(area.height.saturating_sub(6));
-    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, rows + 6, 2, 1);
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_STANDARD, rows + 7, 2, 2);
     render_popup_header(
         frame,
         layout.header_area,
@@ -1165,13 +1168,17 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     for (i, theme) in creator.themes[start..end].iter().enumerate() {
         let real_i = start + i;
         let is_selected = real_i == creator.selected;
-        let bg = if is_selected { p.accent } else { p.panel_bg };
-        let fg = if is_selected {
-            p.panel_bg
+        let bg = if is_selected {
+            p.selected_bg
         } else {
-            p.text_light
+            p.panel_bg
         };
-        let desc_fg = if is_selected { p.panel_bg } else { p.disabled };
+        let fg = p.text_light;
+        let desc_fg = if is_selected {
+            p.text_light
+        } else {
+            p.disabled
+        };
 
         let swatch_spans: Vec<Span> = theme
             .swatch
@@ -1187,12 +1194,8 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
         ));
         row_spans.extend(swatch_spans);
         row_spans.push(Span::styled(
-            format!(" {:<14}{}", theme.label, badge),
+            format!(" {:<15}", format!("{}{}", theme.label, badge)),
             Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-        ));
-        row_spans.push(Span::styled(
-            theme.description.clone(),
-            Style::default().fg(desc_fg).bg(bg),
         ));
         // Reserve one column for the scrollbar when the list overflows.
         let bar_col = if creator.themes.len() > LIST_VIEWPORT {
@@ -1200,6 +1203,17 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
         } else {
             0
         };
+        let fixed: usize = row_spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum();
+        let desc_width = (layout.body_area.width as usize)
+            .saturating_sub(fixed + bar_col)
+            .max(1);
+        row_spans.push(Span::styled(
+            truncate_to_width(&theme.description, desc_width),
+            Style::default().fg(desc_fg).bg(bg),
+        ));
         let used: usize = row_spans
             .iter()
             .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
@@ -1233,21 +1247,24 @@ fn render_list(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     }
 
     if let Some(notice) = &creator.notice {
-        render_popup_message(frame, layout.footer_area, notice, PopupMessageKind::Helper);
-    } else {
-        render_popup_footer(
-            frame,
-            layout.footer_area,
-            &[
-                ("↑↓/hjkl", "move"),
-                ("shift", "fast"),
-                ("enter", "apply"),
-                ("n", "new"),
-                ("e", "edit"),
-                ("d", "delete"),
-            ],
-        );
+        let message_area = Rect {
+            height: 1,
+            ..layout.footer_area
+        };
+        render_popup_message(frame, message_area, notice, PopupMessageKind::Helper);
     }
+    render_popup_footer(
+        frame,
+        layout.footer_area,
+        &[
+            ("↑↓/hjkl", "move"),
+            ("shift", "fast"),
+            ("enter", "apply"),
+            ("n", "new"),
+            ("e", "edit"),
+            ("d", "delete"),
+        ],
+    );
 }
 
 fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
@@ -1261,7 +1278,7 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     // Compact: 92 wide x 28 tall with a 2-row header and 1-row footer, so
     // the body is 23 rows — top section 18 (grid title+blank+16 rows) and
     // the live preview 5 (info + prompt bar + chips + sample).
-    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_WIDE, 28, 2, 1);
+    let layout = begin_modal_frame(frame, area, POPUP_WIDTH_WIDE, 29, 2, 2);
     render_popup_header(
         frame,
         layout.header_area,
@@ -1337,8 +1354,8 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     for (i, name) in SLOT_NAMES.iter().enumerate() {
         let is_active = editor.focus == EditorFocus::Slots && i == editor.slot;
         let color = slot_color(&editor.palette, i);
-        let bg = if is_active { p.accent } else { p.panel_bg };
-        let fg = if is_active { p.panel_bg } else { p.text_light };
+        let bg = if is_active { p.selected_bg } else { p.panel_bg };
+        let fg = p.text_light;
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
             if is_active { "▸" } else { " " },
@@ -1364,7 +1381,7 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
         // Compact: hex only — no ANSI number, so rows never clip.
         spans.push(Span::styled(
             format!(" {}", color_hex(color)),
-            Style::default().fg(if is_active { p.panel_bg } else { p.disabled }),
+            Style::default().fg(if is_active { p.text_light } else { p.disabled }),
         ));
         left_lines.push(Line::from(spans));
     }
@@ -1521,21 +1538,24 @@ fn render_editor(frame: &mut Frame, creator: &ThemeCreator, area: Rect) {
     // Save/esc live in the title's right hint; tab-switch is implied by the
     // focus indicator in the name row.
     if let Some(notice) = &creator.notice {
-        render_popup_message(frame, layout.footer_area, notice, PopupMessageKind::Helper);
-    } else {
-        render_popup_footer(
-            frame,
-            layout.footer_area,
-            &[
-                ("↑↓/jk", "slots"),
-                ("hjkl", "grid (shift=fast)"),
-                ("enter", "pick"),
-                ("o", "stay"),
-                ("r/R", "random"),
-                ("u", "undo"),
-            ],
-        );
+        let message_area = Rect {
+            height: 1,
+            ..layout.footer_area
+        };
+        render_popup_message(frame, message_area, notice, PopupMessageKind::Helper);
     }
+    render_popup_footer(
+        frame,
+        layout.footer_area,
+        &[
+            ("↑↓/jk", "slots"),
+            ("hjkl", "grid (shift=fast)"),
+            ("enter", "pick"),
+            ("o", "stay"),
+            ("r/R", "random"),
+            ("u", "undo"),
+        ],
+    );
 }
 
 /// One line of labelled colour chips: each slot name in its colour followed
@@ -1546,10 +1566,17 @@ fn preview_chip_line(pal: &ColorPalette, names: &[&str], panel_bg: Color) -> Lin
         let idx = SLOT_NAMES.iter().position(|n| *n == name).unwrap_or(0);
         let c = slot_color(pal, idx);
         let label = match name {
+            "error" => "err",
+            "success" => "ok",
+            "warning" => "warn",
+            "disabled" => "off",
+            "accent" => "acc",
             "secondary_accent" => "sec",
             "panel_bg" => "panel",
+            "selected_bg" => "sel",
             "text_light" => "light",
             "text_dark" => "dark",
+            "border" => "edge",
             "model_name" => "model",
             "routing" => "route",
             "vim_hint" => "vim",
@@ -2506,30 +2533,34 @@ mod tests {
     #[test]
     fn new_slots_map_to_model_name_and_hint() {
         let mut pal = ColorPalette::for_theme("default");
-        // Index 12 = model_name, 13 = hint, 14 = effort, 15 = routing,
-        // 16 = vim_hint (see SLOT_NAMES).
-        set_slot_color(&mut pal, 12, Color::Indexed(196));
-        set_slot_color(&mut pal, 13, Color::Indexed(21));
-        set_slot_color(&mut pal, 14, Color::Indexed(51));
-        set_slot_color(&mut pal, 15, Color::Indexed(33));
-        set_slot_color(&mut pal, 16, Color::Indexed(114));
+        // Index 9 = selected_bg, 13 = model_name, 14 = hint, 15 = effort,
+        // 16 = routing, 17 = vim_hint (see SLOT_NAMES).
+        set_slot_color(&mut pal, 9, Color::Indexed(24));
+        set_slot_color(&mut pal, 13, Color::Indexed(196));
+        set_slot_color(&mut pal, 14, Color::Indexed(21));
+        set_slot_color(&mut pal, 15, Color::Indexed(51));
+        set_slot_color(&mut pal, 16, Color::Indexed(33));
+        set_slot_color(&mut pal, 17, Color::Indexed(114));
+        assert_eq!(pal.selected_bg, Color::Indexed(24));
         assert_eq!(pal.model_name, Color::Indexed(196));
         assert_eq!(pal.hint, Color::Indexed(21));
         assert_eq!(pal.effort, Color::Indexed(51));
         assert_eq!(pal.routing, Color::Indexed(33));
         assert_eq!(pal.vim_hint, Color::Indexed(114));
-        assert_eq!(slot_color(&pal, 12), Color::Indexed(196));
-        assert_eq!(slot_color(&pal, 13), Color::Indexed(21));
-        assert_eq!(slot_color(&pal, 14), Color::Indexed(51));
-        assert_eq!(slot_color(&pal, 15), Color::Indexed(33));
-        assert_eq!(slot_color(&pal, 16), Color::Indexed(114));
+        assert_eq!(slot_color(&pal, 9), Color::Indexed(24));
+        assert_eq!(slot_color(&pal, 13), Color::Indexed(196));
+        assert_eq!(slot_color(&pal, 14), Color::Indexed(21));
+        assert_eq!(slot_color(&pal, 15), Color::Indexed(51));
+        assert_eq!(slot_color(&pal, 16), Color::Indexed(33));
+        assert_eq!(slot_color(&pal, 17), Color::Indexed(114));
         // The slot count drives the editor loop; all new names present.
-        assert_eq!(SLOT_NAMES.len(), 17);
-        assert_eq!(SLOT_NAMES[12], "model_name");
-        assert_eq!(SLOT_NAMES[13], "hint");
-        assert_eq!(SLOT_NAMES[14], "effort");
-        assert_eq!(SLOT_NAMES[15], "routing");
-        assert_eq!(SLOT_NAMES[16], "vim_hint");
+        assert_eq!(SLOT_NAMES.len(), 18);
+        assert_eq!(SLOT_NAMES[12], "border");
+        assert_eq!(SLOT_NAMES[13], "model_name");
+        assert_eq!(SLOT_NAMES[14], "hint");
+        assert_eq!(SLOT_NAMES[15], "effort");
+        assert_eq!(SLOT_NAMES[16], "routing");
+        assert_eq!(SLOT_NAMES[17], "vim_hint");
     }
 
     #[test]

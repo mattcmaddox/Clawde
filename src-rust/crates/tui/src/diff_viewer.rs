@@ -20,9 +20,10 @@ use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
-    CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT,
+    begin_modal_buf, modal_header_line_area, render_popup_footer_buf, render_popup_header_buf,
+    PopupTone, POPUP_WIDTH_WIDE,
 };
+use crate::theme_colors::current_palette;
 
 static SYNTAX_SET: Lazy<SyntaxSet> = Lazy::new(SyntaxSet::load_defaults_newlines);
 static THEME_SET: Lazy<ThemeSet> = Lazy::new(ThemeSet::load_defaults);
@@ -546,7 +547,8 @@ pub fn render_diff_dialog(state: &mut DiffViewerState, area: Rect, buf: &mut Buf
         return;
     }
 
-    let layout = begin_modal_buf(buf, area, 98, 32, 2, 1);
+    let p = current_palette();
+    let layout = begin_modal_buf(buf, area, POPUP_WIDTH_WIDE, 32, 2, 1);
     let title = match state.diff_type {
         DiffType::GitDiff => "Review changes",
         DiffType::TurnDiff => "Changes from this turn",
@@ -566,7 +568,7 @@ pub fn render_diff_dialog(state: &mut DiffViewerState, area: Rect, buf: &mut Buf
                     DiffType::TurnDiff => "turn diff",
                 }
             ),
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         )]))
         .render(subtitle_area, buf);
     }
@@ -581,13 +583,13 @@ pub fn render_diff_dialog(state: &mut DiffViewerState, area: Rect, buf: &mut Buf
             Line::from(vec![Span::styled(
                 empty,
                 Style::default()
-                    .fg(CLAWDE_TEXT)
+                    .fg(p.text_light)
                     .add_modifier(Modifier::ITALIC),
             )]),
             Line::from(""),
             Line::from(vec![Span::styled(
                 " Use /review for the current git diff, or make an edit and reopen /changes.",
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             )]),
         ])
         .render(layout.body_area, buf);
@@ -604,22 +606,26 @@ pub fn render_diff_dialog(state: &mut DiffViewerState, area: Rect, buf: &mut Buf
         .split(layout.body_area);
 
     let divider: Vec<Line<'static>> = (0..layout.body_area.height)
-        .map(|_| Line::from(Span::styled("│", Style::default().fg(CLAWDE_MUTED))))
+        .map(|_| Line::from(Span::styled("│", Style::default().fg(p.disabled))))
         .collect();
     Paragraph::new(divider).render(panes[1], buf);
 
     render_file_list(state, panes[0], buf);
     render_diff_detail(state, panes[2], buf);
-    Paragraph::new(Line::from(vec![Span::styled(
-        " tab switch pane  ·  ↑↓ navigate  ·  space collapse  ·  d toggle scope",
-        Style::default()
-            .fg(CLAWDE_MUTED)
-            .add_modifier(Modifier::ITALIC),
-    )]))
-    .render(layout.footer_area, buf);
+    render_popup_footer_buf(
+        buf,
+        layout.footer_area,
+        &[
+            ("tab", "switch pane"),
+            ("↑↓", "navigate"),
+            ("space", "collapse"),
+            ("d", "toggle scope"),
+        ],
+    );
 }
 
 fn render_file_list(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     let focused = state.active_pane == DiffPane::FileList;
     if area.height == 0 {
         return;
@@ -628,16 +634,16 @@ fn render_file_list(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
         Span::styled(
             " Files",
             Style::default()
-                .fg(if focused { CLAWDE_ACCENT } else { CLAWDE_TEXT })
+                .fg(if focused { p.accent } else { p.text_light })
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("  {}", state.files.len()),
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         ),
     ]);
     Paragraph::new(header)
-        .style(Style::default().bg(CLAWDE_PANEL_BG))
+        .style(Style::default().bg(p.panel_bg))
         .render(
             Rect {
                 x: area.x,
@@ -674,25 +680,21 @@ fn render_file_list(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
         let is_collapsed = *state.collapsed.get(abs_idx).unwrap_or(&false);
         let collapse_char = if is_collapsed { "\u{25b8}" } else { "\u{25be}" }; // ▸ / ▾
         let (stats, stats_color) = if file.binary {
-            ("binary".to_string(), CLAWDE_MUTED)
+            ("binary".to_string(), p.disabled)
         } else if file.is_new_file {
-            (format!("new  +{}", file.added), Color::Yellow)
+            (format!("new  +{}", file.added), p.warning)
         } else {
-            (format!("+{} -{}", file.added, file.removed), CLAWDE_MUTED)
+            (format!("+{} -{}", file.added, file.removed), p.disabled)
         };
 
-        let bg = if selected {
-            CLAWDE_ACCENT
-        } else {
-            CLAWDE_PANEL_BG
-        };
+        let bg = if selected { p.selected_bg } else { p.panel_bg };
         let base_style = if selected {
             Style::default()
                 .add_modifier(Modifier::BOLD)
-                .fg(Color::White)
+                .fg(p.text_light)
                 .bg(bg)
         } else {
-            Style::default().fg(CLAWDE_TEXT).bg(bg)
+            Style::default().fg(p.text_light).bg(bg)
         };
 
         let y = inner.y + i as u16;
@@ -710,11 +712,7 @@ fn render_file_list(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
             Span::styled(
                 stats_text,
                 Style::default()
-                    .fg(if selected {
-                        Color::Rgb(248, 220, 236)
-                    } else {
-                        stats_color
-                    })
+                    .fg(if selected { p.text_light } else { stats_color })
                     .bg(bg),
             ),
         ]);
@@ -729,6 +727,7 @@ fn render_file_list(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
 }
 
 fn render_diff_detail(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     let focused = state.active_pane == DiffPane::Detail;
 
     let file = match state.files.get(state.selected_file) {
@@ -740,16 +739,16 @@ fn render_diff_detail(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
         Span::styled(
             format!(" {}", file.path),
             Style::default()
-                .fg(if focused { CLAWDE_ACCENT } else { CLAWDE_TEXT })
+                .fg(if focused { p.accent } else { p.text_light })
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("  +{} -{}", file.added, file.removed),
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         ),
     ]);
     Paragraph::new(header)
-        .style(Style::default().bg(CLAWDE_PANEL_BG))
+        .style(Style::default().bg(p.panel_bg))
         .render(
             Rect {
                 x: area.x,
@@ -773,7 +772,7 @@ fn render_diff_detail(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
             Line::from(vec![Span::styled(
                 " [collapsed]  press Space to expand",
                 Style::default()
-                    .fg(CLAWDE_MUTED)
+                    .fg(p.disabled)
                     .add_modifier(Modifier::ITALIC),
             )]),
         ])
@@ -783,7 +782,7 @@ fn render_diff_detail(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
 
     if file.binary {
         Paragraph::new("Binary file — no diff available")
-            .style(Style::default().fg(CLAWDE_MUTED))
+            .style(Style::default().fg(p.disabled))
             .render(inner, buf);
         return;
     }
@@ -847,7 +846,7 @@ fn render_diff_detail(state: &DiffViewerState, area: Rect, buf: &mut Buffer) {
             };
             Paragraph::new(Line::from(Span::styled(
                 ch.to_string(),
-                Style::default().fg(CLAWDE_MUTED),
+                Style::default().fg(p.disabled),
             )))
             .render(cell_area, buf);
         }
@@ -894,6 +893,7 @@ fn truncate_spans_to_width(spans: Vec<Span<'static>>, max_chars: usize) -> Vec<S
 fn build_inline_diff_spans(old: &str, new: &str) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
     use similar::{ChangeTag, TextDiff};
 
+    let p = current_palette();
     let diff = TextDiff::from_words(old, new);
     let mut old_spans: Vec<Span<'static>> = Vec::new();
     let mut new_spans: Vec<Span<'static>> = Vec::new();
@@ -902,23 +902,19 @@ fn build_inline_diff_spans(old: &str, new: &str) -> (Vec<Span<'static>>, Vec<Spa
         let s: String = change.to_string();
         match change.tag() {
             ChangeTag::Equal => {
-                old_spans.push(Span::styled(s.clone(), Style::default().fg(CLAWDE_TEXT)));
-                new_spans.push(Span::styled(s, Style::default().fg(CLAWDE_TEXT)));
+                old_spans.push(Span::styled(s.clone(), Style::default().fg(p.text_light)));
+                new_spans.push(Span::styled(s, Style::default().fg(p.text_light)));
             }
             ChangeTag::Delete => {
                 old_spans.push(Span::styled(
                     s,
-                    Style::default()
-                        .fg(Color::White)
-                        .bg(Color::Rgb(150, 30, 30)),
+                    Style::default().fg(p.text_light).bg(p.error),
                 ));
             }
             ChangeTag::Insert => {
                 new_spans.push(Span::styled(
                     s,
-                    Style::default()
-                        .fg(Color::White)
-                        .bg(Color::Rgb(30, 130, 30)),
+                    Style::default().fg(p.text_light).bg(p.success),
                 ));
             }
         }
@@ -930,6 +926,7 @@ fn build_inline_diff_spans(old: &str, new: &str) -> (Vec<Span<'static>>, Vec<Spa
 /// Highlight a line of source code using syntect, returning ratatui Spans.
 /// Falls back to plain styling if the language is not recognised.
 fn highlight_code_line(line: &str, path: &str, base_style: Style) -> Vec<Span<'static>> {
+    let p = current_palette();
     let ext = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -968,7 +965,7 @@ fn highlight_code_line(line: &str, path: &str, base_style: Style) -> Vec<Span<'s
                 let is_default = fg.r > 200 && fg.g > 200 && fg.b > 200;
                 let color = if is_default {
                     // Use the diff marker color (passed in base_style)
-                    base_style.fg.unwrap_or(Color::White)
+                    base_style.fg.unwrap_or(p.text_light)
                 } else {
                     Color::Rgb(fg.r, fg.g, fg.b)
                 };
@@ -985,6 +982,7 @@ fn highlight_code_line(line: &str, path: &str, base_style: Style) -> Vec<Span<'s
 }
 
 fn build_diff_lines(file: &FileDiffStats, width: u16) -> Vec<Line<'static>> {
+    let p = current_palette();
     let mut lines = Vec::new();
     // Gutter = 10 chars ("dddd dddd "), prefix marker = 3 chars ("+  " etc.)
     let gutter_width: usize = 10;
@@ -1007,9 +1005,9 @@ fn build_diff_lines(file: &FileDiffStats, width: u16) -> Vec<Line<'static>> {
                         let mut removed_row = vec![
                             Span::styled(
                                 format_gutter(diff_line.old_line_no, None),
-                                Style::default().fg(Color::DarkGray),
+                                Style::default().fg(p.disabled),
                             ),
-                            Span::styled("-  ", Style::default().fg(Color::Red)),
+                            Span::styled("-  ", Style::default().fg(p.error)),
                         ];
                         removed_row.extend(truncate_spans_to_width(old_spans, avail));
                         lines.push(Line::from(removed_row));
@@ -1017,9 +1015,9 @@ fn build_diff_lines(file: &FileDiffStats, width: u16) -> Vec<Line<'static>> {
                         let mut added_row = vec![
                             Span::styled(
                                 format_gutter(None, next_line.new_line_no),
-                                Style::default().fg(Color::DarkGray),
+                                Style::default().fg(p.disabled),
                             ),
-                            Span::styled("+  ", Style::default().fg(Color::Green)),
+                            Span::styled("+  ", Style::default().fg(p.success)),
                         ];
                         added_row.extend(truncate_spans_to_width(new_spans, avail));
                         lines.push(Line::from(added_row));
@@ -1033,20 +1031,20 @@ fn build_diff_lines(file: &FileDiffStats, width: u16) -> Vec<Line<'static>> {
             // Standard single-line rendering
             let (marker, content_style) = match diff_line.kind {
                 DiffLineKind::Header => (
-                    Span::styled("@@ ", Style::default().fg(Color::Cyan)),
-                    Style::default().fg(Color::Cyan),
+                    Span::styled("@@ ", Style::default().fg(p.info)),
+                    Style::default().fg(p.info),
                 ),
                 DiffLineKind::Added => (
-                    Span::styled("+  ", Style::default().fg(Color::Green)),
-                    Style::default().fg(Color::Green),
+                    Span::styled("+  ", Style::default().fg(p.success)),
+                    Style::default().fg(p.success),
                 ),
                 DiffLineKind::Removed => (
-                    Span::styled("-  ", Style::default().fg(Color::Red)),
-                    Style::default().fg(Color::Red),
+                    Span::styled("-  ", Style::default().fg(p.error)),
+                    Style::default().fg(p.error),
                 ),
                 DiffLineKind::Context => (
-                    Span::styled("   ", Style::default().fg(Color::DarkGray)),
-                    Style::default().fg(Color::White),
+                    Span::styled("   ", Style::default().fg(p.disabled)),
+                    Style::default().fg(p.text_light),
                 ),
             };
 
@@ -1054,7 +1052,7 @@ fn build_diff_lines(file: &FileDiffStats, width: u16) -> Vec<Line<'static>> {
             let content: String = diff_line.content.chars().take(avail).collect();
 
             let mut row = vec![
-                Span::styled(ln_str, Style::default().fg(Color::DarkGray)),
+                Span::styled(ln_str, Style::default().fg(p.disabled)),
                 marker,
             ];
 

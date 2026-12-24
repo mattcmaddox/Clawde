@@ -155,9 +155,9 @@ fn export_option_row(
     width: u16,
     p: &ColorPalette,
 ) -> Line<'static> {
-    let bg = if selected { p.accent } else { p.panel_bg };
-    let fg = if selected { p.panel_bg } else { p.text_light };
-    let desc_fg = if selected { p.panel_bg } else { p.disabled };
+    let bg = if selected { p.selected_bg } else { p.panel_bg };
+    let fg = p.text_light;
+    let desc_fg = if selected { p.text_light } else { p.disabled };
     let mut spans = vec![
         Span::styled(format!(" [{}] ", key), Style::default().fg(desc_fg).bg(bg)),
         Span::styled(

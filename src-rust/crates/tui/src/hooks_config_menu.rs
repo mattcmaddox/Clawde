@@ -11,14 +11,15 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
-    CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT,
+    begin_modal_buf, modal_header_line_area, render_popup_footer_buf, render_popup_header_buf,
+    PopupTone, POPUP_WIDTH_STANDARD,
 };
+use crate::theme_colors::current_palette;
 
 // ---------------------------------------------------------------------------
 // Data model
@@ -388,7 +389,8 @@ pub fn render_hooks_config_menu(state: &HooksConfigMenuState, area: Rect, buf: &
         return;
     }
 
-    let layout = begin_modal_buf(buf, area, 80, 28, 2, 1);
+    let p = current_palette();
+    let layout = begin_modal_buf(buf, area, POPUP_WIDTH_STANDARD, 28, 2, 1);
     let inner_h = layout.body_area.height as usize;
 
     let (title, lines) = match state.mode {
@@ -419,7 +421,7 @@ pub fn render_hooks_config_menu(state: &HooksConfigMenuState, area: Rect, buf: &
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         Paragraph::new(Line::from(vec![Span::styled(
             breadcrumb,
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         )]))
         .render(subtitle_area, buf);
     }
@@ -431,21 +433,15 @@ pub fn render_hooks_config_menu(state: &HooksConfigMenuState, area: Rect, buf: &
         .alignment(Alignment::Left)
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0))
-        .style(Style::default().bg(CLAWDE_PANEL_BG))
+        .style(Style::default().bg(p.panel_bg))
         .render(layout.body_area, buf);
-    let footer = match state.mode {
-        HooksMenuMode::SelectEvent => " enter drill  ·  esc close",
-        HooksMenuMode::SelectMatcher => " enter drill  ·  esc back",
-        HooksMenuMode::SelectHook => " enter view  ·  esc back",
-        HooksMenuMode::ViewHook => " esc back",
+    let hints: &[(&str, &str)] = match state.mode {
+        HooksMenuMode::SelectEvent => &[("enter", "drill"), ("esc", "close")],
+        HooksMenuMode::SelectMatcher => &[("enter", "drill"), ("esc", "back")],
+        HooksMenuMode::SelectHook => &[("enter", "view"), ("esc", "back")],
+        HooksMenuMode::ViewHook => &[("esc", "back")],
     };
-    Paragraph::new(Line::from(vec![Span::styled(
-        footer,
-        Style::default()
-            .fg(CLAWDE_MUTED)
-            .add_modifier(Modifier::ITALIC),
-    )]))
-    .render(layout.footer_area, buf);
+    render_popup_footer_buf(buf, layout.footer_area, hints);
 }
 
 // ---- Screen 1: event list -------------------------------------------------
@@ -454,14 +450,15 @@ fn render_event_list(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<'s
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(""));
 
+    let p = current_palette();
     if state.events.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             "  No hooks configured.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]));
         lines.push(Line::from(vec![Span::styled(
             "  Edit ~/.clawde/settings.json to add hooks.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(p.disabled),
         )]));
     } else {
         for (i, event) in state.events.iter().enumerate() {
@@ -486,13 +483,12 @@ fn render_matcher_list(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<
     let event = state.selected_event.as_deref().unwrap_or("?");
 
     lines.push(Line::from(""));
+    let p = current_palette();
     lines.push(Line::from(vec![
-        Span::styled("  Event: ", Style::default().fg(Color::DarkGray)),
+        Span::styled("  Event: ", Style::default().fg(p.disabled)),
         Span::styled(
             event.to_string(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         ),
     ]));
     lines.push(Line::from(""));
@@ -520,14 +516,15 @@ fn render_hook_list(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<'st
     let matcher = state.selected_matcher.as_deref().unwrap_or("?");
 
     lines.push(Line::from(""));
+    let p = current_palette();
     lines.push(Line::from(vec![
         Span::styled("  ", Style::default()),
-        Span::styled(event.to_string(), Style::default().fg(Color::Cyan)),
-        Span::styled(" / ", Style::default().fg(Color::DarkGray)),
+        Span::styled(event.to_string(), Style::default().fg(p.accent)),
+        Span::styled(" / ", Style::default().fg(p.disabled)),
         Span::styled(
             matcher.to_string(),
             Style::default()
-                .fg(Color::White)
+                .fg(p.text_light)
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
@@ -546,6 +543,7 @@ fn render_hook_list(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<'st
 // ---- Screen 4: hook detail ------------------------------------------------
 
 fn render_hook_detail(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<'static>>) {
+    let p = current_palette();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let hooks = state.hooks_for_selection();
     let hook = match hooks.get(state.selected) {
@@ -553,7 +551,7 @@ fn render_hook_detail(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<'
         None => {
             lines.push(Line::from(vec![Span::styled(
                 "  Hook not found.",
-                Style::default().fg(Color::Red),
+                Style::default().fg(p.error),
             )]));
             return (" Hook Detail ", lines);
         }
@@ -566,21 +564,21 @@ fn render_hook_detail(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<'
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         "  Target:",
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(p.disabled),
     )]));
     // Wrap long target strings across multiple lines
     for chunk in hook.target.chars().collect::<Vec<_>>().chunks(60) {
         let text: String = chunk.iter().collect();
         lines.push(Line::from(vec![Span::styled(
             format!("    {text}"),
-            Style::default().fg(Color::White),
+            Style::default().fg(p.text_light),
         )]));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         "  Edit ~/.clawde/settings.json to modify hooks.",
         Style::default()
-            .fg(Color::DarkGray)
+            .fg(p.disabled)
             .add_modifier(Modifier::ITALIC),
     )]));
     (" Hook Detail ", lines)
@@ -589,23 +587,20 @@ fn render_hook_detail(state: &HooksConfigMenuState) -> (&'static str, Vec<Line<'
 // ---- Line helpers ----------------------------------------------------------
 
 fn push_list_row(lines: &mut Vec<Line<'static>>, label: &str, badge: &str, selected: bool) {
-    let bg = if selected {
-        CLAWDE_ACCENT
-    } else {
-        CLAWDE_PANEL_BG
-    };
+    let p = current_palette();
+    let bg = if selected { p.selected_bg } else { p.panel_bg };
     let row_style = if selected {
         Style::default()
-            .fg(Color::White)
+            .fg(p.text_light)
             .bg(bg)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(CLAWDE_TEXT).bg(bg)
+        Style::default().fg(p.text_light).bg(bg)
     };
     let badge_style = if selected {
-        Style::default().fg(Color::Rgb(248, 220, 236)).bg(bg)
+        Style::default().fg(p.text_light).bg(bg)
     } else {
-        Style::default().fg(CLAWDE_MUTED).bg(bg)
+        Style::default().fg(p.disabled).bg(bg)
     };
     lines.push(Line::from(vec![
         Span::styled(" ", Style::default().bg(bg)),
@@ -615,12 +610,10 @@ fn push_list_row(lines: &mut Vec<Line<'static>>, label: &str, badge: &str, selec
 }
 
 fn push_detail_row(lines: &mut Vec<Line<'static>>, key: &str, value: &str) {
+    let p = current_palette();
     lines.push(Line::from(vec![
-        Span::styled(
-            format!("  {key:<10}  "),
-            Style::default().fg(Color::DarkGray),
-        ),
-        Span::styled(value.to_string(), Style::default().fg(Color::White)),
+        Span::styled(format!("  {key:<10}  "), Style::default().fg(p.disabled)),
+        Span::styled(value.to_string(), Style::default().fg(p.text_light)),
     ]));
 }
 

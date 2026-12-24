@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 use unicode_width::UnicodeWidthStr;
 
 use crate::overlays::{
-    begin_modal_buf, modal_header_line_area, render_popup_header_buf, PopupTone, CLAWDE_ACCENT,
-    CLAWDE_MUTED, CLAWDE_PANEL_BG, CLAWDE_TEXT,
+    begin_modal_buf, modal_header_line_area, render_popup_footer_buf, render_popup_header_buf,
+    PopupTone, POPUP_WIDTH_WIDE,
 };
+use crate::theme_colors::{current_palette, ColorPalette};
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -52,13 +53,13 @@ impl AgentStatus {
         }
     }
 
-    pub fn color(&self) -> Color {
+    pub fn color(&self, p: &ColorPalette) -> Color {
         match self {
-            Self::Idle => Color::DarkGray,
-            Self::Running => Color::Green,
-            Self::WaitingForTool => Color::Yellow,
-            Self::Complete => Color::Cyan,
-            Self::Failed => Color::Red,
+            Self::Idle => p.disabled,
+            Self::Running => p.success,
+            Self::WaitingForTool => p.warning,
+            Self::Complete => p.info,
+            Self::Failed => p.error,
         }
     }
 }
@@ -915,9 +916,10 @@ pub fn render_agents_menu(state: &AgentsMenuState, area: Rect, buf: &mut Buffer)
         return;
     }
 
-    let layout = begin_modal_buf(buf, area, 92, 30, 2, 1);
+    let p = current_palette();
+    let layout = begin_modal_buf(buf, area, POPUP_WIDTH_WIDE, 30, 2, 1);
     let deleting = state.pending_delete.is_some();
-    let (title, subtitle, footer) = match &state.route {
+    let (title, subtitle) = match &state.route {
         AgentsRoute::List => (
             "Agents".to_string(),
             format!(
@@ -925,7 +927,6 @@ pub fn render_agents_menu(state: &AgentsMenuState, area: Rect, buf: &mut Buffer)
                 state.active_agents.len(),
                 state.definitions.len()
             ),
-            " enter open  ·  a activate  ·  esc close".to_string(),
         ),
         AgentsRoute::Detail(idx) => (
             state
@@ -934,28 +935,21 @@ pub fn render_agents_menu(state: &AgentsMenuState, area: Rect, buf: &mut Buffer)
                 .map(|def| def.name.clone())
                 .unwrap_or_else(|| "Agent".to_string()),
             " Review configuration and prompt details.".to_string(),
-            if deleting {
-                " Delete this agent?  y confirm  ·  n cancel".to_string()
-            } else {
-                " enter edit  ·  a activate  ·  d delete  ·  esc back".to_string()
-            },
         ),
         AgentsRoute::Editor(Some(_)) => (
             "Edit agent".to_string(),
             " Update metadata, tools, and prompt instructions.".to_string(),
-            " tab move  ·  ctrl+s save  ·  esc back".to_string(),
         ),
         AgentsRoute::Editor(None) => (
             "Create agent".to_string(),
             " Define a new reusable agent for this workspace.".to_string(),
-            " tab move  ·  ctrl+s save  ·  esc back".to_string(),
         ),
     };
     render_popup_header_buf(buf, layout.header_area, &title, "esc", PopupTone::Normal);
     if let Some(subtitle_area) = modal_header_line_area(layout.header_area, 1) {
         Paragraph::new(Line::from(vec![Span::styled(
             subtitle,
-            Style::default().fg(CLAWDE_MUTED),
+            Style::default().fg(p.disabled),
         )]))
         .render(subtitle_area, buf);
     }
@@ -974,33 +968,35 @@ pub fn render_agents_menu(state: &AgentsMenuState, area: Rect, buf: &mut Buffer)
             render_agent_editor(state, layout.body_area, buf);
         }
     }
-    let footer_style = if deleting {
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(CLAWDE_MUTED)
-            .add_modifier(Modifier::ITALIC)
+    let hints: &[(&str, &str)] = match &state.route {
+        AgentsRoute::List => &[("enter", "open"), ("a", "activate"), ("esc", "close")],
+        AgentsRoute::Detail(_) if deleting => &[("y", "confirm delete"), ("n", "cancel")],
+        AgentsRoute::Detail(_) => &[
+            ("enter", "edit"),
+            ("a", "activate"),
+            ("d", "delete"),
+            ("esc", "back"),
+        ],
+        AgentsRoute::Editor(_) => &[("tab", "move"), ("ctrl+s", "save"), ("esc", "back")],
     };
-    Paragraph::new(Line::from(vec![Span::styled(footer, footer_style)]))
-        .render(layout.footer_area, buf);
+    render_popup_footer_buf(buf, layout.footer_area, hints);
 }
 
 fn render_agents_list(state: &AgentsMenuState, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     let mut lines = Vec::new();
     if !state.active_agents.is_empty() {
         lines.push(Line::from(vec![Span::styled(
             " Active now",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]));
         for agent in state.active_agents.iter().take(3) {
             lines.push(Line::from(vec![
-                Span::styled(" ", Style::default().fg(CLAWDE_MUTED)),
-                Span::styled(agent.name.clone(), Style::default().fg(CLAWDE_TEXT)),
+                Span::styled(" ", Style::default().fg(p.disabled)),
+                Span::styled(agent.name.clone(), Style::default().fg(p.text_light)),
                 Span::styled(
                     format!("  {}", agent.status.label()),
-                    Style::default().fg(agent.status.color()),
+                    Style::default().fg(agent.status.color(&p)),
                 ),
             ]));
         }
@@ -1047,11 +1043,12 @@ fn render_agents_list(state: &AgentsMenuState, area: Rect, buf: &mut Buffer) {
         lines.push(agent_list_row(def.name.clone(), meta, selected, area.width));
     }
     Paragraph::new(lines)
-        .style(Style::default().bg(CLAWDE_PANEL_BG))
+        .style(Style::default().bg(p.panel_bg))
         .render(area, buf);
 }
 
 fn render_agent_detail(def: &AgentDefinition, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     let mut lines = Vec::new();
     // One field list for the popup and `/agent <name>`; see
     // `agent_detail_fields`.
@@ -1059,24 +1056,22 @@ fn render_agent_detail(def: &AgentDefinition, area: Rect, buf: &mut Buffer) {
         let bold = label == "Name";
         let value_style = if bold {
             Style::default()
-                .fg(CLAWDE_TEXT)
+                .fg(p.text_light)
                 .add_modifier(Modifier::BOLD)
         } else if label == "Tools" && value == "All tools" {
-            Style::default().fg(CLAWDE_MUTED)
+            Style::default().fg(p.disabled)
         } else {
-            Style::default().fg(CLAWDE_TEXT)
+            Style::default().fg(p.text_light)
         };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {label:<10} "), Style::default().fg(CLAWDE_MUTED)),
+            Span::styled(format!(" {label:<10} "), Style::default().fg(p.disabled)),
             Span::styled(value, value_style),
         ]));
     }
     lines.push(Line::default());
     lines.push(Line::from(vec![Span::styled(
         " Description",
-        Style::default()
-            .fg(CLAWDE_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
     )]));
     for line in def.description.lines() {
         lines.push(Line::from(vec![Span::raw(format!(" {}", line))]));
@@ -1084,14 +1079,12 @@ fn render_agent_detail(def: &AgentDefinition, area: Rect, buf: &mut Buffer) {
     lines.push(Line::default());
     lines.push(Line::from(vec![Span::styled(
         " Prompt",
-        Style::default()
-            .fg(CLAWDE_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
     )]));
     for line in def.instructions.lines().take(8) {
         lines.push(Line::from(vec![Span::styled(
             format!(" {}", line),
-            Style::default().fg(CLAWDE_TEXT),
+            Style::default().fg(p.text_light),
         )]));
     }
 
@@ -1099,23 +1092,24 @@ fn render_agent_detail(def: &AgentDefinition, area: Rect, buf: &mut Buffer) {
         lines.push(Line::default());
         lines.push(Line::from(vec![Span::styled(
             format!("⚠ Shadowed by: {}", shadow),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(p.warning),
         )]));
     }
 
     Paragraph::new(lines)
         .wrap(ratatui::widgets::Wrap { trim: false })
-        .style(Style::default().bg(CLAWDE_PANEL_BG))
+        .style(Style::default().bg(p.panel_bg))
         .render(area, buf);
 }
 
 fn render_agent_editor(state: &AgentsMenuState, area: Rect, buf: &mut Buffer) {
+    let p = current_palette();
     let editor = &state.editor;
     let selected_style = Style::default()
-        .fg(Color::White)
-        .bg(CLAWDE_ACCENT)
+        .fg(p.text_light)
+        .bg(p.selected_bg)
         .add_modifier(Modifier::BOLD);
-    let normal_style = Style::default().fg(CLAWDE_TEXT);
+    let normal_style = Style::default().fg(p.text_light);
 
     let field_style = |field: AgentEditorField| {
         if editor.selected_field == field {
@@ -1142,9 +1136,7 @@ fn render_agent_editor(state: &AgentsMenuState, area: Rect, buf: &mut Buffer) {
         Line::default(),
         Line::from(vec![Span::styled(
             " Prompt",
-            Style::default()
-                .fg(CLAWDE_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )]),
     ];
 
@@ -1169,13 +1161,13 @@ fn render_agent_editor(state: &AgentsMenuState, area: Rect, buf: &mut Buffer) {
     if let Some(msg) = editor.saved_message.as_ref() {
         footer.push(Line::from(vec![Span::styled(
             msg.clone(),
-            Style::default().fg(Color::Green),
+            Style::default().fg(p.success),
         )]));
     }
     if let Some(err) = editor.error.as_ref() {
         footer.push(Line::from(vec![Span::styled(
             err.clone(),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.error).add_modifier(Modifier::BOLD),
         )]));
     }
 
@@ -1189,7 +1181,7 @@ fn render_agent_editor(state: &AgentsMenuState, area: Rect, buf: &mut Buffer) {
     lines.extend(footer);
 
     Paragraph::new(lines)
-        .style(Style::default().bg(CLAWDE_PANEL_BG))
+        .style(Style::default().bg(p.panel_bg))
         .render(area, buf);
 }
 
@@ -1234,35 +1226,33 @@ fn wrap_preserving(line: &str, width: usize) -> Vec<String> {
 }
 
 fn render_editor_field(label: &str, value: &str, value_style: Style) -> Line<'static> {
+    let p = current_palette();
     let display = if value.is_empty() {
         "(empty)".to_string()
     } else {
         value.to_string()
     };
     Line::from(vec![
-        Span::styled(format!(" {label:<10} "), Style::default().fg(CLAWDE_MUTED)),
+        Span::styled(format!(" {label:<10} "), Style::default().fg(p.disabled)),
         Span::styled(display, value_style),
     ])
 }
 
 fn agent_list_row(title: String, meta: String, selected: bool, width: u16) -> Line<'static> {
-    let bg = if selected {
-        CLAWDE_ACCENT
-    } else {
-        CLAWDE_PANEL_BG
-    };
+    let p = current_palette();
+    let bg = if selected { p.selected_bg } else { p.panel_bg };
     let title_style = if selected {
         Style::default()
-            .fg(Color::White)
+            .fg(p.text_light)
             .bg(bg)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(CLAWDE_TEXT).bg(bg)
+        Style::default().fg(p.text_light).bg(bg)
     };
     let meta_style = if selected {
-        Style::default().fg(Color::Rgb(248, 220, 236)).bg(bg)
+        Style::default().fg(p.text_light).bg(bg)
     } else {
-        Style::default().fg(CLAWDE_MUTED).bg(bg)
+        Style::default().fg(p.disabled).bg(bg)
     };
     let mut spans = vec![
         Span::styled(" ", Style::default().bg(bg)),
@@ -1293,10 +1283,11 @@ pub fn render_coordinator_status(agents: &[AgentInfo], area: Rect, buf: &mut Buf
         return;
     }
 
+    let p = current_palette();
     Block::default()
         .title(" Active Agents ")
         .borders(Borders::TOP)
-        .style(Style::default().fg(Color::DarkGray))
+        .style(Style::default().fg(p.disabled))
         .render(area, buf);
 
     let inner = Rect {
@@ -1319,13 +1310,13 @@ pub fn render_coordinator_status(agents: &[AgentInfo], area: Rect, buf: &mut Buf
         };
 
         let (prefix, role_badge, role_color, indent) = match &agent.agent_role {
-            AgentRole::Manager => ("● ", "[MGR]", Color::Magenta, ""),
-            AgentRole::Executor { .. } => ("  ○ ", "[EXE]", Color::Cyan, "  "),
+            AgentRole::Manager => ("● ", "[MGR]", p.secondary_accent, ""),
+            AgentRole::Executor { .. } => ("  ○ ", "[EXE]", p.info, "  "),
             AgentRole::Normal => {
                 if agent.is_coordinator {
-                    ("● ", "", Color::Green, "")
+                    ("● ", "", p.success, "")
                 } else {
-                    ("  ○ ", "", Color::DarkGray, "  ")
+                    ("  ○ ", "", p.disabled, "  ")
                 }
             }
         };
@@ -1347,7 +1338,7 @@ pub fn render_coordinator_status(agents: &[AgentInfo], area: Rect, buf: &mut Buf
 
         let mut spans = vec![
             Span::styled(indent.to_string(), Style::default()),
-            Span::styled(prefix, Style::default().fg(agent.status.color())),
+            Span::styled(prefix, Style::default().fg(agent.status.color(&p))),
         ];
         if !role_badge.is_empty() {
             spans.push(Span::styled(
@@ -1356,18 +1347,18 @@ pub fn render_coordinator_status(agents: &[AgentInfo], area: Rect, buf: &mut Buf
             ));
         }
         spans.extend(vec![
-            Span::styled(agent.name.clone(), Style::default().fg(Color::White)),
-            Span::styled(model_str, Style::default().fg(Color::DarkGray)),
+            Span::styled(agent.name.clone(), Style::default().fg(p.text_light)),
+            Span::styled(model_str, Style::default().fg(p.disabled)),
             Span::styled(
                 format!(" [{}]", agent.status.label()),
-                Style::default().fg(agent.status.color()),
+                Style::default().fg(agent.status.color(&p)),
             ),
             Span::styled(
                 format!(" {} turns", agent.turns_completed),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(p.disabled),
             ),
-            Span::styled(tool_str, Style::default().fg(Color::Yellow)),
-            Span::styled(cost_str, Style::default().fg(Color::DarkGray)),
+            Span::styled(tool_str, Style::default().fg(p.warning)),
+            Span::styled(cost_str, Style::default().fg(p.disabled)),
         ]);
 
         let line = Line::from(spans);

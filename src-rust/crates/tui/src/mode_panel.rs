@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::overlays::{
     begin_modal_frame, modal_header_line_area, render_popup_footer, render_popup_header,
-    render_scrollbar, PopupTone, POPUP_WIDTH_WIDE,
+    render_scrollbar, truncate_to_width, PopupTone, POPUP_WIDTH_WIDE,
 };
 use crate::theme_colors::current_palette;
 
@@ -217,31 +217,42 @@ pub fn render_mode_panel(frame: &mut Frame, panel: &ModePanel, area: Rect) {
     for (i, mode) in panel.modes[start..end].iter().enumerate() {
         let real_i = start + i;
         let is_selected = real_i == panel.selected_idx;
-        let bg = if is_selected { p.accent } else { p.panel_bg };
-        let fg = if is_selected {
-            p.panel_bg
+        let bg = if is_selected {
+            p.selected_bg
         } else {
-            p.text_light
+            p.panel_bg
         };
-        let desc_fg = if is_selected { p.panel_bg } else { p.disabled };
+        let fg = p.text_light;
+        let desc_fg = if is_selected {
+            p.text_light
+        } else {
+            p.disabled
+        };
 
         let mut row_spans: Vec<Span> = Vec::new();
         row_spans.push(Span::styled(" ", Style::default().bg(bg)));
         let active_marker = if mode.active { "● " } else { "  " };
         let badge = if mode.custom { " (custom)" } else { "" };
         row_spans.push(Span::styled(
-            format!("{active_marker}{:<14}{}", mode.label, badge),
+            format!("{active_marker}{:<15}", format!("{}{}", mode.label, badge)),
             Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-        ));
-        row_spans.push(Span::styled(
-            mode.description.clone(),
-            Style::default().fg(desc_fg).bg(bg),
         ));
         let bar_col = if panel.modes.len() > MODE_PICK_VIEWPORT {
             1
         } else {
             0
         };
+        let fixed: usize = row_spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        let desc_width = (layout.body_area.width as usize)
+            .saturating_sub(fixed + bar_col)
+            .max(1);
+        row_spans.push(Span::styled(
+            truncate_to_width(&mode.description, desc_width),
+            Style::default().fg(desc_fg).bg(bg),
+        ));
         let used: usize = row_spans
             .iter()
             .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
