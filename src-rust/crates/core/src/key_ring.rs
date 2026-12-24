@@ -423,9 +423,12 @@ impl KeyRing {
     // Status queries
     // -----------------------------------------------------------------------
 
-    /// Clear an exhausted key's cooldown (e.g. the health poller has
-    /// confirmed the key is working again). Returns `true` if the index was
-    /// valid.
+    /// Clear an exhausted key's cooldown unconditionally. Returns `true` if
+    /// the index was valid.
+    ///
+    /// Retained for callers that need a full reset. Health probes use
+    /// [`Self::mark_credential_healthy`] so live rate-limit cooldowns survive.
+    #[allow(dead_code)] // public API kept for full resets; health probes use mark_credential_healthy
     pub fn mark_healthy(&mut self, index: usize) -> bool {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.cooldown_until = None;

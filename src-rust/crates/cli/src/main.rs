@@ -1381,7 +1381,7 @@ async fn main() -> anyhow::Result<()> {
     let log_level = if verbose { "debug" } else { "warn" };
     let base_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
-    let log_filter = base_filter
+    let mut log_filter = base_filter
         .add_directive(
             "rmcp::service::client=error"
                 .parse()
@@ -1415,6 +1415,12 @@ async fn main() -> anyhow::Result<()> {
         .add_directive("clawde_mcp=off".parse().expect("valid directive"))
         .add_directive("clawde_bridge=off".parse().expect("valid directive"))
         .add_directive("clawde_query=off".parse().expect("valid directive"));
+    // In the TUI, core startup warnings (corrupt settings/auth store) are
+    // shown in the invalid-config dialog; writing them to stderr would
+    // clobber the alternate screen. Headless runs keep core logs.
+    if !cli.print && cli.prompt.is_none() {
+        log_filter = log_filter.add_directive("clawde_core=off".parse().expect("valid directive"));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(log_filter)
         .with_target(false)

@@ -1171,8 +1171,10 @@ pub fn render_app(frame: &mut Frame, app: &App) {
         render_ask_user_dialog(&app.ask_user_dialog, size, frame.buffer_mut());
     }
 
-    // First-launch onboarding dialog (shown after bypass dialog, below elicitation)
-    if app.onboarding_dialog.visible {
+    // First-launch onboarding dialog (shown after bypass dialog, below elicitation).
+    // Hold it behind the invalid-config error so the two never draw over each other;
+    // it appears once the error popup is dismissed.
+    if app.onboarding_dialog.visible && !app.invalid_config_dialog.visible {
         render_onboarding_dialog(frame, &app.onboarding_dialog, size);
     }
 

@@ -3,13 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Clawde Popup Model</title>
+<title>Clawde Popup Styles and Model</title>
 <style>
   :root {
     --page: #07070b;
     --screen: #0b0b11;
     --panel: #14141c;
-    --panel-2: #1a1a25;
     --line: #262636;
     --scrim: rgba(10, 10, 14, 0.78);
     --text: #ebebf0;
@@ -18,12 +17,14 @@
     --dim: #5c5c68;
     --accent: #e91e63;
     --accent-soft: #ff6b94;
+    --build: #39d353;
     --success: #4caf50;
     --error: #ff5733;
+    --error-soft: #e06c6c;
     --warning: #ff9800;
-    --info: #64b5f6;
+    --yellow: #e6d36a;
     --selected: #37375a;
-    --build: #39d353;
+    --file-bg: #232323;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
@@ -40,19 +41,32 @@
   .wrap { max-width: 1280px; margin: 0 auto; padding: 28px 22px 56px; }
   header.top { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; justify-content: space-between; margin-bottom: 18px; }
   h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: 0.01em; }
-  .sub { color: var(--muted); font-size: 12.5px; max-width: 760px; margin: 0; }
+  .sub { color: var(--muted); font-size: 12.5px; max-width: 820px; margin: 0; }
   .pill { border: 1px solid var(--line); background: rgba(20,20,28,.7); color: var(--soft); font-size: 11.5px; padding: 6px 10px; border-radius: 999px; white-space: nowrap; }
-  .states { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
-  .state-btn {
+  .style-bar, .state-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin: 0 0 10px; }
+  .state-bar { margin-bottom: 16px; }
+  .bar-label { color: var(--dim); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; width: 104px; flex: none; }
+  .styles, .states { display: flex; flex-wrap: wrap; gap: 8px; }
+  .style-btn, .state-btn {
     appearance: none; cursor: pointer; border: 1px solid var(--line); background: #101018;
     color: var(--soft); font: inherit; font-size: 12px; padding: 7px 11px; border-radius: 7px;
     transition: background .15s ease, border-color .15s ease, color .15s ease;
   }
-  .state-btn:hover { border-color: #3a3a52; color: var(--text); }
-  .state-btn[aria-pressed="true"] {
-    background: rgba(233, 30, 99, 0.16); border-color: var(--accent); color: #fff;
+  .style-btn:hover, .state-btn:hover { border-color: #3a3a52; color: var(--text); }
+  .style-btn[aria-pressed="true"] {
+    background: rgba(57, 211, 83, 0.13); border-color: var(--build); color: #fff;
+    box-shadow: 0 0 0 1px rgba(57, 211, 83, 0.22) inset;
+  }
+  .style-btn[aria-pressed="true"].proposed {
+    background: rgba(233, 30, 99, 0.16); border-color: var(--accent);
     box-shadow: 0 0 0 1px rgba(233, 30, 99, 0.25) inset;
   }
+  .state-btn[aria-pressed="true"] {
+    background: rgba(233, 30, 99, 0.13); border-color: var(--accent-soft); color: #fff;
+  }
+  .badge-tag { font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em; margin-left: 7px; padding: 1px 5px; border-radius: 3px; background: rgba(255,255,255,.06); color: var(--muted); }
+  .style-btn[aria-pressed="true"] .badge-tag { color: #d9ffe2; }
+
   .grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(280px, 0.85fr); gap: 18px; align-items: start; }
   @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
 
@@ -69,7 +83,7 @@
   .dot { width: 9px; height: 9px; border-radius: 50%; background: #33333f; display: inline-block; }
   .dot.r { background: #5a2a33; } .dot.y { background: #5a4a2a; } .dot.g { background: #2a5a38; }
   .screen {
-    position: relative; min-height: 540px; overflow: hidden; padding: 15px 18px 13px;
+    position: relative; min-height: 560px; overflow: hidden; padding: 15px 18px 13px;
     font-size: 13.5px; line-height: 1.55; color: var(--soft);
   }
   .app-bg { transition: opacity .18s ease; }
@@ -80,22 +94,25 @@
   .bg-tag.clawde { color: var(--accent-soft); }
   .bg-dim { color: var(--dim); }
   .bg-code { color: #9fb8d8; background: rgba(120, 140, 180, 0.08); border-left: 2px solid #2a3a52; padding: 2px 8px; margin: 4px 0; display: block; }
-  .bg-prompt {
-    margin-top: 18px; border-top: 1px solid #1b1b26; padding-top: 9px; color: var(--dim);
-  }
+  .bg-prompt { margin-top: 18px; border-top: 1px solid #1b1b26; padding-top: 9px; color: var(--dim); }
   .bg-prompt .caret { color: var(--build); }
   .scrim {
     position: absolute; inset: 0; background: var(--scrim);
     backdrop-filter: blur(0.6px); z-index: 2;
   }
+  .scrim.hidden { display: none; }
+
+  /* Shared popup shell */
   .popup {
     position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-    width: min(72ch, calc(100% - 40px)); max-width: 680px;
+    width: min(72ch, calc(100% - 40px)); max-width: 720px;
     background: var(--panel); color: var(--text); z-index: 3;
     padding: 14px 18px 12px; border-radius: 3px;
     box-shadow: 0 30px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
   }
-  .popup::before {
+
+  /* Target model style */
+  .popup.style-target::before {
     content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px;
     background: linear-gradient(90deg, var(--accent), rgba(233, 30, 99, 0.15) 55%, transparent);
   }
@@ -154,19 +171,136 @@
   .pop-foot kbd { color: var(--soft); font: inherit; background: rgba(255,255,255,0.045); padding: 1px 5px; border-radius: 3px; margin-right: 4px; }
   .pop-foot .sep { color: #3d3d4d; margin: 0 7px; }
 
+  /* Existing style A: full Border::ALL boxes */
+  .popup.style-a {
+    width: min(72ch, calc(100% - 32px)); padding: 0; background: transparent;
+    box-shadow: none; max-width: 720px; border-radius: 0;
+  }
+  .frame-a {
+    position: relative; border: 1px solid #9a9a9a; padding: 16px 22px 12px;
+    color: var(--text); background: #0c0c10;
+  }
+  .frame-a .border-title {
+    position: absolute; top: -0.78em; left: 1.4ch; padding: 0 6px;
+    background: #0c0c10; white-space: nowrap; font-weight: 400; color: #d6d6de;
+  }
+  .frame-a.frame-file { border-color: var(--yellow); background: var(--file-bg); color: #fff; font-size: 13px; }
+  .frame-file .border-title { background: var(--file-bg); color: var(--yellow); font-weight: 700; }
+  .a-spacer { height: 9px; }
+  .a-header { color: #fff; }
+  .a-item { color: #6e6e76; }
+  .a-options { margin-top: 2px; display: flex; flex-wrap: wrap; gap: 2ch; align-items: baseline; }
+  .a-sel { font-weight: 700; }
+  .a-sel.red { color: #ff5f5f; }
+  .a-sel.yellow { color: #ffe066; }
+  .a-unsel { color: #6e6e76; }
+  .a-foot { margin-top: 7px; color: #6e6e76; font-style: italic; font-size: 12px; }
+  .a-cred-helper { color: #5a5a5a; font-size: 12.5px; }
+  .a-cred-input { color: #ebebf0; margin: 8px 0 9px; white-space: pre-wrap; word-break: break-all; }
+  .a-cred-error { color: #ff5f5f; font-size: 12.5px; }
+  .cred-cursor { background: #c8c8c8; }
+
+  /* Existing style B: borderless CLAWDE_* dark panels */
+  .popup.style-b {
+    width: min(72ch, calc(100% - 36px)); padding: 12px 17px 10px;
+    background: #14141c; border-radius: 0; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+  .popup.style-b.w60 { width: min(60ch, calc(100% - 36px)); }
+  .popup.style-b.w65 { width: min(65ch, calc(100% - 36px)); }
+  .b-title-row, .b-title-row * { line-height: 1.45; }
+  .b-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 2px; }
+  .b-title { color: var(--build); font-weight: 700; padding-left: 1ch; }
+  .b-title.white { color: #fff; }
+  .b-hint { color: #5a5a5a; font-size: 11.5px; padding-right: 1ch; }
+  .b-gap { height: 9px; }
+  .b-label { color: #b4b4b4; font-size: 12.5px; padding-left: 1ch; margin-bottom: 1px; }
+  .b-value { padding-left: 1ch; color: #fff; font-size: 13px; white-space: pre-wrap; word-break: break-word; min-height: 20px; }
+  .b-value.active { font-weight: 700; }
+  .b-prefix { color: var(--build); font-weight: 700; }
+  .b-url-suffix { color: #5a5a5a; }
+  .b-placeholder { color: #5a5a5a; }
+  .b-helper { color: #5a5a5a; font-size: 11.5px; padding-left: 1ch; line-height: 1.5; }
+  .b-error { color: var(--error-soft); font-size: 12px; padding-left: 1ch; }
+  .b-check { color: #b4b4b4; font-size: 12px; padding-left: 1ch; white-space: pre-wrap; }
+  .b-checkbox { color: #b4b4b4; }
+  .b-hint-line { color: #5a5a5a; font-size: 12px; padding-left: 1ch; margin-top: 2px; }
+  .build-cursor { background: var(--build); }
+  .b-search { padding-left: 1ch; color: #5a5a5a; font-size: 12.5px; }
+  .b-search .ph { text-decoration: underline; }
+  .b-category { color: var(--build); font-weight: 700; font-size: 12.5px; padding-left: 1ch; margin-top: 5px; }
+  .b-row { display: flex; gap: 8px; align-items: baseline; padding: 1px 1ch; color: #fff; font-size: 12.5px; white-space: nowrap; }
+  .b-row.selected { background: var(--build); color: #fff; font-weight: 400; }
+  .b-desc { color: #5a5a5a; }
+  .b-row.selected .b-desc { color: #d8d8d8; }
+  .b-badge { margin-left: auto; color: var(--build); background: #14141c; padding: 0 5px; font-size: 10.5px; border-radius: 2px; }
+  .b-row.selected .b-badge { background: rgba(20, 20, 28, 0.88); }
+
+  /* Existing style C: theme-aware begin_modal_frame panels */
+  .popup.style-c {
+    width: min(70ch, calc(100% - 36px)); padding: 12px 16px 10px;
+    background: var(--panel); border-radius: 0; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+  .popup.style-c.w92 { width: min(92ch, calc(100% - 28px)); }
+  .c-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .c-title { color: var(--text); font-weight: 700; padding-left: 1ch; }
+  .c-hint { color: #6e6e76; font-size: 11.5px; padding-right: 1ch; }
+  .c-subtitle { color: #6e6e76; font-size: 12px; padding-left: 1ch; margin-top: 1px; }
+  .c-search { color: #6e6e76; font-size: 12px; padding-left: 1ch; margin-top: 8px; }
+  .c-search .ph { text-decoration: underline; }
+  .c-gap { height: 10px; }
+  .c-theme-row { display: flex; align-items: baseline; gap: 9px; padding: 1px 1ch; color: var(--text); font-size: 12.5px; margin: 1px 0; white-space: nowrap; overflow: hidden; }
+  .c-theme-row.selected { background: var(--accent); color: #fff; }
+  .c-swatches { display: inline-flex; flex: none; gap: 0; }
+  .c-swatches i { display: inline-block; width: 2ch; height: 1.05em; vertical-align: -0.15em; }
+  .c-theme-name { font-weight: 700; width: 12ch; flex: none; }
+  .c-theme-desc { color: #6e6e76; overflow: hidden; text-overflow: ellipsis; }
+  .c-theme-row.selected .c-theme-desc { color: #f8dcec; }
+  .c-footer { color: #6e6e76; font-style: italic; font-size: 11.5px; margin-top: 11px; padding-left: 1ch; white-space: pre-wrap; }
+  .c-footer.warn { color: var(--warning); font-weight: 700; font-style: normal; }
+  .c-cols { display: grid; grid-template-columns: 1.05fr 1px 0.95fr; gap: 11px; margin-top: 8px; }
+  .c-divider { background: #6e6e76; opacity: .55; }
+  .c-col { min-width: 0; }
+  .c-section { color: var(--accent); font-weight: 700; font-size: 12px; padding-left: 1ch; margin-top: 6px; }
+  .c-section:first-child { margin-top: 0; }
+  .c-kbrow { display: flex; gap: 8px; padding-left: 2ch; font-size: 11.5px; color: #6e6e76; white-space: nowrap; overflow: hidden; }
+  .c-kbrow b { color: var(--text); flex: none; }
+  .c-cmdrow { display: flex; gap: 7px; padding-left: 2ch; font-size: 11.5px; color: #6e6e76; white-space: nowrap; overflow: hidden; }
+  .c-cmdrow b { color: var(--text); flex: none; }
+  .c-cmdrow .alias { color: #6e6e76; }
+
+  /* Side cards and comparison */
   .side { display: grid; gap: 14px; }
   .card { border: 1px solid var(--line); border-radius: 9px; background: rgba(15, 15, 23, 0.82); padding: 14px 15px; }
-  .card h2 { margin: 0 0 8px; font-size: 12.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+  .card h2, .section-heading { margin: 0 0 8px; font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
   .state-note { color: var(--soft); font-size: 12.5px; margin: 0; }
   .state-note strong { color: var(--text); }
-  .anatomy { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; font-size: 12px; color: var(--soft); }
-  .anatomy li { display: grid; grid-template-columns: 18px 1fr; gap: 6px; }
-  .anatomy .n { color: var(--accent); font-weight: 700; }
+  .traits { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 5px; font-size: 11.5px; color: var(--soft); }
+  .traits li { padding-left: 12px; position: relative; }
+  .traits li::before { content: "·"; position: absolute; left: 1px; color: var(--build); font-weight: 700; }
   .swatches { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; font-size: 11px; }
   .swatch { display: flex; gap: 8px; align-items: center; color: var(--soft); }
   .chip { width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.12); flex: none; }
-  .tokens { margin: 0; padding-left: 16px; color: var(--soft); font-size: 12px; display: grid; gap: 5px; }
   .legend { color: var(--dim); font-size: 11.5px; margin-top: 10px; }
+
+  .compare-wrap { margin-top: 20px; }
+  .compare-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1100px) { .compare-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .compare-grid { grid-template-columns: 1fr; } }
+  .compare-card { border: 1px solid var(--line); border-radius: 9px; background: rgba(15, 15, 23, 0.82); padding: 12px 13px; }
+  .compare-card.active { border-color: #4a4a68; }
+  .compare-card.proposed { border-color: rgba(233, 30, 99, .5); }
+  .compare-card h3 { margin: 0 0 3px; font-size: 12px; color: var(--text); }
+  .compare-card .tagline { font-size: 10.5px; color: var(--dim); margin: 0 0 8px; }
+  .compare-card ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 11px; color: var(--soft); }
+  .compare-card li { padding-left: 11px; position: relative; }
+  .compare-card li::before { content: "›"; position: absolute; left: 0; color: var(--dim); }
+  .compare-card .examples { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; }
+  .bottom-grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 14px; margin-top: 14px; }
+  @media (max-width: 900px) { .bottom-grid { grid-template-columns: 1fr; } }
+  .anatomy { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; font-size: 12px; color: var(--soft); }
+  .anatomy li { display: grid; grid-template-columns: 18px 1fr; gap: 6px; }
+  .anatomy .n { color: var(--accent); font-weight: 700; }
+  .tokens { margin: 0; padding-left: 16px; color: var(--soft); font-size: 12px; display: grid; gap: 5px; }
   footer.note { color: var(--dim); font-size: 11.5px; margin-top: 20px; border-top: 1px solid var(--line); padding-top: 12px; }
 </style>
 </head>
@@ -174,22 +308,29 @@
 <div class="wrap">
   <header class="top">
     <div>
-      <h1>Clawde Popup Model</h1>
-      <p class="sub">One popup language for the TUI: dim scrim, borderless panel, accent title, consistent fields and footer keys. Use the state buttons to inspect each state.</p>
+      <h1>Clawde Popup Styles and Model</h1>
+      <p class="sub">One target popup model beside the three visual families in the TUI today. Style tabs switch between the proposed model and real existing styles; state tabs show how each one renders in different modes.</p>
     </div>
-    <span class="pill">Design prototype · pairs with docs/popup-design-reference.md</span>
+    <span class="pill">Design reference · docs/popup-design-reference.md</span>
   </header>
 
-  <div class="states" id="states" role="group" aria-label="Popup states"></div>
+  <div class="style-bar">
+    <span class="bar-label">Style family</span>
+    <div class="styles" id="styles" role="group" aria-label="Popup style family"></div>
+  </div>
+  <div class="state-bar">
+    <span class="bar-label">State / mode</span>
+    <div class="states" id="states" role="group" aria-label="Popup state"></div>
+  </div>
 
   <div class="grid">
     <section class="term" aria-label="Terminal popup preview">
       <div class="term-bar">
         <span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span>
-        <span>clawde — layout · 112×34</span>
+        <span>clawde — popup styles · 112×34</span>
       </div>
       <div class="screen">
-        <div class="app-bg dimmed" aria-hidden="true">
+        <div class="app-bg" id="app-bg" aria-hidden="true">
           <div class="bg-line bg-user"><span class="bg-tag">❯ you</span>  connect the new provider and test a model call</div>
           <div class="bg-line"><span class="bg-tag clawde">● clawde</span>  I’ll add the provider settings, then verify the endpoint.</div>
           <div class="bg-line bg-code">cargo check --workspace</div>
@@ -200,27 +341,21 @@
           <div class="bg-line bg-prompt"><span class="caret">❯</span> <span class="caret">█</span></div>
         </div>
 
-        <div class="scrim" aria-hidden="true"></div>
-        <div id="popup" class="popup" role="dialog" aria-modal="true" aria-live="polite"></div>
+        <div class="scrim" id="scrim" aria-hidden="true"></div>
+        <div id="popup" class="popup style-target" role="dialog" aria-modal="true" aria-live="polite"></div>
       </div>
     </section>
 
     <aside class="side">
       <div class="card">
-        <h2>Current state</h2>
-        <p class="state-note" id="state-note"></p>
+        <h2>Current style</h2>
+        <p class="state-note" id="style-desc"></p>
+        <ul class="traits" id="style-traits"></ul>
       </div>
 
       <div class="card">
-        <h2>Model anatomy</h2>
-        <ol class="anatomy">
-          <li><span class="n">1</span><span><strong>Scrim</strong> — full-screen dim; transcript stays visible but quiet.</span></li>
-          <li><span class="n">2</span><span><strong>Panel</strong> — centered, borderless, <code>panel_bg</code>, thin accent rule on top.</span></li>
-          <li><span class="n">3</span><span><strong>Header</strong> — accent title left, compact status hint right.</span></li>
-          <li><span class="n">4</span><span><strong>Body</strong> — fields, options, lists. Focus = accent marker + selected background + block cursor.</span></li>
-          <li><span class="n">5</span><span><strong>Message slot</strong> — one line for error, success, or helper text; never replaces footer.</span></li>
-          <li><span class="n">6</span><span><strong>Footer</strong> — one key grammar: <code>key</code> muted bold + label dim, separated by <code>·</code>.</span></li>
-        </ol>
+        <h2>Current state</h2>
+        <p class="state-note" id="state-note"></p>
       </div>
 
       <div class="card">
@@ -229,219 +364,438 @@
           <div class="swatch"><span class="chip" style="background:#14141c"></span>panel_bg</div>
           <div class="swatch"><span class="chip" style="background:#0a0a0e"></span>scrim</div>
           <div class="swatch"><span class="chip" style="background:#ebebf0"></span>text_light</div>
-          <div class="swatch"><span class="chip" style="background:#8a8a96"></span>muted</div>
-          <div class="swatch"><span class="chip" style="background:#e91e63"></span>accent</div>
+          <div class="swatch"><span class="chip" style="background:#6e6e76"></span>disabled</div>
+          <div class="swatch"><span class="chip" style="background:#e91e63"></span>palette.accent</div>
+          <div class="swatch"><span class="chip" style="background:#39d353"></span>CLAWDE_ACCENT</div>
           <div class="swatch"><span class="chip" style="background:#4caf50"></span>success</div>
           <div class="swatch"><span class="chip" style="background:#ff5733"></span>error</div>
           <div class="swatch"><span class="chip" style="background:#ff9800"></span>warning</div>
-          <div class="swatch"><span class="chip" style="background:#64b5f6"></span>info</div>
-          <div class="swatch"><span class="chip" style="background:#37375a"></span>selected</div>
+          <div class="swatch"><span class="chip" style="background:#e6d36a"></span>Color::Yellow</div>
         </div>
-        <p class="legend">All colors come from one theme palette. Today the TUI has three sources; see the reference doc.</p>
-      </div>
-
-      <div class="card">
-        <h2>Shared rules</h2>
-        <ul class="tokens">
-          <li>Widths: compact 56 · standard 72 · wide 92 columns.</li>
-          <li>Esc cancels the innermost state first, then closes.</li>
-          <li>Single-line fields strip line breaks on paste; all fields support cursor editing.</li>
-          <li>Destructive confirm defaults to Cancel; Esc cancels the confirm only.</li>
-          <li>Busy disables body/actions, shows a spinner, and keeps Esc cancel.</li>
-          <li>Scroll and list selection clamp at measured bounds; show more-above/below hints.</li>
-          <li>Only spinners and slide-in motion request fast repaint.</li>
-        </ul>
+        <p class="legend">Style A uses literal colors; Style B uses CLAWDE_* constants and literals; Style C uses <code>current_palette()</code>. The target model uses one theme palette.</p>
       </div>
     </aside>
   </div>
 
-  <footer class="note">Static HTML/CSS/JS prototype. No external assets. It shows the target model; wiring it into ratatui is a separate change. Keyboard: ←/→ cycles states.</footer>
+  <section class="compare-wrap">
+    <h2 class="section-heading">Existing styles vs target model</h2>
+    <div class="compare-grid" id="compare"></div>
+  </section>
+
+  <div class="bottom-grid">
+    <div class="card">
+      <h2>Target model anatomy</h2>
+      <ol class="anatomy">
+        <li><span class="n">1</span><span><strong>Scrim</strong> — full-screen dim; transcript stays visible but quiet.</span></li>
+        <li><span class="n">2</span><span><strong>Panel</strong> — centered, borderless, <code>panel_bg</code>, thin accent rule on top.</span></li>
+        <li><span class="n">3</span><span><strong>Header</strong> — accent title left, compact status hint right.</span></li>
+        <li><span class="n">4</span><span><strong>Body</strong> — fields, options, lists. Focus = accent marker + selected background + block cursor.</span></li>
+        <li><span class="n">5</span><span><strong>Message slot</strong> — one line for error, success, or helper text; never replaces footer.</span></li>
+        <li><span class="n">6</span><span><strong>Footer</strong> — one key grammar: <code>key</code> muted bold + label dim, separated by <code>·</code>.</span></li>
+      </ol>
+    </div>
+    <div class="card">
+      <h2>Shared rules</h2>
+      <ul class="tokens">
+        <li>Widths: compact 56 · standard 72 · wide 92 columns.</li>
+        <li>Esc cancels the innermost state first, then closes.</li>
+        <li>Single-line fields strip line breaks on paste; all fields support cursor editing.</li>
+        <li>Destructive confirm defaults to Cancel; Esc cancels the confirm only.</li>
+        <li>Busy disables body/actions, shows a spinner, and keeps Esc cancel.</li>
+        <li>Scroll and list selection clamp at measured bounds; show more-above/below hints.</li>
+        <li>Only spinners and slide-in motion request fast repaint.</li>
+      </ul>
+    </div>
+  </div>
+
+  <footer class="note">Static HTML/CSS/JS prototype. No external assets. Existing styles are modeled from the renderers in <code>src-rust/crates/tui/src/</code>; wiring the target model into ratatui is a separate change. Keyboard: ←/→ cycles states in the current style. Deep links: <code>#a</code>, <code>#b</code>, <code>#c</code>, <code>#target</code> with optional <code>/N</code> state index.</footer>
 </div>
 
 <script>
 (function () {
   const foot = (parts) => parts.map(([k, v]) => '<kbd>' + k + '</kbd>' + v).join('<span class="sep">·</span>');
 
-  const states = [
+  const themeSwatches = ['#14141c', '#e91e63', '#4caf50', '#ebebf0'];
+  const swatch = (colors) => '<span class="c-swatches">' + colors.map(c => '<i style="background:' + c + '"></i>').join('') + '</span>';
+
+  const themeRows = (selectedLabel) => {
+    const rows = [
+      ['default', 'Clawde default theme', themeSwatches],
+      ['dark', 'High contrast dark', ['#212121', '#64b5f6', '#81c784', '#e5e5e5']],
+      ['light', 'Light terminal background', ['#ffffff', '#d32f2f', '#388e3c', '#212121']],
+      ['solarized', 'Solarized palette', ['#002b36', '#268bd2', '#859900', '#fdf6e3']],
+      ['nord', 'Nord cool blues', ['#2e3440', '#88c0d0', '#a3be8c', '#eceff4']],
+      ['dracula', 'Dracula purple', ['#282a36', '#bd93f9', '#50fa7b', '#f8f8f2']]
+    ];
+    return rows.map(([name, desc, colors]) => {
+      const sel = name === selectedLabel ? ' selected' : '';
+      return '<div class="c-theme-row' + sel + '">' + swatch(colors) +
+        '<span class="c-theme-name">' + name + '</span><span class="c-theme-desc">' + desc + '</span></div>';
+    }).join('');
+  };
+
+  const styles = [
     {
-      id: 'idle',
-      label: 'Idle',
-      note: '<strong>Idle</strong> — first field is focused, panel sits on the dim scrim, and the footer shows the primary path. No action is highlighted beyond the focused field.',
-      html: `
-        <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">step 1 of 1 · esc</span></div>
-        <div class="pop-rule"></div>
-        <div class="field">
-          <div class="field-label">Base URL</div>
-          <div class="field-row focused"><span class="caret-mark">▸</span><span class="field-val">https://api.example.com/v1<span class="block-cursor"></span></span></div>
-        </div>
-        <div class="field">
-          <div class="field-label">API key</div>
-          <div class="field-row"><span class="caret-mark dim">▸</span><span class="field-val muted">sk-…</span></div>
-        </div>
-        <div class="msg muted">  HTTPS only. The key is stored in auth.json and never echoed.</div>
-        <div class="pop-foot">${foot([['tab','next field'],['enter','save'],['esc','cancel']])}</div>
-      `
+      id: 'target',
+      label: 'Target model',
+      badge: 'proposed',
+      proposed: true,
+      description: '<strong>Proposed target.</strong> One borderless panel, theme accent title, scrim, consistent message slot, and one footer key grammar.',
+      traits: [
+        'Backdrop: full-screen dim scrim.',
+        'Panel: borderless palette panel_bg with a thin accent rule on top.',
+        'Title: theme accent, right-side context hint.',
+        'Accent: theme palette accent (pink #e91e63 in default theme).',
+        'Footer: shared key grammar, generated from bindings.',
+        'Input: cursor editing and paste in every field.'
+      ],
+      examples: 'All target states above.',
+      states: [
+        {
+          label: 'Idle',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Idle</strong> — first field is focused, panel sits on the dim scrim, and the footer shows the primary path.',
+          html: `
+            <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">step 1 of 1 · esc</span></div>
+            <div class="pop-rule"></div>
+            <div class="field">
+              <div class="field-label">Base URL</div>
+              <div class="field-row focused"><span class="caret-mark">▸</span><span class="field-val">https://api.example.com/v1<span class="block-cursor"></span></span></div>
+            </div>
+            <div class="field">
+              <div class="field-label">API key</div>
+              <div class="field-row"><span class="caret-mark dim">▸</span><span class="field-val muted">sk-…</span></div>
+            </div>
+            <div class="msg muted">  HTTPS only. The key is stored in auth.json and never echoed.</div>
+            <div class="pop-foot">${foot([['tab','next field'],['enter','save'],['esc','cancel']])}</div>`
+        },
+        {
+          label: 'Focused input',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Focused input</strong> — the active field shows a block cursor at the insertion point. Paste and cursor keys sit in the footer.',
+          html: `
+            <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">esc</span></div>
+            <div class="pop-rule"></div>
+            <div class="field">
+              <div class="field-label">Base URL</div>
+              <div class="field-row"><span class="caret-mark dim">▸</span><span class="field-val">https://api.example.com/v1</span></div>
+            </div>
+            <div class="field">
+              <div class="field-label">API key</div>
+              <div class="field-row focused"><span class="caret-mark">▸</span><span class="field-val">••••••••••••<span class="block-cursor"></span></span></div>
+            </div>
+            <div class="msg muted">  Paste with ctrl+v or bracketed paste; list secrets are masked.</div>
+            <div class="pop-foot">${foot([['←/→','move'],['ctrl+v','paste'],['tab','next field'],['enter','save'],['esc','cancel']])}</div>`
+        },
+        {
+          label: 'Validation error',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Validation error</strong> — the invalid value turns red, focus stays on that field, and one error line appears in the message slot.',
+          html: `
+            <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">esc</span></div>
+            <div class="pop-rule"></div>
+            <div class="field">
+              <div class="field-label">Base URL</div>
+              <div class="field-row focused"><span class="caret-mark">▸</span><span class="field-val err">http://api.example.com/v1<span class="block-cursor"></span></span></div>
+            </div>
+            <div class="field">
+              <div class="field-label">API key</div>
+              <div class="field-row"><span class="caret-mark dim">▸</span><span class="field-val">••••••••••••</span></div>
+            </div>
+            <div class="msg error">  Base URL must start with https://</div>
+            <div class="pop-foot">${foot([['enter','retry'],['esc','cancel']])}</div>`
+        },
+        {
+          label: 'Destructive confirm',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Destructive confirm</strong> — danger title and selected button carry the error color. Cancel is selected by default; Esc cancels the confirm only.',
+          html: `
+            <div class="pop-head"><span class="pop-title danger">Delete key</span><span class="pop-meta">esc cancel</span></div>
+            <div class="pop-rule"></div>
+            <div class="field-row"><span class="field-val">Delete the stored key for <strong>Z.AI</strong>?</span></div>
+            <div class="msg muted">  This removes the key from the rotation ring. It cannot be undone.</div>
+            <div class="option-row">
+              <button class="btn sel" type="button"><span class="mk">▸</span>[ Cancel ]</button>
+              <button class="btn danger" type="button">[ Delete key ]</button>
+            </div>
+            <div class="pop-foot">${foot([['←/→','choose'],['enter','confirm'],['esc','cancel']])}</div>`
+        },
+        {
+          label: 'Busy',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Busy</strong> — body and actions are disabled, the spinner is visible, and Esc stays available as cancel. Only animated states request fast repaint.',
+          html: `
+            <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">esc cancel</span></div>
+            <div class="pop-rule"></div>
+            <div class="field">
+              <div class="field-label">Base URL</div>
+              <div class="field-row disabled"><span class="caret-mark dim">▸</span><span class="field-val">https://api.example.com/v1</span></div>
+            </div>
+            <div class="field">
+              <div class="field-label">API key</div>
+              <div class="field-row disabled"><span class="caret-mark dim">▸</span><span class="field-val">••••••••••••</span></div>
+            </div>
+            <div class="busy-row"><span class="spinner" id="spin">⠋</span><span>Validating key and fetching models…</span></div>
+            <div class="pop-foot">${foot([['esc','cancel']])}</div>`
+        },
+        {
+          label: 'Empty',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Empty</strong> — the body replaces the list with a centered notice and a concrete next step instead of a blank rectangle.',
+          html: `
+            <div class="pop-head"><span class="pop-title">Select model</span><span class="pop-meta">esc back</span></div>
+            <div class="pop-rule"></div>
+            <div class="empty-box">
+              <div class="empty-title">No models returned</div>
+              <div class="empty-sub">The host answered, but its model list is empty.</div>
+              <div class="msg muted" style="margin-top:10px">  Press r to refresh, or e to edit the host.</div>
+            </div>
+            <div class="pop-foot">${foot([['r','refresh'],['e','edit host'],['esc','back']])}</div>`
+        },
+        {
+          label: 'Overflow',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Overflow</strong> — the body has a bounded viewport with more-above/more-below hints and clamping. Footer keys stay fixed at the bottom.',
+          html: `
+            <div class="pop-head"><span class="pop-title">Select model</span><span class="pop-meta">esc back</span></div>
+            <div class="pop-rule"></div>
+            <div class="list" role="listbox" aria-label="Models">
+              <div class="list-row"><span class="num">1</span><span>google/gemini-2.5-flash</span><span style="color:var(--dim);margin-left:auto">1M</span></div>
+              <div class="list-row sel"><span class="num">2</span><span>nvidia/nemotron-3-ultra-550b-a55b</span><span style="color:#cfcfe6;margin-left:auto">128K</span></div>
+              <div class="list-row"><span class="num">3</span><span>groq/gpt-oss-120b</span><span style="color:var(--dim);margin-left:auto">131K</span></div>
+              <div class="list-row"><span class="num">4</span><span>openrouter/free</span><span style="color:var(--dim);margin-left:auto">200K</span></div>
+              <div class="list-row"><span class="num">5</span><span>zai/glm-4.5-flash</span><span style="color:var(--dim);margin-left:auto">128K</span></div>
+            </div>
+            <div class="list-fade"></div>
+            <div class="list-more">  ↓ 6 more below</div>
+            <div class="pop-foot">${foot([['↑/↓','scroll'],['enter','select'],['esc','back']])}</div>`
+        },
+        {
+          label: 'Success',
+          popupClass: 'style-target', scrim: true,
+          note: '<strong>Success</strong> — the result replaces the form in place with one clear next action, or closes and reports in the transcript.',
+          html: `
+            <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">done</span></div>
+            <div class="pop-rule"></div>
+            <div class="ok-box">
+              <span class="ok-mark">✓</span>
+              <div>
+                <div class="ok-title">Connected to Example Provider</div>
+                <div class="ok-sub">3 models found · key 1 added to the rotation ring</div>
+              </div>
+            </div>
+            <div class="msg success">  Ready for the next prompt.</div>
+            <div class="option-row">
+              <button class="btn sel good" type="button"><span class="mk">▸</span>[ Done ]</button>
+            </div>
+            <div class="pop-foot">${foot([['enter','close']])}</div>`
+        }
+      ]
     },
     {
-      id: 'focused',
-      label: 'Focused input',
-      note: '<strong>Focused input</strong> — the active field shows a block cursor at the insertion point. Paste keys and cursor keys sit in the footer, and the helper text explains what the field accepts.',
-      html: `
-        <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">esc</span></div>
-        <div class="pop-rule"></div>
-        <div class="field">
-          <div class="field-label">Base URL</div>
-          <div class="field-row"><span class="caret-mark dim">▸</span><span class="field-val">https://api.example.com/v1</span></div>
-        </div>
-        <div class="field">
-          <div class="field-label">API key</div>
-          <div class="field-row focused"><span class="caret-mark">▸</span><span class="field-val">••••••••••••<span class="block-cursor"></span></span></div>
-        </div>
-        <div class="msg muted">  Paste with ctrl+v or bracketed paste; list secrets are masked.</div>
-        <div class="pop-foot">${foot([['←/→','move'],['ctrl+v','paste'],['tab','next field'],['enter','save'],['esc','cancel']])}</div>
-      `
+      id: 'a',
+      label: 'A · Bordered Block',
+      badge: 'existing',
+      description: '<strong>Existing family A.</strong> Older dialogs built with a full <code>Block::borders(ALL)</code>. The two examples are not uniform: backdrop and colors differ.',
+      traits: [
+        'Backdrop: none in file injection; dim in credential import.',
+        'Panel: full box border, literal colors (yellow warning or plain border).',
+        'Title: embedded in the top border.',
+        'Accent: Color::Yellow / Red / DarkGray literals.',
+        'Footer: italic hints inside the box.',
+        'Input: option row in file injection; > prompt in credential import.'
+      ],
+      examples: 'file_injection_dialog.rs, credential_import_dialog.rs.',
+      states: [
+        {
+          label: 'File injection warning',
+          popupClass: 'style-a', scrim: false,
+          note: '<strong>File injection warning (existing).</strong> Yellow full border, title embedded in the top border, dark #232323 box, red selected action, italic footer. No dark backdrop dim: the transcript stays at full brightness.',
+          html: `
+            <div class="frame-a frame-file">
+              <div class="border-title"> ⚠  File Injection Warning </div>
+              <div class="a-spacer"></div>
+              <div class="a-header">The following files are over the file size limit (100 KB):</div>
+              <div class="a-spacer"></div>
+              <div class="a-item">• docs/audit-export.log (too large)</div>
+              <div class="a-item">• assets/sample.bin (binary)</div>
+              <div class="a-spacer"></div>
+              <div class="a-options">
+                <span class="a-sel red">  ▸ [ Inject anyway ]</span>
+                <span class="a-unsel">  [ Abort ]</span>
+              </div>
+              <div class="a-foot">  ↑/↓ choose · Enter confirm · Esc abort</div>
+            </div>`
+        },
+        {
+          label: 'Credential import error',
+          popupClass: 'style-a', scrim: true,
+          note: '<strong>Credential import error (existing).</strong> Standard block border with a plain title, no padding color fill, dark overlay added in the recent fix, and the hint line replaced by a red inline error.',
+          html: `
+            <div class="frame-a frame-cred">
+              <div class="border-title"> Import OpenCode key from file </div>
+              <div class="a-cred-helper">Path to an auth.json, .env, or text file holding an oc_sk_ key</div>
+              <div class="a-cred-input">&gt; /tmp/opencode.env<span class="block-cursor cred-cursor"></span></div>
+              <div class="a-cred-error">File not found: /tmp/opencode.env</div>
+            </div>`
+        }
+      ]
     },
     {
-      id: 'error',
-      label: 'Validation error',
-      note: '<strong>Validation error</strong> — the invalid value turns red, focus stays on that field, and one error line appears in the message slot. The footer changes only to the recovery path.',
-      html: `
-        <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">esc</span></div>
-        <div class="pop-rule"></div>
-        <div class="field">
-          <div class="field-label">Base URL</div>
-          <div class="field-row focused"><span class="caret-mark">▸</span><span class="field-val err">http://api.example.com/v1<span class="block-cursor"></span></span></div>
-        </div>
-        <div class="field">
-          <div class="field-label">API key</div>
-          <div class="field-row"><span class="caret-mark dim">▸</span><span class="field-val">••••••••••••</span></div>
-        </div>
-        <div class="msg error">  Base URL must start with https://</div>
-        <div class="pop-foot">${foot([['enter','retry'],['esc','cancel']])}</div>
-      `
+      id: 'b',
+      label: 'B · Borderless dark panel',
+      badge: 'existing',
+      description: '<strong>Existing family B.</strong> Borderless dark panels using <code>CLAWDE_*</code> constants or literal Rgb values. Layout stays close, but title and highlight colors still vary.',
+      traits: [
+        'Backdrop: render_dark_overlay on the whole screen.',
+        'Panel: borderless CLAWDE_PANEL_BG (#14141c).',
+        'Title: CLAWDE_ACCENT green bold, except dialog_select uses white.',
+        'Accent: CLAWDE_ACCENT green (#39d353).',
+        'Footer: dim Rgb(90) hints inside the panel.',
+        'Input: block cursor (green) in vault and key fields.'
+      ],
+      examples: 'vault_dialog.rs, key_input_dialog.rs, dialog_select.rs.',
+      states: [
+        {
+          label: 'Vault form',
+          popupClass: 'style-b', scrim: true,
+          note: '<strong>Vault form (existing).</strong> Borderless panel with green accent title, muted field labels, white active text, green block cursor, and dim inline hints. No footer divider or shared key grammar.',
+          html: `
+            <div class="b-title-row"><span class="b-title"> Credential Vault</span><span class="b-hint">esc</span></div>
+            <div class="b-gap"></div>
+            <div class="b-label"> Vault URL</div>
+            <div class="b-value active"><span class="b-prefix">https://</span>cathead<span class="block-cursor build-cursor"></span><span class="b-url-suffix">.duckdns.org/clawde/vault.json</span></div>
+            <div class="b-helper"> remote vault: fetched over HTTPS and synced to every existing auth.json/vault.json copy; check Save local copy to also create ~/.clawde/vault.json</div>
+            <div class="b-gap"></div>
+            <div class="b-label"> Vault Password</div>
+            <div class="b-value b-placeholder"> enter password (blank if none)</div>
+            <div class="b-gap"></div>
+            <div class="b-label"> Save local copy</div>
+            <div class="b-check"><span class="b-checkbox">[ ]</span> save local vault to ~/.clawde/vault.json (used automatically with auth.json)</div>
+            <div class="b-gap"></div>
+            <div class="b-hint-line"> tab switch field   enter next field   type or paste from terminal</div>`
+        },
+        {
+          label: 'Key input',
+          popupClass: 'style-b w60', scrim: true,
+          note: '<strong>Key input (existing).</strong> Narrow 60-column variant of the same family. Green title, label muted, masked value with green block cursor, dim one-line hint. No border, no divider.',
+          html: `
+            <div class="b-title-row"><span class="b-title"> Connect Groq</span><span class="b-hint">esc</span></div>
+            <div class="b-gap"></div>
+            <div class="b-label"> API Key:</div>
+            <div class="b-value">••••••••••••••••3f9a<span class="block-cursor build-cursor"></span></div>
+            <div class="b-gap"></div>
+            <div class="b-hint-line"> enter confirm</div>`
+        },
+        {
+          label: 'Provider select',
+          popupClass: 'style-b w65', scrim: true,
+          note: '<strong>Provider select (existing).</strong> Same dark panel, but the title is white instead of green and the selected row is a full-width green highlight bar. Category names reuse the green accent.',
+          html: `
+            <div class="b-title-row"><span class="b-title white"> Select a provider</span><span class="b-hint">esc</span></div>
+            <div class="b-gap"></div>
+            <div class="b-search"> <span class="ph">S</span>earch</div>
+            <div class="b-gap"></div>
+            <div class="b-category"> Free</div>
+            <div class="b-row"> Google Gemini <span class="b-desc">(GEMINI_API_KEY)</span></div>
+            <div class="b-row selected"> Z.AI <span class="b-desc">(ZAI_API_KEY)</span><span class="b-badge">free</span></div>
+            <div class="b-row"> Groq <span class="b-desc">(GROQ_API_KEY)</span></div>
+            <div class="b-row"> OpenRouter <span class="b-desc">(OPENROUTER_API_KEY)</span></div>`
+        }
+      ]
     },
     {
-      id: 'confirm',
-      label: 'Destructive confirm',
-      note: '<strong>Destructive confirm</strong> — same frame and header, but the danger title and selected button carry the error color. Cancel is selected by default, and Esc cancels the confirmation without closing the parent popup.',
-      html: `
-        <div class="pop-head"><span class="pop-title danger">Delete key</span><span class="pop-meta">esc cancel</span></div>
-        <div class="pop-rule"></div>
-        <div class="field-row"><span class="field-val">Delete the stored key for <strong>Z.AI</strong>?</span></div>
-        <div class="msg muted">  This removes the key from the rotation ring. It cannot be undone.</div>
-        <div class="option-row">
-          <button class="btn sel" type="button"><span class="mk">▸</span>[ Cancel ]</button>
-          <button class="btn danger" type="button">[ Delete key ]</button>
-        </div>
-        <div class="pop-foot">${foot([['←/→','choose'],['enter','confirm'],['esc','cancel']])}</div>
-      `
-    },
-    {
-      id: 'busy',
-      label: 'Busy',
-      note: '<strong>Busy</strong> — body and actions are visibly disabled, the spinner sits in the header/body, and Esc stays available as cancel. Only animated states request fast repaint.',
-      html: `
-        <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">esc cancel</span></div>
-        <div class="pop-rule"></div>
-        <div class="field">
-          <div class="field-label">Base URL</div>
-          <div class="field-row disabled"><span class="caret-mark dim">▸</span><span class="field-val">https://api.example.com/v1</span></div>
-        </div>
-        <div class="field">
-          <div class="field-label">API key</div>
-          <div class="field-row disabled"><span class="caret-mark dim">▸</span><span class="field-val">••••••••••••</span></div>
-        </div>
-        <div class="busy-row"><span class="spinner" id="spin">⠋</span><span>Validating key and fetching models…</span></div>
-        <div class="pop-foot">${foot([['esc','cancel']])}</div>
-      `
-    },
-    {
-      id: 'empty',
-      label: 'Empty',
-      note: '<strong>Empty</strong> — the same panel and actions stay in place; the body replaces the list with a centered notice and a concrete next step instead of a blank rectangle.',
-      html: `
-        <div class="pop-head"><span class="pop-title">Select model</span><span class="pop-meta">esc back</span></div>
-        <div class="pop-rule"></div>
-        <div class="empty-box">
-          <div class="empty-title">No models returned</div>
-          <div class="empty-sub">The host answered, but its model list is empty.</div>
-          <div class="msg muted" style="margin-top:10px">  Press r to refresh, or e to edit the host.</div>
-        </div>
-        <div class="pop-foot">${foot([['r','refresh'],['e','edit host'],['esc','back']])}</div>
-      `
-    },
-    {
-      id: 'overflow',
-      label: 'Overflow',
-      note: '<strong>Overflow</strong> — the body has a bounded viewport with more-above/more-below hints and clamping to the measured content. Footer keys stay fixed at the bottom.',
-      html: `
-        <div class="pop-head"><span class="pop-title">Select model</span><span class="pop-meta">esc back</span></div>
-        <div class="pop-rule"></div>
-        <div class="list" role="listbox" aria-label="Models">
-          <div class="list-row"><span class="num">1</span><span>google/gemini-2.5-flash</span><span style="color:var(--dim);margin-left:auto">1M</span></div>
-          <div class="list-row sel"><span class="num">2</span><span>nvidia/nemotron-3-ultra-550b-a55b</span><span style="color:#cfcfe6;margin-left:auto">128K</span></div>
-          <div class="list-row"><span class="num">3</span><span>groq/gpt-oss-120b</span><span style="color:var(--dim);margin-left:auto">131K</span></div>
-          <div class="list-row"><span class="num">4</span><span>openrouter/free</span><span style="color:var(--dim);margin-left:auto">200K</span></div>
-          <div class="list-row"><span class="num">5</span><span>zai/glm-4.5-flash</span><span style="color:var(--dim);margin-left:auto">128K</span></div>
-        </div>
-        <div class="list-fade"></div>
-        <div class="list-more">  ↓ 6 more below</div>
-        <div class="pop-foot">${foot([['↑/↓','scroll'],['enter','select'],['esc','back']])}</div>
-      `
-    },
-    {
-      id: 'success',
-      label: 'Success',
-      note: '<strong>Success</strong> — the result replaces the form in place with one clear next action. If the flow has nowhere further to go, the popup closes instead and reports the result in the transcript.',
-      html: `
-        <div class="pop-head"><span class="pop-title">Connect provider</span><span class="pop-meta">done</span></div>
-        <div class="pop-rule"></div>
-        <div class="ok-box">
-          <span class="ok-mark">✓</span>
-          <div>
-            <div class="ok-title">Connected to Example Provider</div>
-            <div class="ok-sub">3 models found · key 1 added to the rotation ring</div>
-          </div>
-        </div>
-        <div class="msg success">  Ready for the next prompt.</div>
-        <div class="option-row">
-          <button class="btn sel good" type="button"><span class="mk">▸</span>[ Done ]</button>
-        </div>
-        <div class="pop-foot">${foot([['enter','close']])}</div>
-      `
+      id: 'c',
+      label: 'C · Themed modal frame',
+      badge: 'existing',
+      description: '<strong>Existing family C.</strong> Shared <code>begin_modal_frame</code> helpers driven by <code>current_palette()</code>. Theme-aware colors, but the title is plain text not accent and the footer stays italic.',
+      traits: [
+        'Backdrop: render_dark_overlay via begin_modal_frame.',
+        'Panel: borderless palette.panel_bg, inset by one cell.',
+        'Title: palette.text_light bold, not accent.',
+        'Accent: palette.accent (pink #e91e63 in default theme).',
+        'Footer: italic palette.disabled hints.',
+        'Input: search line plus list; scrollbar for overflow.'
+      ],
+      examples: 'theme_screen.rs, overlays.rs (help overlay).',
+      states: [
+        {
+          label: 'Theme picker',
+          popupClass: 'style-c', scrim: true,
+          note: '<strong>Theme picker (existing).</strong> Theme-aware frame with a white title, disabled subtitle, swatch blocks, and the selected theme on a full-width palette-accent pink bar. Footer hints are italic.',
+          html: `
+            <div class="c-title-row"><span class="c-title"> Choose a theme</span><span class="c-hint">esc</span></div>
+            <div class="c-subtitle"> 9 themes</div>
+            <div class="c-gap"></div>
+            ${themeRows('default')}
+            <div class="c-footer"> j/k/h/l navigate · enter apply · n create · d delete · esc close</div>`
+        },
+        {
+          label: 'Theme delete confirm',
+          popupClass: 'style-c', scrim: true,
+          note: '<strong>Theme delete confirm (existing).</strong> The confirmation is a footer notice, not a separate modal. After the fix, Esc cancels only the pending delete and keeps the picker open.',
+          html: `
+            <div class="c-title-row"><span class="c-title"> Choose a theme</span><span class="c-hint">esc</span></div>
+            <div class="c-subtitle"> 9 themes</div>
+            <div class="c-gap"></div>
+            ${themeRows('dark')}
+            <div class="c-footer warn"> Delete &quot;dark&quot;? Enter confirm · Esc cancel</div>`
+        },
+        {
+          label: 'Help overlay',
+          popupClass: 'style-c w92', scrim: true,
+          note: '<strong>Help overlay (existing).</strong> Wide theme-aware modal with a two-column body, vertical divider, acid-pink section headings, bold keys, and an italic version footer.',
+          html: `
+            <div class="c-title-row"><span class="c-title"> Shortcuts &amp; commands</span><span class="c-hint">esc</span></div>
+            <div class="c-search"> <span class="ph">S</span>earch shortcuts or commands</div>
+            <div class="c-cols">
+              <div class="c-col">
+                <div class="c-section"> Keyboard Shortcuts</div>
+                <div class="c-section"> Navigation</div>
+                <div class="c-kbrow"><b>PageUp / PgDn</b><span>Scroll messages</span></div>
+                <div class="c-kbrow"><b>j / k</b><span>Scroll one line</span></div>
+                <div class="c-section"> Input</div>
+                <div class="c-kbrow"><b>Enter</b><span>Submit message</span></div>
+                <div class="c-kbrow"><b>Alt+R</b><span>Search history</span></div>
+                <div class="c-kbrow"><b>Esc</b><span>Cancel / close</span></div>
+                <div class="c-section"> App</div>
+                <div class="c-kbrow"><b>F1 / ?</b><span>Toggle help</span></div>
+                <div class="c-kbrow"><b>Ctrl+K</b><span>Command palette</span></div>
+              </div>
+              <div class="c-divider"></div>
+              <div class="c-col">
+                <div class="c-section"> Slash Commands</div>
+                <div class="c-cmdrow"><b>/help</b><span class="alias">(h, ?)</span><span>Show help</span></div>
+                <div class="c-cmdrow"><b>/keys</b><span class="alias">()</span><span>Manage API keys</span></div>
+                <div class="c-cmdrow"><b>/model</b><span class="alias">(m)</span><span>Pick a model</span></div>
+                <div class="c-cmdrow"><b>/theme</b><span class="alias">()</span><span>Choose a theme</span></div>
+                <div class="c-cmdrow"><b>/routing</b><span class="alias">()</span><span>Edit routing</span></div>
+                <div class="c-cmdrow"><b>/rewind</b><span class="alias">()</span><span>Rewind a turn</span></div>
+              </div>
+            </div>
+            <div class="c-footer"> v0.4.0 · type to filter · ↑↓ scroll commands · esc close</div>`
+        }
+      ]
     }
   ];
 
+  const stylesEl = document.getElementById('styles');
   const statesEl = document.getElementById('states');
   const popupEl = document.getElementById('popup');
   const noteEl = document.getElementById('state-note');
-  let current = 0;
+  const descEl = document.getElementById('style-desc');
+  const traitsEl = document.getElementById('style-traits');
+  const scrimEl = document.getElementById('scrim');
+  const appBgEl = document.getElementById('app-bg');
+  const compareEl = document.getElementById('compare');
 
-  function renderState(index) {
-    current = (index + states.length) % states.length;
-    const s = states[current];
-    popupEl.innerHTML = s.html;
-    noteEl.innerHTML = s.note;
-    Array.from(statesEl.children).forEach((btn, i) => {
-      btn.setAttribute('aria-pressed', i === current ? 'true' : 'false');
-    });
-    if (s.id === 'busy') startSpinner();
-  }
-
-  states.forEach((s, i) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'state-btn';
-    b.textContent = s.label;
-    b.setAttribute('aria-pressed', 'false');
-    b.addEventListener('click', () => renderState(i));
-    statesEl.appendChild(b);
-  });
-
+  let currentStyle = 0;
+  let currentState = 0;
   let spinTimer = null;
   const frames = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
+
   function startSpinner() {
-    if (spinTimer) clearInterval(spinTimer);
+    if (spinTimer) { clearInterval(spinTimer); spinTimer = null; }
     const el = document.getElementById('spin');
     if (!el) return;
     let n = 0;
@@ -453,12 +807,110 @@
     }, 110);
   }
 
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowRight') { e.preventDefault(); renderState(current + 1); }
-    if (e.key === 'ArrowLeft') { e.preventDefault(); renderState(current - 1); }
-  });
+  function renderComparison() {
+    compareEl.innerHTML = styles.map(s => {
+      const active = styles[currentStyle] && styles[currentStyle].id === s.id ? ' active' : '';
+      const cls = 'compare-card' + active + (s.proposed ? ' proposed' : '');
+      const tag = s.id === 'target' ? 'Proposed target' : 'Existing style ' + s.id.toUpperCase();
+      return '<div class="' + cls + '">' +
+        '<h3>' + s.label + '</h3>' +
+        '<p class="tagline">' + tag + '</p>' +
+        '<ul>' + s.traits.map(t => '<li>' + t + '</li>').join('') + '</ul>' +
+        '<div class="examples">' + s.examples + '</div>' +
+        '</div>';
+    }).join('');
+  }
 
-  renderState(0);
+  function renderStyleButtons() {
+    stylesEl.innerHTML = '';
+    styles.forEach((s, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'style-btn' + (s.proposed ? ' proposed' : '');
+      b.setAttribute('aria-pressed', i === currentStyle ? 'true' : 'false');
+      b.innerHTML = s.label + '<span class="badge-tag">' + s.badge + '</span>';
+      b.addEventListener('click', () => selectStyle(i, 0, true));
+      stylesEl.appendChild(b);
+    });
+  }
+
+  function renderStateButtons() {
+    const style = styles[currentStyle];
+    statesEl.innerHTML = '';
+    style.states.forEach((st, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'state-btn';
+      b.setAttribute('aria-pressed', i === currentState ? 'true' : 'false');
+      b.textContent = st.label;
+      b.addEventListener('click', () => renderState(i, true));
+      statesEl.appendChild(b);
+    });
+  }
+
+  function renderState(index, updateHash) {
+    const style = styles[currentStyle];
+    currentState = (index + style.states.length) % style.states.length;
+    const s = style.states[currentState];
+    popupEl.className = 'popup ' + s.popupClass;
+    popupEl.innerHTML = s.html;
+    noteEl.innerHTML = s.note;
+    scrimEl.classList.toggle('hidden', !s.scrim);
+    appBgEl.classList.toggle('dimmed', !!s.scrim);
+    Array.from(statesEl.children).forEach((btn, i) => {
+      btn.setAttribute('aria-pressed', i === currentState ? 'true' : 'false');
+    });
+    if (s.id === 'busy' || s.html.indexOf('id="spin"') !== -1) startSpinner();
+    if (updateHash) syncHash();
+  }
+
+  function selectStyle(index, stateIndex, updateHash) {
+    currentStyle = (index + styles.length) % styles.length;
+    currentState = stateIndex || 0;
+    const style = styles[currentStyle];
+    descEl.innerHTML = style.description;
+    traitsEl.innerHTML = style.traits.map(t => '<li>' + t + '</li>').join('');
+    Array.from(stylesEl.children).forEach((btn, i) => {
+      btn.setAttribute('aria-pressed', i === currentStyle ? 'true' : 'false');
+    });
+    renderComparison();
+    renderStateButtons();
+    renderState(currentState, false);
+    if (updateHash) syncHash();
+  }
+
+  function syncHash() {
+    const style = styles[currentStyle];
+    const hash = '#' + style.id + '/' + currentState;
+    if (window.location.hash !== hash) {
+      try { history.replaceState(null, '', hash); } catch (e) { window.location.hash = hash; }
+    }
+  }
+
+  function applyHash() {
+    const raw = (window.location.hash || '').replace(/^#/, '');
+    if (!raw) return false;
+    const parts = raw.split('/');
+    const idx = styles.findIndex(s => s.id === parts[0]);
+    if (idx < 0) return false;
+    let st = 0;
+    if (parts.length > 1) {
+      const n = parseInt(parts[1], 10);
+      if (!isNaN(n)) st = n;
+    }
+    selectStyle(idx, st, false);
+    return true;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight') { e.preventDefault(); renderState(currentState + 1, true); }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); renderState(currentState - 1, true); }
+  });
+  window.addEventListener('hashchange', () => { applyHash(); });
+
+  renderComparison();
+  renderStyleButtons();
+  if (!applyHash()) selectStyle(0, 0, false);
 })();
 </script>
 </body>

@@ -4,9 +4,23 @@ Working reference for Clawde TUI popups. It records the inconsistencies found in
 the December 2026 popup audit, the feature gaps that remain, and the single
 popup visual model proposed for future work.
 
-The companion HTML mockup lives at `docs/popup-model/index.html`. It shows the
-proposed model in its states: idle, focused input, validation error,
-destructive confirm, busy, empty, overflow, and success.
+The companion HTML mockup lives at `docs/popup-model/index.html`. It has two
+axes: a style selector and a state selector. The target model tab shows idle,
+focused input, validation error, destructive confirm, busy, empty, overflow,
+and success. The other three tabs show the existing visual families from real
+source examples, so differences are visible side by side.
+
+## HTML mockup style coverage
+
+| Tab | Family | Existing renderers shown |
+|---|---|---|
+| Target model | Proposed unified model | All eight target states |
+| A · Bordered Block | Full `Block::borders(ALL)` boxes with literal colors | `file_injection_dialog.rs` warning (no backdrop dim) and `credential_import_dialog.rs` error (dim backdrop, plain border) |
+| B · Borderless dark panel | `CLAWDE_*` constants and literal Rgb values | `vault_dialog.rs` form, `key_input_dialog.rs` masked input, `dialog_select.rs` list with green highlight bar |
+| C · Themed modal frame | `begin_modal_frame` plus `current_palette()` | `theme_screen.rs` picker, pending delete confirmation, `overlays.rs` help overlay |
+
+Deep links select a style and state: `#target/0`, `#a/0`, `#b/1`, `#c/2`.
+The page serves from `docs/popup-model/`; it has no external assets.
 
 ## High-priority bug fixes (December 2026)
 
@@ -46,6 +60,13 @@ later popup work does not reintroduce them.
   banner stay intentionally non-dismissible/non-modal.
 - Duplicate global-search key branch removed. Onboarding Esc now persists the
   completed flag so onboarding does not return on every launch.
+- Startup dialogs: the invalid-settings/auth-store error now renders alone;
+  onboarding waits until the error popup is dismissed. In the TUI, core logs
+  are muted because the dialog already shows the error and stderr warnings
+  overwrote the alternate screen. Headless runs keep core logs.
+- Dead-code guard: `KeyRing::mark_healthy` is marked as intentionally retained
+  for full cooldown resets (health probes use `mark_credential_healthy`), which
+  clears the CI guard failure left by the provider refactor.
 
 ## Design inconsistencies
 

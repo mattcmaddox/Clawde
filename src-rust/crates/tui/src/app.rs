@@ -8010,7 +8010,9 @@ impl App {
         }
 
         // Onboarding dialog: shown on first launch, dismissed with Enter/→/Esc.
-        if self.onboarding_dialog.visible {
+        // The invalid-config error stays on top until dismissed; onboarding
+        // then appears on the next frame.
+        if self.onboarding_dialog.visible && !self.invalid_config_dialog.visible {
             match key.code {
                 KeyCode::Esc => {
                     self.onboarding_dialog.dismiss();
