@@ -312,6 +312,31 @@ impl ElicitationDialogState {
         }
     }
 
+    /// Insert pasted text into the active text/url field, dropping line
+    /// breaks (form fields are single-line). Enum fields ignore paste.
+    pub fn paste(&mut self, text: &str) {
+        let Some(field) = self.fields.get_mut(self.active_field) else {
+            return;
+        };
+        if !matches!(
+            field.kind,
+            ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Url
+        ) {
+            return;
+        }
+        let filtered: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let mut cursor = field.cursor.min(field.value.len());
+        while cursor > 0 && !field.value.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        field.value.insert_str(cursor, &filtered);
+        field.cursor = cursor + filtered.len();
+        field.error = None;
+    }
+
     /// Delete the character before the cursor in the active text/url field.
     pub fn backspace(&mut self) {
         let Some(field) = self.fields.get_mut(self.active_field) else {

@@ -960,7 +960,10 @@ pub fn handle_permission_key(pr: &mut PermissionRequest, key: KeyEvent) -> bool 
     handle_permission_key_with_kitty(pr, key, crate::keyboard_enhancement_active())
 }
 
-fn handle_permission_key_with_kitty(
+/// Internal variant that accepts the kitty-keyboard flag explicitly so the
+/// TUI's own key state matches the live CLI handler without duplicating the
+/// key mapping.
+pub(crate) fn handle_permission_key_with_kitty(
     pr: &mut PermissionRequest,
     key: KeyEvent,
     kitty_active: bool,

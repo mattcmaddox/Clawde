@@ -415,6 +415,13 @@ pub fn handle_theme_key(
     }
 
     match key.code {
+        KeyCode::Esc if screen.confirm_delete => {
+            // Esc cancels the pending delete first; it must not close the
+            // picker while the notice says "esc to cancel".
+            screen.confirm_delete = false;
+            screen.notice = None;
+            None
+        }
         KeyCode::Esc => {
             screen.close();
             None
@@ -630,6 +637,33 @@ mod tests {
             !screen.visible,
             "Picker should close before the creator opens"
         );
+    }
+
+    #[test]
+    fn handle_theme_key_esc_cancels_pending_delete_without_closing() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut screen = ThemeScreen::new();
+        screen.open("default");
+        screen.themes.push(ThemeOption {
+            name: "esc_cancel_custom".into(),
+            label: "esc_cancel_custom".into(),
+            description: "custom".into(),
+            custom: true,
+            swatch: [Color::Reset; 4],
+        });
+        screen.selected_idx = screen.themes.len() - 1;
+        let d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
+        handle_theme_key(&mut screen, d);
+        assert!(screen.confirm_delete);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let action = handle_theme_key(&mut screen, esc);
+        assert!(action.is_none());
+        assert!(screen.visible, "first Esc must only cancel the delete");
+        assert!(!screen.confirm_delete);
+        assert!(screen.notice.is_none());
+        // A second Esc closes the picker.
+        handle_theme_key(&mut screen, esc);
+        assert!(!screen.visible);
     }
 
     #[test]

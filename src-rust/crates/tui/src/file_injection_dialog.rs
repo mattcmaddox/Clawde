@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use ratatui::layout::Rect;
@@ -38,6 +39,8 @@ pub struct FileInjectionDialogState {
     pub cwd: Option<PathBuf>,
     /// Set when user confirms; consumed by main.rs to trigger send.
     pub outcome: Option<FileInjectionOutcome>,
+    /// Area used by this dialog in the last render (click-outside detection).
+    pub last_rect: Cell<Rect>,
 }
 
 impl FileInjectionDialogState {
@@ -51,6 +54,7 @@ impl FileInjectionDialogState {
             limit_kb: 0,
             cwd: None,
             outcome: None,
+            last_rect: Cell::new(Rect::default()),
         }
     }
 
@@ -157,8 +161,13 @@ pub fn render_file_injection_dialog(
     let is_directory = state.is_directory_only();
     let n_files = state.oversized.len();
 
-    // Height: 1 blank + 1 label + 1 blank + N files + 1 blank + 1 hint + 1 blank
-    let content_rows = 5 + n_files;
+    // Non-directory dialogs add a selectable option row; directory dialogs
+    // show a single dismiss hint. Height = border (2) + content rows.
+    let content_rows = if is_directory {
+        5 + n_files
+    } else {
+        6 + n_files
+    };
     let dialog_height = (content_rows as u16 + 2).min(area.height.saturating_sub(4));
     let dialog_width = 72u16.min(area.width.saturating_sub(4));
     let dialog_area = Rect {
@@ -167,6 +176,7 @@ pub fn render_file_injection_dialog(
         width: dialog_width,
         height: dialog_height,
     };
+    state.last_rect.set(dialog_area);
 
     let title = if is_directory {
         " ⚠  Directory Injection Warning "
@@ -255,21 +265,44 @@ pub fn render_file_injection_dialog(
                 .add_modifier(Modifier::ITALIC),
         )]));
     } else {
+        // Show the two selectable outcomes so Up/Down (and j/k) visibly move
+        // the highlight and Enter confirms the highlighted option.
+        let allow_selected = state.selected == 0;
+        let abort_selected = state.selected == 1;
+        let option_style = |selected: bool, fg: Color| {
+            if selected {
+                Style::default().fg(fg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            }
+        };
         lines.push(Line::from(vec![
             Span::styled(
-                "  Enter to inject anyway",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                if allow_selected {
+                    "  \u{25b8} "
+                } else {
+                    "    "
+                },
+                option_style(allow_selected, Color::Red),
             ),
             Span::styled(
-                "  ·  Esc to abort",
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
+                "[ Inject anyway ]",
+                option_style(allow_selected, Color::Red),
             ),
+            Span::styled("   ", Style::default()),
+            Span::styled(
+                if abort_selected { "\u{25b8} " } else { "  " },
+                option_style(abort_selected, Color::Yellow),
+            ),
+            Span::styled("[ Abort ]", option_style(abort_selected, Color::Yellow)),
         ]));
+        lines.push(Line::from(vec![Span::styled(
+            "  \u{2191}/\u{2193} choose \u{b7} Enter confirm \u{b7} Esc abort",
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        )]));
     }
-
-    lines.push(Line::from(""));
 
     Paragraph::new(lines)
         .wrap(Wrap { trim: false })
@@ -439,6 +472,27 @@ mod tests {
             content.contains("too large"),
             "Expected '(too large)' annotation in rendered output"
         );
+    }
+
+    #[test]
+    fn file_injection_dialog_renders_selectable_options() {
+        let mut state = FileInjectionDialogState::new();
+        state.show(
+            "input".to_string(),
+            vec![],
+            vec![("large.rs".to_string(), 250, AtFileIssue::TooLarge(250))],
+            100,
+            None,
+        );
+        state.selected = 1;
+        let content = render_to_string(&state);
+        assert!(content.contains("Inject anyway"));
+        assert!(content.contains("Abort"));
+        assert!(
+            content.contains('\u{25b8}'),
+            "selected option marker missing"
+        );
+        assert!(state.last_rect.get().area() > 0);
     }
 
     #[test]

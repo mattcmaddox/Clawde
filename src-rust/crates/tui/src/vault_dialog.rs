@@ -182,6 +182,20 @@ impl VaultDialogState {
         };
     }
 
+    pub fn focus_prev_field(&mut self) {
+        self.active_field = match self.active_field {
+            VaultField::Url => {
+                if self.url_input.trim().is_empty() {
+                    VaultField::Password
+                } else {
+                    VaultField::SaveLocal
+                }
+            }
+            VaultField::Password => VaultField::Url,
+            VaultField::SaveLocal => VaultField::Password,
+        };
+    }
+
     pub fn focus_password(&mut self) {
         self.active_field = VaultField::Password;
     }
@@ -873,6 +887,25 @@ mod tests {
         state.focus_next_field();
         assert_eq!(state.active_field, VaultField::SaveLocal);
         state.focus_next_field();
+        assert_eq!(state.active_field, VaultField::Url);
+    }
+
+    #[test]
+    fn reverse_focus_walks_fields_backwards_and_skips_hidden_checkbox() {
+        let mut state = VaultDialogState::new();
+        state.open("");
+        assert_eq!(state.active_field, VaultField::Url);
+        state.focus_prev_field();
+        assert_eq!(state.active_field, VaultField::Password);
+        state.focus_prev_field();
+        assert_eq!(state.active_field, VaultField::Url);
+
+        state.open("vault.example/v.json");
+        state.focus_prev_field();
+        assert_eq!(state.active_field, VaultField::SaveLocal);
+        state.focus_prev_field();
+        assert_eq!(state.active_field, VaultField::Password);
+        state.focus_prev_field();
         assert_eq!(state.active_field, VaultField::Url);
     }
 

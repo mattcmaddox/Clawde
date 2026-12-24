@@ -27,7 +27,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use std::cell::Cell;
 
 use crate::input_layout::{split_at_display_col, WrappedInput};
-use crate::overlays::{centered_rect, CLAWDE_PANEL_BG};
+use crate::overlays::{centered_rect, render_dark_overlay_buf, CLAWDE_PANEL_BG};
 
 const BORDER_FG: Color = Color::Rgb(120, 120, 170);
 const TITLE_FG: Color = Color::Rgb(200, 160, 255);
@@ -91,14 +91,11 @@ impl AskUserDialogState {
     /// Max visible option rows in the dialog viewport.
     const VISIBLE_OPTION_ROWS: usize = 8;
 
-    /// Navigate selection up.
+    /// Navigate selection up (wraps from the first option to the custom row).
     pub fn select_prev(&mut self) {
-        let n = self.option_count();
-        if n == 0 {
-            return;
-        }
         if self.selected_idx == 0 {
-            self.selected_idx = n; // wrap to custom row
+            // The custom row is the last selectable row (index == options len).
+            self.selected_idx = self.options_len();
             self.focus_custom_row();
         } else {
             self.selected_idx -= 1;
@@ -110,18 +107,17 @@ impl AskUserDialogState {
         self.ensure_visible();
     }
 
-    /// Navigate selection down.
+    /// Navigate selection down (wraps from the custom row to the first option).
     pub fn select_next(&mut self) {
-        let n = self.option_count();
-        if n == 0 {
-            return;
-        }
-        if self.selected_idx >= n {
+        let opts_len = self.options_len();
+        if self.selected_idx >= opts_len {
+            // Already on the custom row: wrap to the first option (or stay on
+            // the custom row when there are no options).
             self.selected_idx = 0;
-            self.in_custom_input = false;
+            self.in_custom_input = opts_len == 0;
         } else {
             self.selected_idx += 1;
-            self.in_custom_input = self.selected_idx >= self.options_len();
+            self.in_custom_input = self.selected_idx >= opts_len;
             if self.in_custom_input {
                 self.custom_cursor = self.custom_text.len();
             }
@@ -170,6 +166,20 @@ impl AskUserDialogState {
         self.custom_cursor += c.len_utf8();
         self.in_custom_input = true;
         self.selected_idx = self.options_len();
+    }
+
+    /// Insert pasted text at the cursor in the custom-text input. Line breaks
+    /// are dropped because the answer is submitted as one line.
+    pub fn paste(&mut self, text: &str) {
+        let filtered: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        if filtered.is_empty() {
+            return;
+        }
+        self.custom_text.insert_str(self.custom_cursor, &filtered);
+        self.custom_cursor += filtered.len();
+        self.in_custom_input = true;
+        self.selected_idx = self.options_len();
+        self.ensure_visible();
     }
 
     /// Backspace in the custom-text input (delete the character before the
@@ -268,11 +278,6 @@ impl AskUserDialogState {
     fn options_len(&self) -> usize {
         self.options.as_ref().map(|v| v.len()).unwrap_or(0)
     }
-
-    /// Total number of selectable rows: options + custom-text row.
-    fn option_count(&self) -> usize {
-        self.options_len() + 1
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -287,18 +292,25 @@ pub fn render_ask_user_dialog(state: &AskUserDialogState, area: Rect, buf: &mut 
         return;
     }
 
+    // Darken the screen behind the dialog so the transcript does not compete
+    // with the question.
+    render_dark_overlay_buf(buf, area);
+
     // ---- size estimate ----
     // The write-in row wraps and grows a line per overflow, so its layout is
     // needed for both the height estimate and the render below. The text sits
     // inside the border (2 cols) after the two-column selection prefix.
     let width = 58u16.min(area.width.saturating_sub(4));
+    // The question renders across the full inner width (border is 2 cols);
+    // use the same width here so the height estimate matches the render.
+    let inner_w = width.saturating_sub(2) as usize;
     let custom_layout = WrappedInput::layout(
         &state.custom_text,
         state.custom_cursor,
         width.saturating_sub(4) as usize,
     );
     let custom_lines = custom_layout.height();
-    let question_lines = word_wrap(&state.question, 52).len() as u16;
+    let question_lines = word_wrap(&state.question, inner_w).len() as u16;
     let options_count = state.options.as_ref().map(|v| v.len() as u16).unwrap_or(0);
     // Cap visible options to viewport; if options exceed it, show scroll indicators.
     let visible_options = options_count.min(AskUserDialogState::VISIBLE_OPTION_ROWS as u16);
@@ -325,7 +337,6 @@ pub fn render_ask_user_dialog(state: &AskUserDialogState, area: Rect, buf: &mut 
 
     // ---- border ----
     let border_style = Style::default().fg(BORDER_FG).bg(CLAWDE_PANEL_BG);
-    let inner_w = modal_area.width.saturating_sub(2) as usize;
     for y in modal_area.top()..modal_area.bottom() {
         let is_top = y == modal_area.top();
         let is_bot = y == modal_area.bottom() - 1;
@@ -726,6 +737,46 @@ mod overflow_tests {
             end.lines.last().unwrap().chars().count(),
             "cursor at end maps to the last row's full width"
         );
+    }
+
+    #[test]
+    fn selection_wraps_between_options_and_custom_row() {
+        let mut s = AskUserDialogState::new();
+        s.visible = true;
+        s.question = "Pick".to_string();
+        s.options = Some(vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(s.selected_idx, 0);
+        // Down: option 0 -> option 1 -> custom (index 2) -> wraps to option 0.
+        s.select_next();
+        assert_eq!(s.selected_idx, 1);
+        assert!(!s.in_custom_input);
+        s.select_next();
+        assert_eq!(s.selected_idx, 2);
+        assert!(s.in_custom_input);
+        s.select_next();
+        assert_eq!(s.selected_idx, 0);
+        assert!(!s.in_custom_input);
+        // Up from the first option lands on the custom row (not out of range).
+        s.select_prev();
+        assert_eq!(s.selected_idx, 2);
+        assert!(s.in_custom_input);
+        assert_eq!(s.selected_idx, s.options.as_ref().unwrap().len());
+        // Up again returns to the last option.
+        s.select_prev();
+        assert_eq!(s.selected_idx, 1);
+        assert!(!s.in_custom_input);
+    }
+
+    #[test]
+    fn paste_into_custom_input_switches_to_custom_row() {
+        let mut s = AskUserDialogState::new();
+        s.visible = true;
+        s.options = Some(vec!["one".to_string(), "two".to_string()]);
+        s.paste("custom\r\nanswer");
+        assert_eq!(s.custom_text, "customanswer");
+        assert_eq!(s.custom_cursor, "customanswer".len());
+        assert!(s.in_custom_input);
+        assert_eq!(s.selected_idx, 2);
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub struct InvalidConfigDialogState {
     pub error_message: String,
     /// Scroll offset for long error messages.
     pub scroll: u16,
+    /// Largest useful scroll offset, measured by the last render.
+    pub max_scroll: Cell<u16>,
 }
 
 /// What kind of configuration is broken.
@@ -57,6 +59,7 @@ impl InvalidConfigDialogState {
             kind: InvalidConfigKind::Settings,
             error_message: error.to_string(),
             scroll: 0,
+            max_scroll: Cell::new(0),
             last_rect: Cell::new(Rect::default()),
         }
     }
@@ -69,6 +72,7 @@ impl InvalidConfigDialogState {
             kind: InvalidConfigKind::ClaudeMd,
             error_message: error.to_string(),
             scroll: 0,
+            max_scroll: Cell::new(0),
             last_rect: Cell::new(Rect::default()),
         }
     }
@@ -83,6 +87,7 @@ impl InvalidConfigDialogState {
             kind: InvalidConfigKind::AuthStore,
             error_message: error.to_string(),
             scroll: 0,
+            max_scroll: Cell::new(0),
             last_rect: Cell::new(Rect::default()),
         }
     }
@@ -96,10 +101,8 @@ impl InvalidConfigDialogState {
         self.scroll = self.scroll.saturating_sub(1);
     }
 
-    pub fn scroll_down(&mut self, max: u16) {
-        if self.scroll + 1 < max {
-            self.scroll += 1;
-        }
+    pub fn scroll_down(&mut self) {
+        self.scroll = self.scroll.saturating_add(1).min(self.max_scroll.get());
     }
 }
 
@@ -220,6 +223,7 @@ pub fn render_invalid_config_dialog(
     let total_lines = lines.len() as u16;
     let visible_height = inner.height;
     let max_scroll = total_lines.saturating_sub(visible_height);
+    state.max_scroll.set(max_scroll);
     let scroll = state.scroll.min(max_scroll);
 
     Paragraph::new(lines)
@@ -333,6 +337,27 @@ mod tests {
             .map(|c| c.symbol().chars().next().unwrap_or(' '))
             .collect();
         assert!(content.contains("missing field") || content.contains("Error"));
+    }
+
+    #[test]
+    fn scroll_down_reaches_and_clamps_to_max_scroll() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let long_error = (0..80)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut state = InvalidConfigDialogState::show_settings_error(&long_error);
+        terminal
+            .draw(|frame| render_invalid_config_dialog(frame, &state, frame.area()))
+            .unwrap();
+        let max = state.max_scroll.get();
+        assert!(max > 0, "long error should overflow the dialog");
+        for _ in 0..(max as usize + 10) {
+            state.scroll_down();
+        }
+        assert_eq!(state.scroll, max, "scroll must reach the real maximum");
+        state.scroll_up();
+        assert_eq!(state.scroll, max - 1);
     }
 
     #[test]

@@ -7399,41 +7399,17 @@ async fn run_interactive(
                     // follow-up can be composed/queued — dropping the event here
                     // silently loses the pasted content.
                     //
-                    // A modal text editor owns the paste while it is open;
-                    // otherwise the text would land in the prompt behind it.
-                    if app.paste_into_open_editor(&data) {
-                        // consumed by the editor
-                    } else if app.permission_request.is_none()
-                        && !app.history_search_overlay.visible
-                        && app.history_search.is_none()
-                    {
-                        if app.key_input_dialog.visible {
-                            // Paste into API key input dialog
-                            for ch in data.chars() {
-                                app.key_input_dialog.insert_char(ch);
-                            }
-                        } else if app.custom_provider_dialog.visible {
-                            // Paste into Custom OpenAI-compatible dialog
-                            for ch in data.chars() {
-                                app.custom_provider_dialog.insert_char(ch);
-                            }
-                        } else if app.credential_import.visible {
-                            // Paste a file path into the import popup (first line only).
-                            app.credential_import.paste(&data);
-                        } else if app.keys_dialog.visible {
-                            // Paste into the /keys popup's active row new-key
-                            // buffer, trimmed to a single token. The
-                            // delete-confirm popup accepts no text.
-                            if app.keys_dialog.delete_confirm.is_none() {
-                                app.keys_dialog.paste_key(&data);
-                            }
-                        } else {
-                            // Paste into the main prompt through the shared path
-                            // so file-path/image pastes and the large-paste
-                            // placeholder are handled uniformly.
-                            app.handle_paste_data(data);
-                            app.refresh_prompt_input();
-                        }
+                    // Any open modal owns the paste: a modal text field or
+                    // filter consumes it through `paste_into_open_modal`, and
+                    // any other modal swallows it so it cannot land in the
+                    // prompt behind the popup. The prompt accepts the paste
+                    // only when no modal is open.
+                    if !app.paste_into_open_modal(&data) && !app.any_modal_open() {
+                        // Paste into the main prompt through the shared path so
+                        // file-path/image pastes and the large-paste placeholder
+                        // are handled uniformly.
+                        app.handle_paste_data(data);
+                        app.refresh_prompt_input();
                     }
                 }
                 Event::Mouse(mouse) => {

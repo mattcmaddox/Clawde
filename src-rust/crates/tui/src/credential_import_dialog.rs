@@ -4,6 +4,8 @@
 // storing the key is the App's job (it goes through the same persistence
 // path as the `/keys` editor).
 
+use std::cell::Cell;
+
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -14,7 +16,11 @@ use ratatui::Frame;
 pub struct CredentialImportState {
     pub visible: bool,
     pub path: String,
+    /// Byte cursor into `path` (supports mid-string editing).
+    pub cursor: usize,
     pub error: Option<String>,
+    /// Area used by this dialog in the last render (click-outside detection).
+    pub last_rect: Cell<Rect>,
 }
 
 impl CredentialImportState {
@@ -25,30 +31,98 @@ impl CredentialImportState {
     pub fn open(&mut self) {
         self.visible = true;
         self.path.clear();
+        self.cursor = 0;
         self.error = None;
     }
 
     pub fn close(&mut self) {
         self.visible = false;
         self.path.clear();
+        self.cursor = 0;
         self.error = None;
     }
 
+    /// Clamp the byte cursor to the current buffer on a char boundary.
+    fn clamped_cursor(&self) -> usize {
+        let mut cursor = self.cursor.min(self.path.len());
+        while cursor > 0 && !self.path.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        cursor
+    }
+
     pub fn insert_char(&mut self, c: char) {
-        self.path.push(c);
+        let mut cursor = self.clamped_cursor();
+        self.path.insert(cursor, c);
+        cursor += c.len_utf8();
+        self.cursor = cursor;
         self.error = None;
     }
 
     pub fn backspace(&mut self) {
-        self.path.pop();
+        let cursor = self.clamped_cursor();
+        if cursor > 0 {
+            let prev = self.path[..cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.path.remove(prev);
+            self.cursor = prev;
+        }
         self.error = None;
     }
 
-    /// Paste a clipboard path. Only the first line is taken, so a trailing
-    /// newline from the clipboard does not end up in the path.
+    pub fn delete_char(&mut self) {
+        let cursor = self.clamped_cursor();
+        if cursor < self.path.len() {
+            self.path.remove(cursor);
+        }
+        self.cursor = cursor;
+        self.error = None;
+    }
+
+    pub fn move_cursor_left(&mut self) {
+        let mut cursor = self.clamped_cursor();
+        if cursor > 0 {
+            cursor = self.path[..cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+        self.cursor = cursor;
+    }
+
+    pub fn move_cursor_right(&mut self) {
+        let mut cursor = self.clamped_cursor();
+        if cursor < self.path.len() {
+            cursor += self.path[cursor..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| i)
+                .unwrap_or(self.path.len() - cursor);
+        }
+        self.cursor = cursor;
+    }
+
+    pub fn move_cursor_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_cursor_end(&mut self) {
+        self.cursor = self.path.len();
+    }
+
+    /// Paste a clipboard path at the cursor. Only the first non-blank line is
+    /// taken, so a trailing newline from the clipboard does not end up in the
+    /// path.
     pub fn paste(&mut self, text: &str) {
         if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
-            self.path.push_str(line);
+            let mut cursor = self.clamped_cursor();
+            self.path.insert_str(cursor, line);
+            cursor += line.len();
+            self.cursor = cursor;
             self.error = None;
         }
     }
@@ -80,6 +154,8 @@ pub fn render_credential_import(frame: &mut Frame, state: &CredentialImportState
         width,
         height,
     };
+    state.last_rect.set(popup);
+    crate::overlays::render_dark_overlay(frame, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -105,11 +181,17 @@ pub fn render_credential_import(frame: &mut Frame, state: &CredentialImportState
         )),
         rows[0],
     );
+    let mut cursor = state.cursor.min(state.path.len());
+    while cursor > 0 && !state.path.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let (before, after) = state.path.split_at(cursor);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw("> "),
-            Span::raw(state.path.as_str()),
-            Span::styled("_", Style::default().fg(Color::Rgb(90, 90, 90))),
+            Span::raw(before),
+            Span::styled("\u{2588}", Style::default().fg(Color::Rgb(200, 200, 200))),
+            Span::raw(after),
         ])),
         rows[1],
     );
@@ -141,6 +223,29 @@ mod tests {
         assert_eq!(s.error, None, "typing clears the previous error");
         s.backspace();
         assert_eq!(s.path, "a");
+    }
+
+    #[test]
+    fn cursor_editing_inserts_and_deletes_mid_path() {
+        let mut s = CredentialImportState::new();
+        s.open();
+        for c in "/tmp/k.env".chars() {
+            s.insert_char(c);
+        }
+        s.move_cursor_home();
+        s.move_cursor_right();
+        s.insert_char('X');
+        assert_eq!(s.path, "/Xtmp/k.env");
+        assert_eq!(s.cursor, 2);
+        s.delete_char();
+        assert_eq!(s.path, "/Xmp/k.env");
+        s.backspace();
+        assert_eq!(s.path, "/mp/k.env");
+        s.move_cursor_end();
+        s.backspace();
+        assert_eq!(s.path, "/mp/k.en");
+        s.move_cursor_end();
+        assert_eq!(s.cursor, s.path.len());
     }
 
     #[test]

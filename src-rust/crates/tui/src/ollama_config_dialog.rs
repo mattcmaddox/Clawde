@@ -743,6 +743,17 @@ impl OllamaConfigDialogState {
         }
     }
 
+    /// Insert pasted text into the active edit field, dropping line breaks
+    /// (every editable Ollama field is single-line).
+    pub fn paste(&mut self, text: &str) {
+        if !matches!(self.phase, OllamaConfigPhase::EditField(_)) {
+            return;
+        }
+        for c in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+            self.insert_char(c);
+        }
+    }
+
     /// Delete the character before the cursor (edit mode only).
     pub fn backspace(&mut self) {
         if self.cursor_pos == 0 {

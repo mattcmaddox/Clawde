@@ -1232,6 +1232,11 @@ pub fn render_app(frame: &mut Frame, app: &App) {
             app.prompt_input.vim_enabled,
             size,
         );
+    }
+
+    // Credential import popup is its own modal (it can outlive `/keys` while
+    // the background key validation runs), so render it independently.
+    if app.credential_import.visible {
         crate::credential_import_dialog::render_credential_import(
             frame,
             &app.credential_import,

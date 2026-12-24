@@ -120,6 +120,8 @@ pub struct SpecReviewState {
     pub selected_action: usize,
     /// Scroll offset into the rendered content lines.
     pub scroll: usize,
+    /// Content rows available in the last render (bounds scrolling).
+    pub visible_rows: Cell<usize>,
     /// True while the dialog is in multi-spec picker mode (`/spec-review`
     /// with several specs in `specs/`). While picking, Enter opens the
     /// highlighted spec; Esc leaves the dialog.
@@ -155,6 +157,7 @@ impl Default for SpecReviewState {
             path: None,
             selected_action: ACTION_ACCEPT,
             scroll: 0,
+            visible_rows: Cell::new(16),
             picking: false,
             available: Vec::new(),
             picked: 0,
@@ -698,6 +701,7 @@ pub fn render_spec_review(
 
     let lines = content_lines(spec, state.changes.as_ref());
     let visible_rows = inner.height as usize;
+    state.visible_rows.set(visible_rows);
     let scroll = state.scroll.min(lines.len().saturating_sub(visible_rows));
     let paragraph = Paragraph::new(lines)
         .scroll((scroll as u16, 0))

@@ -6391,6 +6391,7 @@ impl App {
         self.custom_provider_dialog.close();
         self.ollama_config_dialog.close();
         self.keys_dialog.close();
+        self.credential_import.close();
         self.device_auth_dialog.close();
         self.effort_picker.close();
         self.routing_dialog.close();
@@ -6402,6 +6403,32 @@ impl App {
         self.theme_creator.close();
         self.mode_panel.close();
         self.rustail_editor.close();
+        self.free_model_popup.close();
+        self.models_menu.close();
+        self.global_search.close();
+        self.paste_viewer.close();
+        self.help_overlay.close();
+        self.show_help = false;
+        self.history_search_overlay.close();
+        self.history_search = None;
+        self.keybindings_overlay.close();
+        self.rewind_flow.close();
+        self.desktop_upsell.dismiss_temporarily();
+        self.overage_upsell.dismiss();
+        self.voice_mode_notice.dismiss();
+        self.invalid_config_dialog.dismiss();
+        if self.file_injection_dialog.visible {
+            // Closing the warning means abort: restore the stashed prompt text
+            // before dropping the state so it is never lost.
+            if let Some(input) = self.file_injection_dialog.pending_input.clone() {
+                self.set_prompt_text(input);
+            }
+            self.file_injection_dialog.dismiss();
+        }
+        if self.onboarding_dialog.visible {
+            self.onboarding_dialog.dismiss();
+            let _ = Self::persist_onboarding_complete();
+        }
     }
 
     pub fn any_modal_open(&self) -> bool {
@@ -6443,6 +6470,7 @@ impl App {
             || self.connect_dialog.visible
             || self.key_input_dialog.visible
             || self.vault_dialog.visible
+            || self.credential_import.visible
             || self.custom_provider_dialog.visible
             || self.ollama_config_dialog.visible
             || self.keys_dialog.visible
@@ -6604,6 +6632,12 @@ impl App {
             || self.ask_user_dialog.visible
             || self.mcp_approval.visible
             || self.elicitation.visible
+            // The keybindings overlay slides in over 8 frames when opened;
+            // repaint fast only until that animation completes.
+            || (self.keybindings_overlay.visible
+                && self.keybindings_overlay.open_frame > 0
+                && self.frame_count
+                    < self.keybindings_overlay.open_frame.saturating_add(8))
             // A held chord-prefix key (Tab) waits for a follow-up keystroke
             // within a short window; poll fast so the timeout fires promptly
             // instead of up to 250 ms late.
@@ -6807,6 +6841,120 @@ impl App {
         } else {
             false
         }
+    }
+
+    /// Route bracketed-paste text into whichever modal editor, form field, or
+    /// search filter owns the keyboard. Returns `false` when no modal text
+    /// target is open; the caller then checks `any_modal_open()` before falling
+    /// through to the prompt.
+    pub fn paste_into_open_modal(&mut self, text: &str) -> bool {
+        let single_line: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        if self.paste_into_open_editor(text) {
+            return true;
+        }
+        if self.ask_user_dialog.visible {
+            self.ask_user_dialog.paste(text);
+            return true;
+        }
+        if self.elicitation.visible {
+            self.elicitation.paste(text);
+            return true;
+        }
+        if self.vault_dialog.visible {
+            if !self.vault_dialog.busy {
+                self.vault_dialog.paste(text);
+            }
+            return true;
+        }
+        if self.key_input_dialog.visible {
+            for ch in single_line.chars() {
+                self.key_input_dialog.insert_char(ch);
+            }
+            return true;
+        }
+        if self.custom_provider_dialog.visible {
+            for ch in single_line.chars() {
+                self.custom_provider_dialog.insert_char(ch);
+            }
+            return true;
+        }
+        if self.credential_import.visible {
+            self.credential_import.paste(text);
+            return true;
+        }
+        if self.keys_dialog.visible {
+            if self.keys_dialog.delete_confirm.is_none() {
+                self.keys_dialog.paste_key(text);
+            }
+            return true;
+        }
+        if self.ollama_config_dialog.visible {
+            self.ollama_config_dialog.paste(text);
+            return true;
+        }
+        if self.session_branching.visible {
+            if self.session_branching.mode == crate::session_branching::BranchBrowserMode::CreateNew
+            {
+                for ch in single_line.chars() {
+                    self.session_branching.push_create_char(ch);
+                }
+            }
+            return true;
+        }
+        if self.session_browser.visible {
+            match self.session_browser.mode {
+                crate::session_browser::SessionBrowserMode::Rename => {
+                    for ch in single_line.chars() {
+                        self.session_browser.push_rename_char(ch);
+                    }
+                }
+                crate::session_browser::SessionBrowserMode::Browse => {
+                    for ch in single_line.chars() {
+                        self.session_browser.push_search_char(ch);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.model_picker.visible {
+            for ch in single_line.chars() {
+                self.model_picker.push_filter_char(ch);
+            }
+            return true;
+        }
+        if self.command_palette.visible {
+            for ch in single_line.chars() {
+                self.command_palette.filter_push(ch);
+            }
+            return true;
+        }
+        if self.keybindings_overlay.visible {
+            for ch in single_line.chars() {
+                self.keybindings_overlay.push_filter_char(ch);
+            }
+            return true;
+        }
+        if self.help_overlay.visible {
+            for ch in single_line.chars() {
+                self.help_overlay.push_filter_char(ch);
+            }
+            return true;
+        }
+        if self.settings_screen.visible {
+            for ch in single_line.chars() {
+                self.settings_screen.push_search_char(ch);
+            }
+            return true;
+        }
+        if self.global_search.visible {
+            for ch in single_line.chars() {
+                self.global_search.push_char(ch);
+            }
+            self.refresh_global_search();
+            return true;
+        }
+        false
     }
 
     fn refresh_global_search(&mut self) {
@@ -7616,6 +7764,11 @@ impl App {
         }
     }
 
+    /// Read pasted text from the primary selection (Linux) or the clipboard.
+    fn read_clipboard_paste() -> Option<String> {
+        crate::image_paste::read_primary_text().or_else(crate::image_paste::read_clipboard_text)
+    }
+
     /// Handle Enter while a typeahead popup is open. Accepts the highlighted
     /// suggestion and returns whether the prompt should now be submitted.
     ///
@@ -7817,10 +7970,15 @@ impl App {
                             self.set_prompt_text(input);
                         }
                         self.file_injection_dialog.dismiss();
-                    } else {
-                        // Enter = inject (Allow).
-                        self.file_injection_dialog.selected = 0;
+                    } else if self.file_injection_dialog.is_accept_selected() {
+                        // Enter confirms the highlighted option: Allow injects,
+                        // Abort restores the prompt text and dismisses.
                         self.file_injection_dialog.confirm();
+                    } else {
+                        if let Some(input) = self.file_injection_dialog.pending_input.clone() {
+                            self.set_prompt_text(input);
+                        }
+                        self.file_injection_dialog.dismiss();
                     }
                 }
                 KeyCode::Esc => {
@@ -7856,6 +8014,9 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     self.onboarding_dialog.dismiss();
+                    // Esc skips onboarding just like finishing it; persist the
+                    // flag so it does not reappear on the next launch.
+                    let _ = Self::persist_onboarding_complete();
                 }
                 KeyCode::Enter | KeyCode::Right => {
                     if self.onboarding_dialog.next_page() {
@@ -7935,6 +8096,14 @@ impl App {
 
         // Task-routing dialog (/routing edit — spec §8.6 task pinning).
         if self.routing_dialog.visible {
+            // Normalize the character through the kitty shift map so Shift+R
+            // arrives as 'R' under the kitty keyboard protocol (where it is
+            // reported as Char('r') + SHIFT) just as it does on legacy
+            // terminals.
+            let shifted_char = match key.code {
+                KeyCode::Char(c) => Some(self.shift_normalize(c, key.modifiers)),
+                _ => None,
+            };
             match key.code {
                 KeyCode::Esc => {
                     self.routing_dialog.close();
@@ -7951,21 +8120,25 @@ impl App {
                 // no text-entry state, so plain letters cannot collide with
                 // typing. (Uppercase J/K normalize to Down/Up earlier via the
                 // configured verticalPrev/verticalNext bindings.)
-                KeyCode::Char('h') | KeyCode::Char('l') => self.routing_dialog.switch_pane(),
                 KeyCode::Up => self.routing_dialog.select_prev(),
-                KeyCode::Char('k') => self.routing_dialog.select_prev(),
                 KeyCode::Down => self.routing_dialog.select_next(),
-                KeyCode::Char('j') => self.routing_dialog.select_next(),
-                KeyCode::Char(' ') => {
-                    if self.routing_dialog.pane == crate::routing_dialog::RoutingPane::Upstreams {
-                        self.routing_dialog.toggle_selected_upstream();
-                    } else {
-                        self.routing_dialog.switch_pane();
+                KeyCode::Char(_) => match shifted_char {
+                    Some('h') | Some('l') => self.routing_dialog.switch_pane(),
+                    Some('k') => self.routing_dialog.select_prev(),
+                    Some('j') => self.routing_dialog.select_next(),
+                    Some(' ') => {
+                        if self.routing_dialog.pane == crate::routing_dialog::RoutingPane::Upstreams
+                        {
+                            self.routing_dialog.toggle_selected_upstream();
+                        } else {
+                            self.routing_dialog.switch_pane();
+                        }
                     }
-                }
-                KeyCode::Char('p') => self.routing_dialog.show_perf(),
-                KeyCode::Char('r') => self.routing_dialog.reset_task(),
-                KeyCode::Char('a') | KeyCode::Char('R') => self.routing_dialog.reset_all(),
+                    Some('p') => self.routing_dialog.show_perf(),
+                    Some('r') => self.routing_dialog.reset_task(),
+                    Some('a') | Some('R') => self.routing_dialog.reset_all(),
+                    _ => {}
+                },
                 _ => {}
             }
             return false;
@@ -8070,9 +8243,8 @@ impl App {
                 KeyCode::Char('h') => self.spec_review.select_prev(),
                 KeyCode::Right => self.spec_review.select_next(),
                 KeyCode::Char('l') => self.spec_review.select_next(),
-                KeyCode::Up => self.spec_review.scroll_up(),
-                KeyCode::Char('k') => self.spec_review.scroll_up(),
-                KeyCode::Down => {
+                KeyCode::Up | KeyCode::Char('k') => self.spec_review.scroll_up(),
+                KeyCode::Down | KeyCode::Char('j') => {
                     let content_lines = self
                         .spec_review
                         .spec
@@ -8084,21 +8256,8 @@ impl App {
                             )
                         })
                         .unwrap_or(0);
-                    self.spec_review.scroll_down(content_lines, 16);
-                }
-                KeyCode::Char('j') => {
-                    let content_lines = self
-                        .spec_review
-                        .spec
-                        .as_ref()
-                        .map(|spec| {
-                            crate::spec_review::spec_content_line_count(
-                                spec,
-                                self.spec_review.changes.as_ref(),
-                            )
-                        })
-                        .unwrap_or(0);
-                    self.spec_review.scroll_down(content_lines, 16);
+                    let visible = self.spec_review.visible_rows.get().max(1);
+                    self.spec_review.scroll_down(content_lines, visible);
                 }
                 _ => {}
             }
@@ -8183,7 +8342,7 @@ impl App {
                 KeyCode::Enter => {
                     self.ask_user_dialog.confirm();
                 }
-                KeyCode::Up | KeyCode::BackTab if !self.ask_user_dialog.in_custom_input => {
+                KeyCode::Up | KeyCode::BackTab if self.ask_user_dialog.options.is_some() => {
                     self.ask_user_dialog.select_prev();
                 }
                 KeyCode::Char('k')
@@ -8191,13 +8350,21 @@ impl App {
                 {
                     self.ask_user_dialog.select_prev();
                 }
-                KeyCode::Down | KeyCode::Tab if !self.ask_user_dialog.in_custom_input => {
+                KeyCode::Down | KeyCode::Tab if self.ask_user_dialog.options.is_some() => {
                     self.ask_user_dialog.select_next();
                 }
                 KeyCode::Char('j')
                     if self.prompt_input.vim_enabled && !self.ask_user_dialog.in_custom_input =>
                 {
                     self.ask_user_dialog.select_next();
+                }
+                KeyCode::Char('v')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
+                    if let Some(text) = Self::read_clipboard_paste() {
+                        self.ask_user_dialog.paste(&text);
+                    }
                 }
                 KeyCode::Char(c)
                     if c.is_ascii_digit()
@@ -8283,9 +8450,14 @@ impl App {
                     // prepares the vault and never installs it by itself.
                     self.vault_dialog.close();
                 }
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                KeyCode::Tab | KeyCode::Down => {
                     if !self.vault_dialog.busy {
                         self.vault_dialog.focus_next_field();
+                    }
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    if !self.vault_dialog.busy {
+                        self.vault_dialog.focus_prev_field();
                     }
                 }
                 KeyCode::Enter => {
@@ -8526,14 +8698,23 @@ impl App {
                 KeyCode::Esc => self.credential_import.close(),
                 KeyCode::Enter => self.import_credential_file(),
                 KeyCode::Backspace => self.credential_import.backspace(),
-                KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let paste = crate::image_paste::read_primary_text()
-                        .or_else(crate::image_paste::read_clipboard_text);
-                    if let Some(text) = paste {
+                KeyCode::Delete => self.credential_import.delete_char(),
+                KeyCode::Left => self.credential_import.move_cursor_left(),
+                KeyCode::Right => self.credential_import.move_cursor_right(),
+                KeyCode::Home => self.credential_import.move_cursor_home(),
+                KeyCode::End => self.credential_import.move_cursor_end(),
+                KeyCode::Char('v')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
+                    if let Some(text) = Self::read_clipboard_paste() {
                         self.credential_import.paste(&text);
                     }
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
                     let c = self.shift_normalize(c, key.modifiers);
                     self.credential_import.insert_char(c);
                 }
@@ -8596,16 +8777,20 @@ impl App {
                 return false;
             }
             match key.code {
-                KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    // Ctrl+V: paste clipboard text into the active row's
+                KeyCode::Char('v')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
+                    // Ctrl/Cmd+V: paste clipboard text into the active row's
                     // new-key buffer (newlines trimmed to a single token).
-                    let paste = crate::image_paste::read_primary_text()
-                        .or_else(crate::image_paste::read_clipboard_text);
-                    if let Some(text) = paste {
+                    if let Some(text) = Self::read_clipboard_paste() {
                         self.keys_dialog.paste_key(&text);
                     }
                 }
-                KeyCode::Char(c) if !self.prompt_input.vim_enabled => {
+                KeyCode::Char(c)
+                    if !self.prompt_input.vim_enabled
+                        && !key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
                     // Text entry (vim off). With vim on, text reaches this arm
                     // only in insert mode, which the vim search state machine
                     // consumed above; normal-mode letters were handled as
@@ -8688,6 +8873,16 @@ impl App {
                 }
                 KeyCode::End => {
                     self.custom_provider_dialog.move_cursor_end();
+                }
+                KeyCode::Char('v')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
+                    if let Some(text) = Self::read_clipboard_paste() {
+                        for ch in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                            self.custom_provider_dialog.insert_char(ch);
+                        }
+                    }
                 }
                 KeyCode::Char(c) if !self.prompt_input.vim_enabled => {
                     let c = self.shift_normalize(c, key.modifiers);
@@ -9021,6 +9216,14 @@ impl App {
                         {
                             self.ollama_config_dialog.cancel_edit();
                             self.start_ollama_ping(true);
+                        }
+                        KeyCode::Char('v')
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                || key.modifiers.contains(KeyModifiers::SUPER) =>
+                        {
+                            if let Some(text) = Self::read_clipboard_paste() {
+                                self.ollama_config_dialog.paste(&text);
+                            }
                         }
                         KeyCode::Char(c) if !self.prompt_input.vim_enabled => {
                             let c = self.shift_normalize(c, key.modifiers);
@@ -9489,8 +9692,8 @@ impl App {
                 KeyCode::Enter | KeyCode::Esc => self.invalid_config_dialog.dismiss(),
                 KeyCode::Up => self.invalid_config_dialog.scroll_up(),
                 KeyCode::Char('k') => self.invalid_config_dialog.scroll_up(),
-                KeyCode::Down => self.invalid_config_dialog.scroll_down(20),
-                KeyCode::Char('j') => self.invalid_config_dialog.scroll_down(20),
+                KeyCode::Down => self.invalid_config_dialog.scroll_down(),
+                KeyCode::Char('j') => self.invalid_config_dialog.scroll_down(),
                 _ => {}
             }
             return false;
@@ -9658,7 +9861,19 @@ impl App {
                         }
                     }
                     KeyCode::Backspace => self.session_branching.pop_create_char(),
-                    KeyCode::Char(c) => self.session_branching.push_create_char(c),
+                    KeyCode::Char('v')
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.modifiers.contains(KeyModifiers::SUPER) =>
+                    {
+                        if let Some(text) = Self::read_clipboard_paste() {
+                            for ch in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                                self.session_branching.push_create_char(ch);
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.session_branching.push_create_char(c)
+                    }
                     _ => {}
                 },
                 BranchBrowserMode::ConfirmDelete => match key.code {
@@ -9766,6 +9981,16 @@ impl App {
                     (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                         self.session_browser.start_rename()
                     }
+                    (KeyCode::Char('v'), mods)
+                        if mods.contains(KeyModifiers::CONTROL)
+                            || mods.contains(KeyModifiers::SUPER) =>
+                    {
+                        if let Some(text) = Self::read_clipboard_paste() {
+                            for ch in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                                self.session_browser.push_search_char(ch);
+                            }
+                        }
+                    }
                     (KeyCode::F(5), _) => {
                         self.session_browser.loading = true;
                         self.session_list_pending = true;
@@ -9796,7 +10021,19 @@ impl App {
                         }
                     }
                     KeyCode::Backspace => self.session_browser.pop_rename_char(),
-                    KeyCode::Char(c) => self.session_browser.push_rename_char(c),
+                    KeyCode::Char('v')
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.modifiers.contains(KeyModifiers::SUPER) =>
+                    {
+                        if let Some(text) = Self::read_clipboard_paste() {
+                            for ch in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                                self.session_browser.push_rename_char(ch);
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.session_browser.push_rename_char(c)
+                    }
                     _ => {}
                 },
                 SessionBrowserMode::Confirm => match key.code {
@@ -10184,10 +10421,6 @@ impl App {
             return self.handle_history_search_overlay_key(key);
         }
 
-        if self.global_search.visible {
-            return self.handle_global_search_key(key);
-        }
-
         // Legacy history-search mode intercepts most keys
         if self.history_search.is_some() {
             return self.handle_history_search_key(key);
@@ -10368,8 +10601,19 @@ impl App {
                     self.elicitation.move_cursor_end();
                     return false;
                 }
-                KeyCode::Char(' ') => {
+                KeyCode::Char(' ')
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
                     self.elicitation.toggle_active();
+                    return false;
+                }
+                KeyCode::Char('v')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER) =>
+                {
+                    if let Some(text) = Self::read_clipboard_paste() {
+                        self.elicitation.paste(&text);
+                    }
                     return false;
                 }
                 KeyCode::Backspace if !self.prompt_input.vim_enabled => {
@@ -12865,86 +13109,18 @@ impl App {
 
     /// Handle a key event while a permission dialog is active.
     fn handle_permission_key(&mut self, key: KeyEvent) {
-        let normalized_char = match key.code {
-            KeyCode::Char(c) => Some(self.shift_normalize(c, key.modifiers)),
-            _ => None,
-        };
-        let pr = match self.permission_request.as_mut() {
-            Some(p) => p,
-            None => return,
-        };
-
-        match key.code {
-            KeyCode::Char(c) => {
-                let c = normalized_char.unwrap_or(c);
-                if let Some(digit) = c.to_digit(10) {
-                    let idx = (digit as usize).saturating_sub(1);
-                    if idx < pr.options.len() {
-                        pr.selected_option = idx;
-                    }
-                } else {
-                    // Check if any option matches this key.
-                    let mut matched_idx = None;
-                    for (i, opt) in pr.options.iter().enumerate() {
-                        if opt.key == c {
-                            matched_idx = Some(i);
-                            break;
-                        }
-                    }
-                    if let Some(idx) = matched_idx {
-                        pr.selected_option = idx;
-                        // If this is the prefix-allow option ('P'), record the prefix.
-                        self.maybe_record_bash_prefix();
-                        self.permission_request = None;
-                    }
-                }
-            }
-            KeyCode::Enter => {
-                // If the currently selected option is the prefix-allow option, record it.
-                self.maybe_record_bash_prefix();
-                self.permission_request = None;
-            }
-            KeyCode::Up => {
-                if let Some(pr) = self.permission_request.as_mut() {
-                    if pr.selected_option > 0 {
-                        pr.selected_option -= 1;
-                    }
-                }
-            }
-            KeyCode::Down => {
-                if let Some(pr) = self.permission_request.as_mut() {
-                    if pr.selected_option + 1 < pr.options.len() {
-                        pr.selected_option += 1;
-                    }
-                }
-            }
-            KeyCode::PageUp => {
-                if let Some(pr) = self.permission_request.as_ref() {
-                    pr.scroll_offset
-                        .set(pr.scroll_offset.get().saturating_add(5));
-                }
-            }
-            KeyCode::PageDown => {
-                if let Some(pr) = self.permission_request.as_ref() {
-                    pr.scroll_offset
-                        .set(pr.scroll_offset.get().saturating_sub(5));
-                }
-            }
-            KeyCode::Home => {
-                if let Some(pr) = self.permission_request.as_ref() {
-                    pr.scroll_offset.set(usize::MAX); // render clamps to max
-                }
-            }
-            KeyCode::End => {
-                if let Some(pr) = self.permission_request.as_ref() {
-                    pr.scroll_offset.set(0);
-                }
-            }
-            KeyCode::Esc => {
-                self.permission_request = None;
-            }
-            _ => {}
+        let kitty = self.kitty_keyboard_active;
+        let confirmed = self
+            .permission_request
+            .as_mut()
+            .is_some_and(|pr| crate::dialogs::handle_permission_key_with_kitty(pr, key, kitty));
+        if !confirmed {
+            return;
         }
+        // If the confirmed option is the prefix-allow option ('P') for a Bash
+        // dialog, record the prefix before clearing the request.
+        self.maybe_record_bash_prefix();
+        self.permission_request = None;
     }
 
     /// Mouse-wheel scroll for the permission dialog body (bottom-anchored:
@@ -13237,6 +13413,36 @@ impl App {
             }
         } else if self.ask_user_dialog.visible {
             let r = self.ask_user_dialog.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.spec_review.visible {
+            let r = self.spec_review.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.invalid_config_dialog.visible {
+            let r = self.invalid_config_dialog.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.onboarding_dialog.visible {
+            let r = self.onboarding_dialog.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.desktop_upsell.visible {
+            let r = self.desktop_upsell.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.credential_import.visible {
+            let r = self.credential_import.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.file_injection_dialog.visible {
+            let r = self.file_injection_dialog.last_rect.get();
             if r.area() > 0 {
                 return Some(r);
             }
@@ -13962,7 +14168,24 @@ impl App {
         // accidental interaction with the transcript beneath them.  Click-outside
         // dismissal uses a simple heuristic: if the click lands on the prompt
         // input area and a popup dialog is open, we close the dialog.
-        let any_dialog = self.settings_screen.visible
+        let any_dialog = self.permission_request.is_some()
+            || self.rewind_flow.visible
+            || self.tasks_overlay.visible
+            || self.plugin_list_overlay.is_some()
+            || self.attachments_overlay_visible
+            || self.keybindings_overlay.visible
+            || self.show_help
+            || self.history_search_overlay.visible
+            || self.history_search.is_some()
+            || self.paste_viewer.visible
+            || self.global_search.visible
+            || self.mcp_approval.visible
+            || self.spec_review.visible
+            || self.compare_dialog.visible
+            || self.mode_panel.visible
+            || self.file_injection_dialog.visible
+            || self.credential_import.visible
+            || self.settings_screen.visible
             || self.theme_screen.visible
             || self.theme_creator.visible
             || self.rustail_editor.visible
@@ -13987,6 +14210,7 @@ impl App {
             || self.connect_dialog.visible
             || self.key_input_dialog.visible
             || self.vault_dialog.visible
+            || self.credential_import.visible
             || self.custom_provider_dialog.visible
             || self.ollama_config_dialog.visible
             || self.keys_dialog.visible
@@ -22778,5 +23002,100 @@ mod tests {
             Some("Credential vault locked.")
         );
         assert!(!clawde_core::vault::is_unlocked());
+    }
+
+    #[test]
+    fn file_injection_enter_aborts_when_abort_is_selected() {
+        use crate::file_injection::AtFileIssue;
+        let mut app = make_app();
+        app.set_prompt_text("check @big.bin".to_string());
+        app.file_injection_dialog.show(
+            "check @big.bin".to_string(),
+            vec![],
+            vec![("big.bin".to_string(), 500, AtFileIssue::TooLarge(500))],
+            100,
+            None,
+        );
+        app.file_injection_dialog.selected = 1;
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.file_injection_dialog.visible);
+        assert_eq!(app.file_injection_dialog.outcome, None);
+        assert_eq!(app.prompt_input.text, "check @big.bin");
+    }
+
+    #[test]
+    fn file_injection_enter_confirms_highlighted_inject_anyway() {
+        use crate::file_injection::AtFileIssue;
+        use crate::file_injection_dialog::FileInjectionOutcome;
+        let mut app = make_app();
+        app.file_injection_dialog.show(
+            "check @big.bin".to_string(),
+            vec![],
+            vec![("big.bin".to_string(), 500, AtFileIssue::TooLarge(500))],
+            100,
+            None,
+        );
+        app.file_injection_dialog.selected = 0;
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.file_injection_dialog.outcome,
+            Some(FileInjectionOutcome::InjectAll)
+        );
+    }
+
+    #[test]
+    fn routing_dialog_shift_r_resets_all_under_kitty_keyboard_protocol() {
+        let mut app = make_app();
+        app.kitty_keyboard_active = true;
+        app.routing_dialog.visible = true;
+        app.routing_dialog
+            .overrides
+            .insert("__test_key__".to_string(), vec!["groq".to_string()]);
+        app.handle_key_event(press_key(KeyCode::Char('r'), KeyModifiers::SHIFT));
+        assert!(app.routing_dialog.overrides.is_empty());
+        assert!(app.routing_dialog.visible);
+    }
+
+    #[test]
+    fn paste_into_open_modal_routes_to_ask_user_custom_answer() {
+        let mut app = make_app();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.ask_user_dialog
+            .open("Pick".to_string(), Some(vec!["a".to_string()]), tx);
+        assert!(app.paste_into_open_modal("typed\r\nanswer"));
+        assert_eq!(app.ask_user_dialog.custom_text, "typedanswer");
+        assert!(app.ask_user_dialog.in_custom_input);
+        assert!(app.prompt_input.text.is_empty());
+    }
+
+    #[test]
+    fn credential_import_is_a_modal_and_closes_with_secondary_views() {
+        let mut app = make_app();
+        app.credential_import.open();
+        assert!(app.any_modal_open());
+        app.close_secondary_views();
+        assert!(!app.credential_import.visible);
+    }
+
+    #[test]
+    fn vault_dialog_shift_tab_and_up_move_focus_backwards() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        app.config.vault_url = Some("https://vault.example/vault.json".to_string());
+        assert!(app.intercept_slash_command_with_args("password", ""));
+        assert_eq!(
+            app.vault_dialog.active_field,
+            crate::vault_dialog::VaultField::Url
+        );
+        app.handle_key_event(press_key(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(
+            app.vault_dialog.active_field,
+            crate::vault_dialog::VaultField::SaveLocal
+        );
+        app.handle_key_event(press_key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(
+            app.vault_dialog.active_field,
+            crate::vault_dialog::VaultField::Password
+        );
     }
 }
