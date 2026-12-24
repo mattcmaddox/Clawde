@@ -14,13 +14,17 @@ source examples, so differences are visible side by side.
 
 | Tab | Family | Existing renderers shown |
 |---|---|---|
-| Target model | Proposed unified model | All eight target states |
+| Target model | Proposed unified model, green accent by default with wired `/color`-style accent options | All eight target states |
 | A · Bordered Block | Full `Block::borders(ALL)` boxes with literal colors | `file_injection_dialog.rs` warning (no backdrop dim) and `credential_import_dialog.rs` error (dim backdrop, plain border) |
 | B · Borderless dark panel | `CLAWDE_*` constants and literal Rgb values | `vault_dialog.rs` form, `key_input_dialog.rs` masked input, `dialog_select.rs` list with green highlight bar |
 | C · Themed modal frame | `begin_modal_frame` plus `current_palette()` | `theme_screen.rs` picker, pending delete confirmation, `overlays.rs` help overlay |
 
 Deep links select a style and state: `#target/0`, `#a/0`, `#b/1`, `#c/2`.
-The page serves from `docs/popup-model/`; it has no external assets.
+The target model uses Clawde green (`CLAWDE_ACCENT`, `#39d353`) as its default
+accent. The mockup's Accent row mirrors the `/color` options (named colors plus
+`#RGB`/`#RRGGBB`) and stays wired to the preview; the target model uses the same
+accent everywhere, and Style C follows it as the theme palette accent. The page
+serves from `docs/popup-model/`; it has no external assets.
 
 ## High-priority bug fixes (December 2026)
 
@@ -239,7 +243,8 @@ The target is one borderless panel language that matches the current
    terminal with a 2-column margin.
 3. **Header** — accent-bold title on the left; short status/context on the
    right (`esc`, `busy`, step counter). No shortcut duplication in the footer
-   unless it adds information.
+   unless it adds information. Accent defaults to Clawde green
+   (`CLAWDE_ACCENT`); the `/color` setting and theme accent can change it.
 4. **Body** — fields, option rows, lists, or content. Focus is shown by an
    accent `▸`, a selected background, and a block cursor in text fields.
 5. **Message slot** — one line for validation error, success, or helper text.
