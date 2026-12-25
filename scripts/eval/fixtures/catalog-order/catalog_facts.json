@@ -1,6 +1,6 @@
 {
   "source": "src-rust/crates/api/src/providers/free/catalog.rs",
-  "source_sha256": "50c5eb58d2f7822c4e435c5ca4c69baf33ed2431bbfb5a95a89ee876b8b36fa0",
+  "source_sha256": "396b63c287f0ec97b3dfda7e3319c577b3b6a33f6819c79290a3adb9dfd4d396",
   "upstreams": [
     {
       "id": "github-copilot",
@@ -28,11 +28,6 @@
       "default_model": "openai/gpt-oss-120b"
     },
     {
-      "id": "cline",
-      "title": "Cline",
-      "default_model": "cline-free/minimax-m3.1-flash"
-    },
-    {
       "id": "zai",
       "title": "Z.AI",
       "default_model": "glm-4.7-flash"
@@ -49,7 +44,6 @@
     "google",
     "cloudflare",
     "groq",
-    "cline",
     "zai",
     "openrouter"
   ]

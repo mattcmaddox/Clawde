@@ -295,8 +295,8 @@ pub fn build_free_provider(config: &clawde_core::config::Config) -> Option<Arc<d
     }
 
     // Run live free-model discovery for any upstream that supports it.
-    // This is the extensible pattern for providers like Cline whose free
-    // models change frequently and can be queried via a live API endpoint.
+    // This is the extensible pattern for providers whose free models change
+    // frequently and can be queried via a live API endpoint.
     // To add a new provider: add a variant to FreeModelDiscovery, wire it
     // in discovery_for() and run_live_discovery() in free.rs.
     for entry in &mut chain {
@@ -1250,12 +1250,6 @@ impl ProviderRegistry {
             }
             self.register(Arc::new(zen));
         }
-        if std::env::var("CLINE_API_KEY")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-        {
-            self.register(Arc::new(p::cline()));
-        }
         // Cloudflare Workers AI — token env var set (account ID either in
         // CLOUDFLARE_ACCOUNT_ID or as the composite ACCOUNT_ID:API_TOKEN).
         if std::env::var("CLOUDFLARE_API_TOKEN")
@@ -1432,7 +1426,7 @@ mod tests {
             serde_json::json!({
                 "disabled_upstreams": [
                     "huggingface", "nvidia", "cerebras", "google", "cloudflare",
-                    "cline", "cohere", "opencode-zen",
+                    "cohere", "opencode-zen",
                     "zai", "openrouter", "github-copilot"
                 ]
             }),

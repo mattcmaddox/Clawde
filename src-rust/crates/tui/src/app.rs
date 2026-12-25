@@ -210,7 +210,7 @@ fn free_upstream_stored_keys(auth: &clawde_core::AuthStore, upstream_id: &str) -
 /// OAuth-only (no standard env var) return `None`.
 fn env_var_name_for_upstream(upstream_id: &str) -> Option<&'static str> {
     // OAuth-only upstreams deliberately have no standard env var.
-    if matches!(upstream_id, "cline" | "opencode-zen") {
+    if matches!(upstream_id, "opencode-zen") {
         return None;
     }
     // The metadata table falls back to "API_KEY" for unknown providers;
@@ -277,13 +277,6 @@ fn provider_picker_items() -> Vec<SelectItem> {
             id: "cerebras".into(),
             title: "Cerebras".into(),
             description: "Fast hosted inference — free tier".into(),
-            category: "Free".into(),
-            badge: Some("FREE".into()),
-        },
-        SelectItem {
-            id: "cline".into(),
-            title: "Cline".into(),
-            description: "Free rotating model pool via API key".into(),
             category: "Free".into(),
             badge: Some("FREE".into()),
         },
@@ -3671,9 +3664,6 @@ impl App {
     ) {
         let picker_title = provider_name.clone();
         self.fast_mode = false;
-        if provider_id == "cline" {
-            crate::model_picker::refresh_cline_model_cache();
-        }
         self.set_provider_default_with_model(provider_id.clone(), model_override);
         self.persist_provider_and_model();
         self.has_credentials = true;
@@ -19975,7 +19965,7 @@ mod tests {
         );
 
         // Upstream pins whose provider id `infer_provider_from_model` does not
-        // recognise (nvidia, cloudflare, cline, zai, …) must still
+        // recognise (nvidia, cloudflare, zai, …) must still
         // route through free mode rather than leaving the user stuck on ollama
         // with a broken model string.
         app.config.provider = Some("ollama".to_string());
@@ -19985,8 +19975,8 @@ mod tests {
             .model_picker
             .models
             .iter()
-            .position(|m| m.id.starts_with("cline/"))
-            .expect("free picker must list a cline pin");
+            .position(|m| m.id.starts_with("nvidia/"))
+            .expect("free picker must list an nvidia pin");
         app.model_picker.selected_idx = pin_idx;
         app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(
@@ -19998,7 +19988,7 @@ mod tests {
             app.config
                 .model
                 .as_deref()
-                .map(|m| m.starts_with("cline/"))
+                .map(|m| m.starts_with("nvidia/"))
                 .unwrap_or(false),
             "pin model must keep its upstream prefix"
         );

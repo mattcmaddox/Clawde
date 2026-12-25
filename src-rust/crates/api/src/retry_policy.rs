@@ -67,8 +67,8 @@ pub fn key_exhaust_signal(
         RecoveryClass::RateLimited => Some(KeyExhaustSignal::RateLimit),
         RecoveryClass::QuotaExhausted => {
             // A 402 "payment required" is ambiguous: for a provider whose
-            // profile says out-of-credits is not terminal (Cline), it only
-            // gates paid models, so the key stays usable for free ones.
+            // profile says out-of-credits is not terminal, it may only gate
+            // paid models, so the key stays usable for free ones.
             if matches!(
                 err,
                 ProviderError::Other {
@@ -89,7 +89,7 @@ pub fn key_exhaust_signal(
 /// Cooldown for a credential that [`key_exhaust_signal`] matched.
 ///
 /// A server-supplied hint wins (header, `retry_after` field, or body text) and
-/// keeps long quota windows such as Cline's 20h54m daily cap. Without a hint,
+/// keeps long quota windows such as a 20h54m daily cap. Without a hint,
 /// rate limits use the provider profile's base cooldown and quota/auth use
 /// fixed defaults.
 pub fn key_cooldown(

@@ -194,14 +194,7 @@ impl AuthStore {
     pub fn is_free_upstream(provider_id: &str) -> bool {
         matches!(
             provider_id,
-            "github-copilot"
-                | "cline"
-                | "openrouter"
-                | "nvidia"
-                | "groq"
-                | "google"
-                | "cloudflare"
-                | "zai"
+            "github-copilot" | "openrouter" | "nvidia" | "groq" | "google" | "cloudflare" | "zai"
         )
     }
 
@@ -1377,7 +1370,6 @@ impl AuthStore {
             "synthetic" => "SYNTHETIC_API_KEY",
             "routing" => "ROUTING_API_KEY",
             "neuralwatt" => "NEURALWATT_API_KEY",
-            "cline" => "CLINE_API_KEY",
             // cloudflare adapter reads CLOUDFLARE_API_TOKEN (plus
             // CLOUDFLARE_ACCOUNT_ID for the URL path; the token env var
             // carries the composite ACCOUNT_ID:API_TOKEN when no separate

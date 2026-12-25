@@ -154,7 +154,6 @@ fn known_provider_ids() -> Vec<&'static str> {
         P::CODEX,
         P::OPENCODE_ZEN,
         P::NEURALWATT,
-        P::CLINE,
         P::FREE,
         "firecrawl",
     ]

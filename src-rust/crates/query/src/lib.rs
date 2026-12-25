@@ -3481,7 +3481,7 @@ async fn run_query_loop_inner(
     // loop local — it feeds goal/plan/snapshot logic beyond turn health.
     let mut turn_state = crate::tool_exec::TurnToolState::default();
     // Trajectory-sanitization upstream tracker: the free provider falls back
-    // through upstreams internally (free/auto → cline etc.) without the query
+    // through upstreams internally (free/auto → zai etc.) without the query
     // loop noticing a model change. We remember the upstream that served the
     // LAST successful turn; when the attribution for a new turn names a
     // different upstream, the trajectory's thinking blocks (produced by the
@@ -6331,7 +6331,7 @@ async fn run_query_loop_inner(
                     // Trajectory sanitization on free-chain upstream switch
                     // (research: Zylos 2026 "cascade drift"). The FreeProvider
                     // falls back through upstreams INTERNALLY — free/auto →
-                    // cline etc. — with no model change visible here. When the
+                    // zai etc. — with no model change visible here. When the
                     // attribution for this turn names a different upstream than
                     // the previous turn's, strip the Thinking blocks from the
                     // trajectory so the new provider doesn't inherit corrupted

@@ -333,49 +333,6 @@ pub const FREE_CATALOG: &[FreeUpstream] = &[
         privacy_source: "https://console.groq.com/docs/legal/services-agreement",
         privacy_verified: "2026-12-15",
     },
-    // Tier 3: Decent fallbacks
-    FreeUpstream {
-        id: "cline",
-        title: "Cline",
-        key_url: "app.cline.bot/settings",
-        // Verified 2026-09-27. The old `deepseek/deepseek-v4-flash` id returned
-        // HTTP 500 "empty response content" — it authenticated and generated
-        // nothing. The real free models are the `cline-free/`-prefixed ids from
-        // the recommended-models `free` array, and they work at zero credit
-        // balance as long as the request carries `X-CLIENT-TYPE: cline-sdk`
-        // (sent in production). Each has its own daily cap, so a cap on one
-        // leaves the others usable.
-        //
-        // Re-checked 2026-10-21 with 1-token chat probes against the live
-        // endpoint: `cline-free/longcat-2.0` (the free-array head that day) and
-        // the previous `cline-free/deepseek-v4.1-flash` both answer 404
-        // `model not found`, `cline-free/nemotron-3.5-super-vl` and
-        // `nvidia/nemotron-3.5-lightning-free` answer 500 `empty response
-        // content`, and the unprefixed `deepseek/deepseek-v4-flash` is a paid
-        // id (402 insufficient_credits). `cline-free/minimax-m3.1-flash` and
-        // `cline-free/solar-mini4` are the two that actually answered. The
-        // pool rotates, so re-probe before trusting any id here.
-        default_model: "cline-free/minimax-m3.1-flash",
-        model_family: "minimax-m3.1-flash",
-        // Cline is shutting its hosted provider down on 2027-01-15 and has
-        // closed new sign-ups; the free endpoint stays in the catalog for
-        // existing keys until then.
-        note: "live free-model API — per-model daily caps, shutting down 2027-01-15",
-        tool_calling: true,
-        vision: false,
-        thinking: true,
-        max_tokens_cap: Some(8_192),
-        context_window: 128_000,
-        fallback_models: &[],
-        specialty: "fast",
-        usage: "auto-pick · 8K",
-        quick_task_lane: false,
-        // Free-model docs: free usage may be used to help improve model
-        // performance and quality.
-        training_policy: DataTrainingPolicy::FreeTierTrains,
-        privacy_source: "https://docs.cline.bot/getting-started/free-models",
-        privacy_verified: "2026-12-15",
-    },
     // OpenCode Zen is intentionally absent: Console admits its free (`-free`)
     // models only to the OpenCode client, so every dispatch from here answered
     // `FreeTierError`. It is a Console harness provider with a paid `oc_sk_`
@@ -470,8 +427,7 @@ impl FreeUpstream {
 /// The other arms cover upstreams whose free tier hosts a vision model next to
 /// a text-only default. `nvidia` and `zai` were confirmed with live chat
 /// probes (the nvidia one with an actual image), `openrouter` from models.dev's
-/// cost-0 rows. There is deliberately no `cline` arm: Cline's free pool rotates
-/// and none of its currently callable models is verified as vision-capable.
+/// cost-0 rows.
 pub fn vision_model_for(upstream_id: &str) -> Option<&'static str> {
     match upstream_id {
         "groq" => Some("qwen/qwen3.8-27b"),
@@ -511,8 +467,7 @@ mod vision_model_tests {
         // Each id here was verified against the upstream or models.dev — a
         // retired id would be admitted by the capability gate and then rejected
         // at dispatch, which is what the old Groq arm did after Groq dropped the
-        // Llama family. `cline` is absent on purpose: its pool rotates, so a
-        // static arm cannot stay true.
+        // Llama family.
         for (id, expected) in [
             ("groq", "qwen/qwen3.8-27b"),
             ("nvidia", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
@@ -537,8 +492,6 @@ mod vision_model_tests {
                 upstream.id
             );
         }
-        // A text-only upstream must stay text-only.
-        assert!(!catalog_entry("cline").expect("cline").supports_images());
     }
 
     #[test]
@@ -576,7 +529,7 @@ mod vision_model_tests {
             assert_eq!(policy(id), DataTrainingPolicy::Configurable, "{id}");
             assert!(!policy(id).allows_no_training(), "{id}");
         }
-        for id in ["nvidia", "google", "cline"] {
+        for id in ["nvidia", "google"] {
             assert_eq!(policy(id), DataTrainingPolicy::FreeTierTrains, "{id}");
             assert!(!policy(id).allows_no_training(), "{id}");
         }
@@ -595,7 +548,14 @@ mod vision_model_tests {
         // Cerebras free tier ended (card-gated trial); the provider stays as a
         // paid/trial factory but must not sit in the free chain.
         assert!(catalog_entry("cerebras").is_none());
-        for retired in ["poolside", "mistral", "sambanova", "huggingface", "cohere"] {
+        for retired in [
+            "cline",
+            "poolside",
+            "mistral",
+            "sambanova",
+            "huggingface",
+            "cohere",
+        ] {
             assert!(catalog_entry(retired).is_none(), "{retired} must stay out");
         }
         let google = catalog_entry("google").expect("google row");

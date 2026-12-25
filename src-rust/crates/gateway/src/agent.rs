@@ -1543,7 +1543,7 @@ mod tests {
 
     #[test]
     fn cascade_drift_strips_prior_thinking() {
-        // Turn 1 is served by groq, turn 2 by cline (a switch). The strip is
+        // Turn 1 is served by groq, turn 2 by zai (a switch). The strip is
         // applied after a turn's attribution arrives, so dispatch 3 sees the
         // switch: turn 1's thinking must be gone, turn 2's own thinking
         // (same upstream as turn 3) is preserved.
@@ -1561,7 +1561,7 @@ mod tests {
                 text: String::new(),
                 thinking: Some("strong model reasoning".to_string()),
                 error: None,
-                upstream: Some("cline".to_string()),
+                upstream: Some("zai".to_string()),
                 stop_override: None,
             },
             MockTurn {
@@ -1569,7 +1569,7 @@ mod tests {
                 text: "final".to_string(),
                 thinking: None,
                 error: None,
-                upstream: Some("cline".to_string()),
+                upstream: Some("zai".to_string()),
                 stop_override: None,
             },
         ]);
@@ -1580,11 +1580,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.status, AgentStatus::Completed);
-        assert_eq!(out.upstream.as_deref(), Some("cline"));
+        assert_eq!(out.upstream.as_deref(), Some("zai"));
 
         let received = mock.received.lock().unwrap();
         let final_dispatch = &received[2];
-        // Turn 1 (groq) was stripped after the switch; turn 2 (cline) keeps
+        // Turn 1 (groq) was stripped after the switch; turn 2 (zai) keeps
         // its own thinking since turn 3 shares its upstream.
         let assistant_blocks: Vec<&MessageContent> = final_dispatch
             .iter()

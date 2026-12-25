@@ -256,8 +256,8 @@ pub fn shape_provider_thinking(
 
     // DeepSeek exposes thinking independently of the OpenAI GPT reasoning
     // families. Model-gated so a deepseek model on any OpenAI-compatible
-    // upstream (direct `deepseek`, or free-chain cline / opencode-zen /
-    // openrouter) shapes identically. `none` and `low` both disable it.
+    // upstream (direct `deepseek`, or free-chain opencode-zen / openrouter)
+    // shapes identically. `none` and `low` both disable it.
     if model_id.starts_with("deepseek") || model_id.contains("/deepseek") {
         let disabled = matches!(
             effort_level,

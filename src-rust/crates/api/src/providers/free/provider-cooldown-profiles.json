@@ -70,14 +70,6 @@
       "limit_scope": "per-model",
       "notes": "MIXED scope, resolved as per-model. Per-model RPM ('different rate limits for different models, so you can share the load that way'), so a rate limit on one model leaves the others usable. The free-model DAILY quota is a different signal and is gated by all-time credits purchased, which is cumulative per account — but that surfaces as a 402/credit error, and 402 is deliberately NOT an exhaust signal (it is treated as a display-only negative balance, per key_rotating.rs), so it never becomes a wrongly-scoped cooldown here. ALSO GLOBAL ACROSS KEYS: 'Making additional accounts or API keys will not affect your rate limits, as we govern capacity globally' — a second OpenRouter key buys a second spending cap, not a second quota. Headers: X-RateLimit-Limit/Remaining/Reset."
     },
-    "cline": {
-      "rate_limit_cooldown_secs": 60,
-      "server_error_cooldown_secs": 30,
-      "max_cooldown_secs": 300,
-      "respects_retry_after": false,
-      "limit_scope": "per-model",
-      "notes": "MEASURED 2026-09-27. Each of the 6 models in the recommended-models `free` array has its OWN daily counter; one model hitting its cap does not affect the others. A cap returns 429 INFERENCE_CAP_ERROR 'Daily free limit reached on model <id>. Try again in 20h 54m'. Requires the X-CLIENT-TYPE: cline-sdk header (already sent in production) or every free id 403s with 'only available via Cline product surfaces'. Works at zero credit balance - 402 insufficient_credits is a PAID-model gate and does not block the free ones. cline-pass/* needs a ClinePass subscription (403 ENTITLEMENT_ERROR) and cline-cloud/* is unsupported. Shutdown announced: hosted providers stop on 2027-01-15 and new sign-ups are closed."
-    },
     "opencode-zen": {
       "rate_limit_cooldown_secs": 60,
       "server_error_cooldown_secs": 30,

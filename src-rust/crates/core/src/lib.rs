@@ -2924,8 +2924,8 @@ pub mod config {
         /// When the first verifier response expresses no verdict (empty /
         /// truncated / prose-only), the retry runs through this route instead
         /// of `semantic_model`, so an upstream that repeatedly returns empty
-        /// completions (e.g. cline on a JSON-only prompt) can be bypassed on
-        /// the reask. Empty (default) reuses `semantic_model` — the retry then
+        /// completions (e.g. a JSON-only prompt) can be bypassed on the
+        /// reask. Empty (default) reuses `semantic_model` — the retry then
         /// hits the same upstream, which preserves today's behavior.
         #[serde(default)]
         pub semantic_retry_model: String,
@@ -9482,7 +9482,6 @@ pub mod cost {
         "google",
         "cloudflare",
         "groq",
-        "cline",
         "zai",
         "openrouter",
     ];
@@ -11841,10 +11840,6 @@ mod tests {
         );
         assert_eq!(
             cost::ModelPricing::for_model("github-copilot/gpt-4o-2024-11-20"),
-            cost::ModelPricing::FREE
-        );
-        assert_eq!(
-            cost::ModelPricing::for_model("cline/deepseek-v4-flash"),
             cost::ModelPricing::FREE
         );
         assert_eq!(

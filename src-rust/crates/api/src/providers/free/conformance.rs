@@ -289,13 +289,6 @@ mod tests {
             .iter()
             .any(|t| t.capabilities.contains(&ConformanceCapability::Vision)));
 
-        // A text-only upstream without a vision arm never gets a vision probe.
-        let cline = catalog_entry("cline").expect("cline entry");
-        let targets = audit_targets(cline, None);
-        assert!(targets
-            .iter()
-            .all(|t| !t.capabilities.contains(&ConformanceCapability::Vision)));
-
         // Every catalog row produces at least chat + streaming claims.
         for upstream in FREE_CATALOG {
             let targets = audit_targets(upstream, None);

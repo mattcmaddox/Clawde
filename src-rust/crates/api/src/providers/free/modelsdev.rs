@@ -125,7 +125,7 @@ fn fetch_modelsdev_free_ids_blocking() -> HashMap<String, Vec<String>> {
 /// Fetch `models.dev` and find the best free (cost=0) model with tool_call
 /// support for each FREE_CATALOG upstream.
 ///
-/// Selection criteria (matching Cline's approach from their source):
+/// Selection criteria:
 /// 1. Model must be free (cost.input == 0 && cost.output == 0)
 /// 2. Model must support tool calling (tool_call == true)
 /// 3. Model must not be deprecated
@@ -202,7 +202,7 @@ fn fetch_modelsdev_defaults_blocking() -> HashMap<String, String> {
                     continue;
                 }
 
-                // Must support tool calling (matching Cline's filtering)
+                // Must support tool calling
                 let tool_call = model_info
                     .get("tool_call")
                     .and_then(|v| v.as_bool())

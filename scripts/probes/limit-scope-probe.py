@@ -44,7 +44,6 @@ MODELS = {
         "nvidia/nemotron-3.5-lightning-30b-a3b",
         "nvidia/nemotron-3-ultra-550b-a55b",
     ),  # no ratelimit headers at all
-    "cline": ("moonshotai/kimi-k3", "spacexai/grok-4.7"),
     # CLOUDFLARE_PROBE_MODEL from catalog.rs — the model clawde actually probes.
     "cloudflare": (
         "@cf/google/gemma-4-26b-a4b-it",
@@ -54,7 +53,6 @@ MODELS = {
 }
 
 BASE_URLS = {
-    "cline": "https://api.cline.bot/api/v1",
     "groq": "https://api.groq.com/openai/v1",
     "nvidia": "https://integrate.api.nvidia.com/v1",
     "cerebras": "https://api.cerebras.ai/v1",
@@ -97,13 +95,6 @@ def post(url: str, key: str, model: str) -> tuple[int, dict[str, str], str]:
             # return 403 "error code: 1010" to clients with no User-Agent.
             # Identify as a normal HTTP client rather than a blank client.
             "User-Agent": "clawde-limit-scope-probe/1.0",
-            # Cline gates its free models on this header. Without it every
-            # cline-free/* id returns 403 "only available via Cline product
-            # surfaces" — which looks like "free models are unavailable over
-            # the API" and is wrong. clawde already sends it in production
-            # (CLINE_SDK_CLIENT_TYPE); the probe must too, or it measures an
-            # auth wall instead of a rate limit.
-            "X-CLIENT-TYPE": "cline-sdk",
         },
     )
     try:

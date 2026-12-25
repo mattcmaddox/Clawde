@@ -2805,7 +2805,7 @@ mod tests {
             move |key: &str| {
                 let fail = if key == "key0" {
                     Some(ProviderError::RateLimited {
-                        provider: ProviderId::new("cline"),
+                        provider: ProviderId::new("openrouter"),
                         retry_after: Some(75_240),
                     })
                 } else {
@@ -2814,8 +2814,12 @@ mod tests {
                 build_mock_provider(key, fail, &c)
             }
         };
-        let provider =
-            KeyRotatingProvider::new("cline", "Cline", vec!["key0".into(), "key1".into()], build);
+        let provider = KeyRotatingProvider::new(
+            "openrouter",
+            "OpenRouter",
+            vec!["key0".into(), "key1".into()],
+            build,
+        );
         provider
             .create_message(dummy_request())
             .await

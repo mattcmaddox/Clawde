@@ -1677,7 +1677,7 @@ mod tests {
             serde_json::json!({
                 "disabled_upstreams": [
                     "nvidia", "cerebras", "google", "cloudflare",
-                    "groq", "cline", "opencode-zen",
+                    "groq", "opencode-zen",
                     "zai", "openrouter", "poolside"
                 ]
             }),

@@ -818,18 +818,18 @@ async fn quota_response_with_retry_after_classifies_and_carries_the_hint() {
     }
 }
 
-/// The Cline daily-cap shape: the reset time exists only in the prose body and
-/// the response carries no `Retry-After` header. The body-parsed hint must
-/// survive classification; an absent header must never overwrite it with
-/// `None` (which collapses the cooldown to the flat 60s default).
-const CLINE_CAP_BODY: &str = r#"{"error":{"code":"INFERENCE_CAP_ERROR","message":"Error 429: Daily free limit reached on model deepseek/deepseek-v4.1-flash. Try again in 20h 54m"}}"#;
+/// A daily-cap shape: the reset time exists only in the prose body and the
+/// response carries no `Retry-After` header. The body-parsed hint must survive
+/// classification; an absent header must never overwrite it with `None`
+/// (which collapses the cooldown to the flat 60s default).
+const DAILY_CAP_BODY: &str = r#"{"error":{"code":"INFERENCE_CAP_ERROR","message":"Error 429: Daily free limit reached on model deepseek/deepseek-v4.1-flash. Try again in 20h 54m"}}"#;
 
 #[tokio::test]
 async fn streaming_body_parsed_retry_hint_survives_without_a_retry_after_header() {
     let server = MockServer::new(vec![ScriptedResponse::Quota {
         status: 429,
         retry_after_secs: None,
-        body: CLINE_CAP_BODY.to_string(),
+        body: DAILY_CAP_BODY.to_string(),
     }]);
     let provider = mock_provider(&server);
 
@@ -852,7 +852,7 @@ async fn non_streaming_body_parsed_retry_hint_survives_without_a_retry_after_hea
     let server = MockServer::new(vec![ScriptedResponse::Quota {
         status: 429,
         retry_after_secs: None,
-        body: CLINE_CAP_BODY.to_string(),
+        body: DAILY_CAP_BODY.to_string(),
     }]);
     let provider = mock_provider(&server);
 

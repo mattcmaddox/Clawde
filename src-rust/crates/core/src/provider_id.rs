@@ -73,7 +73,6 @@ impl ProviderId {
     pub const SYNTHETIC: &'static str = "synthetic";
     pub const ROUTING: &'static str = "routing";
     pub const NEURALWATT: &'static str = "neuralwatt";
-    pub const CLINE: &'static str = "cline";
     pub const FREE: &'static str = "free";
 }
 
@@ -165,7 +164,6 @@ impl ProviderId {
                 | Self::MINIMAX
                 | Self::CROF
                 | Self::OPENCODE_ZEN
-                | Self::CLINE
                 // Legacy aliases that predate canonical constants
                 | "openai-codex"
                 | "togetherai"
@@ -249,7 +247,6 @@ mod tests {
         assert!(ProviderId::is_known_provider_id(ProviderId::OLLAMA));
         assert!(ProviderId::is_known_provider_id(ProviderId::LM_STUDIO));
         assert!(ProviderId::is_known_provider_id(ProviderId::DEEPSEEK));
-        assert!(ProviderId::is_known_provider_id(ProviderId::CLINE));
     }
 
     #[test]

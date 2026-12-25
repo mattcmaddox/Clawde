@@ -989,7 +989,7 @@ pub fn semantic_verify_runner(
             let ctx = ctx.clone();
             // A retry request (retry_hint set) routes through the configured
             // retry model when one exists, so an upstream that repeatedly
-            // returns empty completions (e.g. cline on a JSON-only prompt) can
+            // returns empty completions (e.g. a JSON-only prompt) can
             // be bypassed on the reask. Unset retry model falls back to the
             // primary model — identical to today's behavior.
             let model = select_verifier_model(request.retry_hint.is_some(), &model, &retry_model);

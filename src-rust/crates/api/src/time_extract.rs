@@ -19,7 +19,7 @@ pub const MIN_RETRY_AFTER_SECS: u64 = 1;
 
 /// Upper bound for an accepted key cooldown hint (24 hours).
 ///
-/// Long quota windows are real: Cline answers a capped free model with
+/// Long quota windows are real: a capped free model can answer with
 /// "Try again in 20h 54m". A shorter clamp re-hit a capped key every few
 /// minutes for the rest of the window. A turn-level retry sleep has its own
 /// smaller cap in `retry_policy::MAX_RATE_LIMIT_BACKOFF_SECS`.

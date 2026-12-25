@@ -262,10 +262,10 @@ Clawde classifies each request into a task type (`code_generation`, `code_edit`,
 upstreams best suited to that task first, then the remaining upstreams in
 catalog order. The built-in preferences are:
 
-- **code generation** → OpenRouter, NVIDIA, Groq, Cline
+- **code generation** → OpenRouter, NVIDIA, Groq
 - **code edit** → Groq, NVIDIA, Cloudflare
 - **reasoning** → Gemini, NVIDIA, Groq, OpenRouter, Z.AI
-- **planning** → Gemini, NVIDIA, Groq, OpenRouter, Cline, Z.AI
+- **planning** → Gemini, NVIDIA, Groq, OpenRouter, Z.AI
 - **verification** → Groq, Cloudflare, Z.AI (fastest tokens)
 - **simple edit** → Z.AI, NVIDIA (cheapest)
 - **search** → Cloudflare, NVIDIA, Groq, OpenRouter
@@ -292,7 +292,7 @@ override uses it verbatim; tasks without one keep their built-in defaults:
 ```
 
 Upstream ids must match the free catalog (`github-copilot`, `nvidia`, `google`,
-`cloudflare`, `groq`, `cline`, `zai`, `openrouter`). OpenCode Zen is not a free
+`cloudflare`, `groq`, `zai`, `openrouter`). OpenCode Zen is not a free
 upstream — its free models are OpenCode-only; see the Console harness section
 above.
 
@@ -309,7 +309,6 @@ Each `FreeUpstream` in `FREE_CATALOG` records `training_policy`,
 | `google` | `free-tier-trains` | 2026-12-15 | <https://ai.google.dev/gemini-api/terms> |
 | `cloudflare` | `no-training` | 2026-12-15 | <https://developers.cloudflare.com/workers-ai/platform/data-usage/> |
 | `groq` | `no-training` | 2026-12-15 | <https://console.groq.com/docs/legal/services-agreement> |
-| `cline` | `free-tier-trains` | 2026-12-15 | <https://docs.cline.bot/getting-started/free-models> |
 | `zai` | `no-training` | 2026-12-15 | <https://docs.z.ai/legal-agreement/terms-of-use> |
 | `openrouter` | `configurable` | 2026-12-15 | <https://openrouter.ai/docs/guides/privacy/provider-logging> |
 

@@ -630,15 +630,14 @@ Level 1: FreeProvider (across providers) — order is FREE_CATALOG order
   ├── upstream[2]:  Google Gemini
   ├── upstream[3]:  Cloudflare Workers AI
   ├── upstream[4]:  Groq
-  ├── upstream[5]:  Cline
-  ├── upstream[6]:  Z.AI
-  └── upstream[7]:  OpenRouter
+  ├── upstream[5]:  Z.AI
+  └── upstream[6]:  OpenRouter
 
 Level 2: KeyRotatingProvider (within each upstream, 2+ keys)
   └── key[0], key[1], key[2], ...  (round-robins on exhaustion)
 ```
 
-The list above is a snapshot (2026-12-18). `FREE_CATALOG` in
+The list above is a snapshot (2026-12-24). `FREE_CATALOG` in
 `crates/api/src/providers/free/catalog.rs` is authoritative; when it changes,
 change this diagram in the same commit.
 
@@ -830,8 +829,7 @@ still serves — a retired id admits the image turn and then 404s, which is how
 the old `groq` arm (`meta-llama/llama-4-scout-17b-16e-instruct`) died once Groq
 dropped the Llama family. Verify an arm with a real request before changing it
 (the nvidia one was confirmed with an image request, zai with a 1-token chat);
-a `/models` listing is not enough, and for Cline it is actively misleading —
-ids in its `free` array still answer 404/500. `every_vision_arm_names_a_model_other_than_the_default`
+a `/models` listing is not enough. `every_vision_arm_names_a_model_other_than_the_default`
 in `catalog.rs` locks the current ids.
 
 Headless runs have no prompt box, so `--image <PATH>` (repeatable) is their
@@ -936,7 +934,7 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
 
 ### Chain Assembly (`build_free_provider`)
 
-- `FREE_CATALOG` in `crates/api/src/providers/free/catalog.rs` defines the upstreams by priority (8 as of 2026-12-18)
+- `FREE_CATALOG` in `crates/api/src/providers/free/catalog.rs` defines the upstreams by priority (7 as of 2026-12-24)
 - Each `FreeUpstream` has: id, title, key_url, default_model, fallback_models, model_family, note, specialty, usage, tool_calling, vision, thinking, context_window, max_tokens_cap, quick_task_lane, training_policy, privacy_source, privacy_verified. The last three are the dated training-policy metadata; `providers.free.options.routing.privacy_filter = "no-training"` (or gateway `X-Clawde-Privacy: no-training`) hard-filters free plans to `no-training`/`local` rows only, and a request hint can never loosen the configured filter.
 - `quick_task_lane` marks a constrained free tier (groq's 100 requests/day per
   model): fine for a short turn, wrong to *lead* a long agentic run. The
@@ -955,8 +953,6 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
 - NVIDIA: published free ceilings are "up to 40 rpm" and "10,000 requests per
   day" per account, shared across models in a ~60s sliding window, with no
   rate-limit headers and limits that vary by model/traffic.
-- Cline: hosted providers shut down on 2027-01-15 and new sign-ups are closed;
-  keep the free entry for existing keys until then.
 - OpenCode Zen is not in this catalog: Console serves its free models only to
   the OpenCode client. It is registered as a paid Console provider
   (`OPENCODE_API_KEY`, `x-opencode-session`); see `docs/providers.md`. OpenCode
@@ -968,6 +964,8 @@ Synthetic only — never calls upstream `discover_models()`. Produces one `free/
   Cohere, Mistral (2026-10-05 — the free tier for direct API inference was
   disabled upstream), SambaNova (2026-10-11 — its free tier is gone, so no
   permanently usable free endpoint remains), Poolside (2026-10-31 — hosted
-  inference shut down; the direct factory was removed 2026-12-18), and
-  Cerebras (2026-12-15 — its free tier ended and became a card-gated trial;
-  the paid/trial factory stays) are no longer in the catalog.
+  inference shut down; the direct factory was removed 2026-12-18), Cerebras
+  (2026-12-15 — its free tier ended and became a card-gated trial; the
+  paid/trial factory stays), and Cline (2026-12-24 — its free tier stopped;
+  the provider factory and free entry were removed) are no longer in the
+  catalog.

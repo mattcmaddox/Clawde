@@ -1,9 +1,9 @@
 // providers/free/discovery.rs — Live free-model discovery.
 //
-// Per-upstream endpoints that report the currently-free model list (Cline's
-// recommended-models API, OpenRouter's models API, OpenAI-compatible
-// /v1/models, Gemini's models API). Results are cached per upstream so
-// runtime rebuilds of the free chain never re-run blocking network calls.
+// Per-upstream endpoints that report the currently-free model list (OpenRouter's
+// models API, OpenAI-compatible /v1/models, Gemini's models API). Results are
+// cached per upstream so runtime rebuilds of the free chain never re-run
+// blocking network calls.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use super::{
     fetch_best_free_models_from_modelsdev, modelsdev_free_model_ids, resolve_free_upstream_keys,
 };
-use crate::providers::openai_compat_providers::{cloudflare_parts, CLINE_SDK_CLIENT_TYPE};
+use crate::providers::openai_compat_providers::cloudflare_parts;
 
 // ---------------------------------------------------------------------------
 // Live free-model discovery (per-provider API endpoints)
@@ -31,8 +31,6 @@ pub enum FreeModelDiscovery {
     /// No live discovery — use the hardcoded `default_model` (or
     /// models.dev auto-detection which runs separately).
     None,
-    /// Fetch from Cline's recommended-models API.
-    ClineRecommended,
     /// Fetch from OpenRouter's models API — finds free (pricing=0)
     /// models that support tool calling, picks the one with the
     /// largest context window.
@@ -77,7 +75,6 @@ pub enum FreeModelDiscovery {
 /// Map each FREE_CATALOG upstream to its live discovery method.
 pub fn discovery_for(upstream_id: &str) -> FreeModelDiscovery {
     match upstream_id {
-        "cline" => FreeModelDiscovery::ClineRecommended,
         "openrouter" => FreeModelDiscovery::OpenRouterFreeModels,
 
         "cerebras" => FreeModelDiscovery::OpenAiModelList {
@@ -196,10 +193,6 @@ fn run_live_discovery_models_uncached(
     auth_store: &clawde_core::AuthStore,
 ) -> Option<Vec<String>> {
     match discovery_for(upstream_id) {
-        FreeModelDiscovery::ClineRecommended => {
-            let key = first_upstream_key(auth_store, "cline")?;
-            fetch_cline_free_models(&key)
-        }
         FreeModelDiscovery::OpenRouterFreeModels => {
             let key = first_upstream_key(auth_store, "openrouter")?;
             fetch_openrouter_free_models(&key)
@@ -302,71 +295,6 @@ fn blocking_get_json(
     .join()
     .ok()
     .flatten()
-}
-
-/// Fetch Cline's current free models from their recommended-models API.
-///
-/// Cline's API at `https://api.cline.bot/api/v1/ai/cline/recommended-models`
-/// returns a `{ "free": [...] }` array of currently available free models.
-/// This list rotates as Cline updates their free tier.
-///
-/// Returns the first free model ID, or `None` if the API is unreachable,
-/// the key is invalid, or no free models are currently offered.
-pub fn fetch_cline_free_model(cline_api_key: &str) -> Option<String> {
-    let data = blocking_get_json(
-        "https://api.cline.bot/api/v1/ai/cline/recommended-models".to_string(),
-        Some(cline_api_key.to_string()),
-        &[("X-CLIENT-TYPE", CLINE_SDK_CLIENT_TYPE)],
-        "fetch_cline_free_model".to_string(),
-    )?;
-
-    let free_models = data.get("free").and_then(|v| v.as_array())?;
-    let first = free_models.first()?;
-    let model_id = first.get("id")?.as_str()?;
-
-    tracing::info!(
-        "Cline recommended free model: {} (from {} available)",
-        model_id,
-        free_models.len(),
-    );
-
-    Some(model_id.to_string())
-}
-
-/// Fetch ALL current free models from Cline's recommended-models API.
-///
-/// Same endpoint as [`fetch_cline_free_model`] but returns every model ID
-/// instead of just the first. The model IDs are in `provider/model` format
-/// (e.g. `deepseek/deepseek-v4-flash`).
-///
-/// Returns the full list of free model IDs, or `None` if the API is
-/// unreachable, the key is invalid, or the response is unparseable.
-pub fn fetch_cline_free_models(cline_api_key: &str) -> Option<Vec<String>> {
-    let data = blocking_get_json(
-        "https://api.cline.bot/api/v1/ai/cline/recommended-models".to_string(),
-        Some(cline_api_key.to_string()),
-        &[("X-CLIENT-TYPE", CLINE_SDK_CLIENT_TYPE)],
-        "fetch_cline_free_models".to_string(),
-    )?;
-
-    let free_models = data.get("free").and_then(|v| v.as_array())?;
-    let ids: Vec<String> = free_models
-        .iter()
-        .filter_map(|m| m.get("id")?.as_str().map(String::from))
-        .collect();
-
-    if ids.is_empty() {
-        tracing::warn!("fetch_cline_free_models: no free models in response");
-        return None;
-    }
-
-    tracing::info!(
-        "Cline free models: {} (first: {})",
-        ids.len(),
-        ids.first().unwrap_or(&String::new()),
-    );
-
-    Some(ids)
 }
 
 /// Fetch OpenRouter's current free models from their models API.
@@ -1319,17 +1247,6 @@ fn select_gemini_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cline_discovery_headers_include_sdk_client_type() {
-        assert_eq!(
-            request_headers(&[("X-CLIENT-TYPE", CLINE_SDK_CLIENT_TYPE)]),
-            vec![(
-                "X-CLIENT-TYPE".to_string(),
-                CLINE_SDK_CLIENT_TYPE.to_string()
-            )]
-        );
-    }
 
     #[test]
     fn opencode_discovery_keeps_suffixed_free_models_then_known_free() {

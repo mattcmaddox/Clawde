@@ -204,13 +204,13 @@ pub fn task_preference_ids(task: TaskType) -> &'static [&'static str] {
     match task {
         // Strong coders first (OpenRouter's free pool, NVIDIA's high-quota
         // generalists), then the fast generalists.
-        TaskType::CodeGeneration => &["openrouter", "nvidia", "groq", "cline"],
+        TaskType::CodeGeneration => &["openrouter", "nvidia", "groq"],
         // Fast, instruction-following models for iterating on existing code.
         TaskType::CodeEdit => &["groq", "nvidia", "cloudflare"],
         // Strong reasoning first (Gemini), then NVIDIA's high-quota models.
         TaskType::Reasoning => &["google", "nvidia", "groq", "openrouter", "zai"],
         // Design-before-implementation: comprehensive, structured output.
-        TaskType::Planning => &["google", "nvidia", "groq", "openrouter", "cline", "zai"],
+        TaskType::Planning => &["google", "nvidia", "groq", "openrouter", "zai"],
         // Fastest, cheapest tokens — a check needs speed, not depth.
         TaskType::Verification => &["groq", "cloudflare", "zai"],
         // Cheapest available — a typo fix shouldn't burn a strong model.

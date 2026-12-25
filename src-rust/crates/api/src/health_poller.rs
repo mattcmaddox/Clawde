@@ -3,7 +3,7 @@
 // Probes each configured free-upstream key via the existing
 // `probe_upstream_key()` helper (GET `/v1/models`, 5s timeout; for
 // upstreams whose models endpoint doesn't check auth — nvidia,
-// huggingface, openrouter, cline — a 1-token
+// huggingface, openrouter — a 1-token
 // `chat/completions` confirmation probe) and logs the results so dead
 // keys are surfaced before the first user request hits them.
 //
@@ -209,8 +209,7 @@ pub async fn run_health_poller(
 ///
 /// Used by the `/health` slash command. The whole sweep runs on a plain OS
 /// thread so the blocking HTTP clients in `probe_upstream_key` are created
-/// and dropped outside any tokio runtime context (mirrors
-/// `fetch_cline_free_model`).
+/// and dropped outside any tokio runtime context.
 pub fn probe_sync() -> ProbeOutcome {
     std::thread::spawn(|| probe_sync_body(None))
         .join()
@@ -711,7 +710,7 @@ mod tests {
         //   - groq: 3 slots, one <8 placeholder that must be dropped -> ring of 2
         //   - opencode-zen: a Console key that must NOT become a free probe
         //     (Zen is a Console harness provider, not a free upstream)
-        //   - cline: 1 valid key + 1 placeholder -> single-key chain entry
+        //   - zai: 1 valid key + 1 placeholder -> single-key chain entry
         let (mut store, _home) = crate::test_support::test_auth_store();
         store.keys.insert(
             "groq".to_string(),
@@ -726,9 +725,9 @@ mod tests {
             vec!["zen-shared-key-00000000000000".to_string()],
         );
         store.keys.insert(
-            "cline".to_string(),
+            "zai".to_string(),
             vec![
-                "sk-valid-cline-key-0000000001".to_string(),
+                "sk-valid-zai-key-0000000001".to_string(),
                 "short".to_string(),
             ],
         );
@@ -745,8 +744,8 @@ mod tests {
             "OpenCode Console providers must not be in the free probe list"
         );
         assert!(
-            targets.contains(&"cline".to_string()),
-            "cline must be probed (1 usable key)"
+            targets.contains(&"zai".to_string()),
+            "zai must be probed (1 usable key)"
         );
 
         // Per-upstream probe list == registry ring keys, in order.
@@ -770,10 +769,7 @@ mod tests {
         // A single usable key still yields exactly one probe entry (single-key
         // chain path uses first_free_upstream_key, but the poller probes the
         // same ring-aligned list).
-        let cline_probe = resolve_keys(&store, "cline").expect("cline keys");
-        assert_eq!(
-            cline_probe,
-            vec!["sk-valid-cline-key-0000000001".to_string()]
-        );
+        let zai_probe = resolve_keys(&store, "zai").expect("zai keys");
+        assert_eq!(zai_probe, vec!["sk-valid-zai-key-0000000001".to_string()]);
     }
 }

@@ -26,7 +26,7 @@ pub use openai_compat::OpenAiCompatProvider;
 
 pub mod openai_compat_providers;
 pub use openai_compat_providers::{
-    baseten, cerebras, cline, deepinfra, deepseek, fireworks, friendli, groq, llama_cpp, lm_studio,
+    baseten, cerebras, deepinfra, deepseek, fireworks, friendli, groq, llama_cpp, lm_studio,
     moonshot, nebius, novita, nvidia, ollama, opencode_zen, openrouter, ovhcloud, perplexity, qwen,
     scaleway, siliconflow, stepfun, together_ai, upstage, venice, vultr_ai, xai, zai, zhipu,
 };
@@ -41,9 +41,8 @@ pub use metadata::{env_var_for, key_url_for, provider_metadata, MetaLookup, Prov
 
 pub mod free;
 pub use free::{
-    catalog_entry, fetch_cline_free_model, fetch_cline_free_models, CircuitBreakerConfig,
-    DataTrainingPolicy, FreeEntry, FreeProvider, FreeUpstream, LatencyConfig, PrivacyFilter,
-    RoutingConfig, RoutingStrategy, FREE_CATALOG,
+    catalog_entry, CircuitBreakerConfig, DataTrainingPolicy, FreeEntry, FreeProvider, FreeUpstream,
+    LatencyConfig, PrivacyFilter, RoutingConfig, RoutingStrategy, FREE_CATALOG,
 };
 
 pub mod azure;

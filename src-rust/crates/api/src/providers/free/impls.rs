@@ -622,7 +622,7 @@ impl FreeProvider {
                     "openrouter/free".to_string()
                 } else if !pinned.contains('/') {
                     // Aggregator upstreams expose vendor-prefixed wire ids
-                    // (cline wants `deepseek/deepseek-v4-flash`, groq wants
+                    // (openrouter wants `deepseek/deepseek-v4-flash`, groq wants
                     // `openai/gpt-oss-120b`, nvidia wants
                     // `nvidia/nemotron-...`). A pin written as
                     // `<upstream>/<bare-model>` stripped to the bare tail
@@ -833,9 +833,8 @@ impl FreeProvider {
             // Proactive quota switching. A per-model cap is recorded against
             // the exact (upstream, model) pair that hit it, so demote exactly
             // those rows and let the upstream's *other* models move up. This is
-            // what makes a Cline daily cap on `deepseek-v4.1-flash` promote
-            // `gemini-3.8-flash` on the same account instead of waiting for the
-            // failure to repeat. Rows are demoted, never dropped: the cap resets
+            // what makes a daily cap on one model promote another model on the
+            // same account instead of waiting for the failure to repeat. Rows are demoted, never dropped: the cap resets
             // and the model must return to the plan.
             let capped: Vec<(String, String)> = self.capped_models();
             if !capped.is_empty() {
@@ -1988,7 +1987,7 @@ impl FreeProvider {
     /// `(upstream_id, upstream_title, effective_model)` — the id lets the
     /// TUI join per-upstream key-health / cooldown data onto the display.
     /// Used by the TUI to show which free models were auto-detected at
-    /// startup or via live discovery (Cline, OpenRouter, etc.).
+    /// startup or via live discovery (OpenRouter, etc.).
     pub fn free_model_defaults(&self) -> Vec<(String, String, String)> {
         self.chain
             .iter()
@@ -5541,7 +5540,7 @@ mod tests {
             );
         }
         // Everything else validates the key on the models endpoint.
-        for id in ["groq", "cerebras", "google", "zai", "cline"] {
+        for id in ["groq", "cerebras", "google", "zai"] {
             assert!(
                 models_endpoint_validates_auth(id),
                 "{} should validate auth",
@@ -5635,8 +5634,8 @@ mod tests {
         // Whitespace-only overrides are treated as absent.
         let _g = crate::test_support::EnvVarGuard::set("CLAWDE_FREE_BASE_URL_GROQ", "   ");
         assert_eq!(free_upstream_base_url_override("groq"), None);
-        // The cline var is never set in this process.
-        assert_eq!(free_upstream_base_url_override("cline"), None);
+        // An unknown upstream has no override set in this process.
+        assert_eq!(free_upstream_base_url_override("no-such-upstream"), None);
     }
 
     #[test]
@@ -6672,8 +6671,8 @@ mod tests {
         let provider = task_provider(&["nvidia", "groq"]);
         // No request (e.g. a plan built for the stream re-dispatch without
         // classification) degrades to the code-generation defaults: NVIDIA is
-        // preferred over Groq there (openrouter, nvidia, groq, cline), so it
-        // leads with its primary + fallback rows, then groq.
+        // preferred over Groq there (openrouter, nvidia, groq), so it leads
+        // with its primary + fallback rows, then groq.
         let plan = provider.attempt_plan(&Route::Auto, None);
         let order: Vec<&str> = plan
             .iter()
@@ -6850,7 +6849,7 @@ mod tests {
             .iter()
             .map(|(idx, _)| provider.chain[*idx].upstream.id)
             .collect();
-        // CodeGeneration prefs include openrouter, nvidia, groq, cline.
+        // CodeGeneration prefs include openrouter, nvidia, groq.
         // Filtered to the chain: groq leads, lane-b then poolside follow in
         // catalog order.
         assert_eq!(order, vec!["groq", "lane-b", "poolside"]);
@@ -7336,7 +7335,7 @@ mod tests {
 
     #[test]
     fn bare_tail_pin_canonicalizes_to_vendor_prefixed_wire_id() {
-        // Aggregator upstreams (cline, groq, nvidia) expect vendor-prefixed
+        // Aggregator upstreams (openrouter, groq, nvidia) expect vendor-prefixed
         // wire ids. A pin written `nvidia/nemotron-3.5-lightning-30b-a3b`
         // strips the upstream prefix here and previously dispatched the bare
         // tail, which 404'd (`Model not found`) despite a valid key — the
@@ -8047,8 +8046,9 @@ mod tests {
     }
 
     /// A liveness gate exists because a retired model is not a rate limit:
-    /// NVIDIA answers HTTP 410 for `openai/gpt-oss-120b` and Cline answers 403
-    /// for models the account may not use. Either way the upstream must leave
+    /// NVIDIA answers HTTP 410 for `openai/gpt-oss-120b` and some upstreams
+    /// answer 403 for models the account may not use. Either way the upstream
+    /// must leave
     /// the plan rather than burn a request on every turn.
     #[test]
     fn retired_upstream_is_dropped_from_the_plan() {
@@ -8089,20 +8089,19 @@ mod tests {
     }
 
     /// `RateLimited` is NOT a reason to drop the upstream: on a per-model
-    /// provider the other models may still work (Cline's six free models each
-    /// carry their own daily cap).
+    /// provider the other models may still work.
     #[test]
     fn rate_limited_upstream_stays_in_the_plan() {
         let provider = FreeProvider::with_routing(
-            vec![entry("cline", true), entry("groq", true)],
+            vec![entry("groq", true), entry("openrouter", true)],
             RoutingConfig::default(),
             false,
         );
         let req = dummy_request("free/auto");
         crate::providers::free::record_liveness_in(
             &provider.liveness,
-            "cline",
-            "cline-free/deepseek-v4.1-flash",
+            "groq",
+            "openai/gpt-oss-120b",
             Liveness::RateLimited {
                 retry_after_secs: Some(75_000),
             },
@@ -8110,7 +8109,7 @@ mod tests {
         let plan = provider.attempt_plan(&Route::Auto, Some(&req));
         assert!(
             plan.iter()
-                .any(|(idx, _)| provider.chain[*idx].upstream.id == "cline"),
+                .any(|(idx, _)| provider.chain[*idx].upstream.id == "groq"),
             "a per-model cap must not remove the whole upstream"
         );
     }
@@ -8135,19 +8134,12 @@ mod tests {
         );
     }
 
-    /// The 402 carve-out. cerebras has no free tier that refills, so its 402 is
-    /// terminal and the upstream must leave the plan. Cline's 402 only means a
-    /// *paid* model id was requested while its free models keep working, so the
-    /// same signal must NOT disable that lane. The difference is the profile's
-    /// `no_credits_is_terminal`, not a global rule.
     /// Proactive quota switching: a per-model cap on one model must push the
-    /// upstream's OTHER models ahead of it, without dropping anything. Cline's
-    /// six free models each carry their own daily cap, so this is the case that
-    /// matters: capping one must promote the rest on the same account.
+    /// upstream's OTHER models ahead of it, without dropping anything.
     #[test]
     fn a_capped_model_is_demoted_but_its_siblings_are_promoted() {
         let provider = FreeProvider::with_routing(
-            vec![entry("cline", true), entry("groq", true)],
+            vec![entry("groq", true), entry("lane-b", true)],
             RoutingConfig::default(),
             false,
         );
@@ -8157,7 +8149,7 @@ mod tests {
             .into_iter()
             .map(|(_, m)| m)
             .collect();
-        // Cap the model cline actually serves, not whatever sorts first, so the
+        // Cap the model groq actually serves, not whatever sorts first, so the
         // record is guaranteed to match a plan row.
         let capped_model = provider.chain[0]
             .effective_model
@@ -8171,7 +8163,7 @@ mod tests {
 
         crate::providers::free::record_liveness_in(
             &provider.liveness,
-            "cline",
+            "groq",
             &capped_model,
             Liveness::RateLimited {
                 retry_after_secs: Some(75_000),
@@ -8204,7 +8196,7 @@ mod tests {
     #[test]
     fn a_global_liveness_verdict_is_not_treated_as_a_model_cap() {
         let provider = FreeProvider::with_routing(
-            vec![entry("cline", true), entry("groq", true)],
+            vec![entry("groq", true), entry("openrouter", true)],
             RoutingConfig::default(),
             false,
         );
@@ -8215,7 +8207,7 @@ mod tests {
             .unwrap_or_default();
         crate::providers::free::record_liveness_in(
             &provider.liveness,
-            "cline",
+            "groq",
             &model,
             Liveness::Gone,
         );
@@ -8223,7 +8215,7 @@ mod tests {
         assert!(
             !plan
                 .iter()
-                .any(|(idx, _)| provider.chain[*idx].upstream.id == "cline"),
+                .any(|(idx, _)| provider.chain[*idx].upstream.id == "groq"),
             "a retired model removes the whole upstream, not just that row"
         );
     }
@@ -8235,10 +8227,6 @@ mod tests {
             profiles.profile_for("cerebras").no_credits_is_terminal,
             "cerebras has no free tier; its 402 must suppress the upstream"
         );
-        assert!(
-            !profiles.profile_for("cline").no_credits_is_terminal,
-            "cline's free models work at zero balance; a 402 must not disable it"
-        );
         // The default is the conservative direction.
         assert!(
             !profiles.defaults.no_credits_is_terminal,
@@ -8246,10 +8234,10 @@ mod tests {
         );
     }
 
-    /// End to end: a cerebras-shaped 402 suppresses the lane, a cline-shaped
-    /// 402 does not.
+    /// End to end: a cerebras-shaped 402 suppresses the lane, while an upstream
+    /// using the default profile stays usable.
     #[test]
-    fn a_402_suppresses_cerebras_but_not_cline() {
+    fn a_402_suppresses_cerebras_but_not_default_upstream() {
         let provider = FreeProvider::with_routing(
             vec![entry("cerebras", true), entry("groq", true)],
             RoutingConfig::default(),
@@ -8268,19 +8256,19 @@ mod tests {
             "cerebras 402 is terminal"
         );
 
-        let cline_provider =
-            FreeProvider::with_routing(vec![entry("cline", true)], RoutingConfig::default(), false);
-        let cline_402 = ProviderError::Other {
-            provider: ProviderId::new("cline"),
-            message: "Insufficient balance. Your Cline Credits balance is $-0.00".into(),
+        let groq_provider =
+            FreeProvider::with_routing(vec![entry("groq", true)], RoutingConfig::default(), false);
+        let groq_402 = ProviderError::Other {
+            provider: ProviderId::new("groq"),
+            message: "Insufficient balance.".into(),
             status: Some(402),
             body: Some("{\"code\":\"insufficient_credits\"}".into()),
         };
-        cline_provider.observe_liveness(0, "some/paid-model", AttemptOutcome::Failure(&cline_402));
+        groq_provider.observe_liveness(0, "some/paid-model", AttemptOutcome::Failure(&groq_402));
         assert_eq!(
-            cline_provider.liveness_of("cline"),
+            groq_provider.liveness_of("groq"),
             Liveness::Unknown,
-            "a cline 402 must leave the upstream usable"
+            "a 402 on a default-profile upstream must leave it usable"
         );
 
         let req = dummy_request("free/auto");
@@ -8292,10 +8280,10 @@ mod tests {
             "cerebras must be gone from the plan"
         );
         assert!(
-            !cline_provider
+            !groq_provider
                 .attempt_plan(&Route::Auto, Some(&req))
                 .is_empty(),
-            "cline must stay in the plan"
+            "the default-profile upstream must stay in the plan"
         );
     }
 
@@ -11228,23 +11216,23 @@ mod tests {
     #[test]
     fn shape_thinking_deepseek_enabled_disabled_and_max() {
         use clawde_core::effort::EffortLevel;
-        let cline = entry("cline", true);
+        let deepseek = entry("lane-b", true);
 
         let mut req = dummy_request("deepseek/deepseek-v4-flash");
         req.effort_level = Some(EffortLevel::High);
-        shape_thinking_for_upstream(&mut req, &cline);
+        shape_thinking_for_upstream(&mut req, &deepseek);
         let opts = req.provider_options.as_object().expect("options");
         assert_eq!(opts["thinking"]["type"], serde_json::json!("enabled"));
         assert_eq!(opts["reasoningEffort"], serde_json::json!("high"));
 
         req.effort_level = Some(EffortLevel::Max);
-        shape_thinking_for_upstream(&mut req, &cline);
+        shape_thinking_for_upstream(&mut req, &deepseek);
         let opts = req.provider_options.as_object().expect("options");
         assert_eq!(opts["thinking"]["type"], serde_json::json!("enabled"));
         assert_eq!(opts["reasoningEffort"], serde_json::json!("max"));
 
         req.effort_level = Some(EffortLevel::None);
-        shape_thinking_for_upstream(&mut req, &cline);
+        shape_thinking_for_upstream(&mut req, &deepseek);
         let opts = req.provider_options.as_object().expect("options");
         assert_eq!(opts["thinking"]["type"], serde_json::json!("disabled"));
         assert!(opts.get("reasoningEffort").is_none());
@@ -11294,8 +11282,8 @@ mod tests {
     fn shape_thinking_drops_stale_keys_shaped_for_a_different_upstream() {
         use clawde_core::effort::EffortLevel;
         // The query layer shapes `provider_options` for the `free` provider
-        // and the pinned model. A `cline/deepseek/...` pin trips the deepseek
-        // arm, which bakes `thinking` + `reasoningEffort` before the chain has
+        // and the pinned model. A `deepseek/...` pin trips the deepseek arm,
+        // which bakes `thinking` + `reasoningEffort` before the chain has
         // chosen an upstream. A fallback to Groq's gpt-oss must not inherit
         // them — Groq rejects `thinking` with a 400.
         let mut req = dummy_request("openai/gpt-oss-120b");
@@ -11334,7 +11322,7 @@ mod tests {
     fn shape_thinking_no_override_reshapes_for_the_matching_upstream() {
         // Clearing must not be the whole story: with no effort override the
         // query layer's deepseek arm still enables thinking, and the intended
-        // upstream (cline) must receive it. Only the stale keys shaped for a
+        // upstream must receive it. Only the stale keys shaped for a
         // *different* provider are dropped.
         let mut req = dummy_request("deepseek/deepseek-v4-flash");
         assert!(req.effort_level.is_none(), "no override for this case");
@@ -11345,7 +11333,7 @@ mod tests {
             "thinking": { "type": "enabled" },
             "reasoningEffort": "high",
         });
-        shape_thinking_for_upstream(&mut req, &entry("cline", true));
+        shape_thinking_for_upstream(&mut req, &entry("lane-b", true));
         let opts = req.provider_options.as_object().expect("options");
         assert!(
             opts.get("thinkingConfig").is_none(),
@@ -11443,27 +11431,27 @@ mod tests {
         assert_eq!(tc["thinkingBudget"], serde_json::json!(0));
     }
 
-    /// Regression: a pinned `cline/deepseek/...` model shaped `thinking` into
+    /// Regression: a pinned `deepseek/...` model shaped `thinking` into
     /// `provider_options` (the shared deepseek arm is model-gated, not
-    /// provider-gated, so it fires for the `free` composite too). When cline
-    /// fails and the chain falls through to Groq, the stale `thinking` must
-    /// not ride along — Groq rejects it with "property 'thinking' is
-    /// unsupported", a non-fallbackable `InvalidRequest` that hard-fails the
-    /// whole turn instead of reaching a working upstream.
+    /// provider-gated, so it fires for the `free` composite too). When the
+    /// first upstream fails and the chain falls through to Groq, the stale
+    /// `thinking` must not ride along — Groq rejects it with "property
+    /// 'thinking' is unsupported", a non-fallbackable `InvalidRequest` that
+    /// hard-fails the whole turn instead of reaching a working upstream.
     #[tokio::test]
     async fn fallback_to_groq_drops_thinking_shaped_for_the_pinned_deepseek_model() {
         use clawde_core::effort::EffortLevel;
 
         let recorder = Arc::new(Mutex::new(None));
         let chain = vec![
-            failing_entry("cline", "cline upstream down"),
+            failing_entry("nvidia", "nvidia upstream down"),
             entry_with_request_recorder("groq", recorder.clone()),
         ];
         let provider = FreeProvider::with_routing(
             chain,
             RoutingConfig {
                 strategy: RoutingStrategy::Sequential,
-                // No same-upstream retry: the first cline failure advances
+                // No same-upstream retry: the first failure advances
                 // straight to Groq, so the test stays fast and deterministic.
                 fallback_retries: 0,
                 ..Default::default()
@@ -11471,7 +11459,7 @@ mod tests {
             false,
         );
 
-        let mut req = dummy_request("free/cline/deepseek/deepseek-v4-flash");
+        let mut req = dummy_request("free/nvidia/deepseek/deepseek-v4-flash");
         req.effort_level = Some(EffortLevel::High);
         // What the query layer bakes for the `free` provider + the deepseek
         // pin before the chain has chosen an upstream.
@@ -11543,7 +11531,7 @@ mod tests {
         use clawde_core::effort::EffortLevel;
 
         let recorder = Arc::new(Mutex::new(None));
-        let chain = vec![entry_with_request_recorder("cline", recorder.clone())];
+        let chain = vec![entry_with_request_recorder("nvidia", recorder.clone())];
         let provider = FreeProvider::with_routing(
             chain,
             RoutingConfig {
@@ -11553,7 +11541,7 @@ mod tests {
             false,
         );
 
-        let mut req = dummy_request("free/cline/deepseek/deepseek-v4-flash");
+        let mut req = dummy_request("free/nvidia/deepseek/deepseek-v4-flash");
         req.effort_level = Some(EffortLevel::Max);
         provider
             .create_message(req.clone())
@@ -11978,7 +11966,6 @@ fn resolvers_agree_on_synthetic_fixture_store() {
         ("groq", 2),
         ("nvidia", 2),
         ("opencode-zen", 3),
-        ("cline", 2),
         ("cloudflare", 2),
     ] {
         let ring = resolve_free_upstream_keys(&store, upstream)
@@ -12043,7 +12030,6 @@ fn free_catalog_and_core_predicate_agree_bidirectionally() {
     // Console harness provider, not a free upstream (see FreeUpstream docs).
     let core_free = [
         "github-copilot",
-        "cline",
         "openrouter",
         "nvidia",
         "groq",

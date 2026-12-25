@@ -11,9 +11,6 @@ use clawde_core::provider_id::ProviderId;
 
 use super::openai_compat::{OpenAiCompatProvider, ProviderQuirks};
 
-/// Client discriminator required by Cline's restricted FREE model route.
-pub const CLINE_SDK_CLIENT_TYPE: &str = "cline-sdk";
-
 pub fn provider_for_id(provider_id: &str) -> Option<OpenAiCompatProvider> {
     match provider_id {
         "ollama" => Some(ollama()),
@@ -49,7 +46,6 @@ pub fn provider_for_id(provider_id: &str) -> Option<OpenAiCompatProvider> {
         "synthetic" => Some(synthetic()),
         "routing" => Some(routing()),
         "neuralwatt" => Some(neuralwatt()),
-        "cline" => Some(cline()),
         "cloudflare" => Some(cloudflare()),
         _ => None,
     }
@@ -633,24 +629,6 @@ fn cloudflare_with_parts(account_id: &str, api_token: &str) -> OpenAiCompatProvi
     })
 }
 
-/// Cline (cline.bot) — OpenAI-compatible proxy with frequently rotating
-/// free model selection. Provides unified access to various models via
-/// a single API key. Free tier models rotate regularly.
-/// Reads `CLINE_API_KEY` for authentication.
-pub fn cline() -> OpenAiCompatProvider {
-    let key = std::env::var("CLINE_API_KEY").unwrap_or_default();
-    OpenAiCompatProvider::new(ProviderId::CLINE, "Cline", "https://api.cline.bot/api/v1")
-        .with_api_key(key)
-        // Cline's restricted FREE catalog requires requests to identify the
-        // official SDK client. This is the discriminator emitted by Cline's
-        // own CLI/SDK; without it some advertised models return HTTP 403.
-        .with_header("X-CLIENT-TYPE", CLINE_SDK_CLIENT_TYPE)
-        .with_quirks(ProviderQuirks {
-            include_usage_in_stream: true,
-            ..Default::default()
-        })
-}
-
 /// NeuralWatt — OpenAI-compatible endpoint for fast inference.
 /// Reads `NEURALWATT_API_KEY` for authentication.
 pub fn neuralwatt() -> OpenAiCompatProvider {
@@ -754,15 +732,6 @@ mod tests {
         assert!(
             id[16..].chars().all(|c| c.is_ascii_alphanumeric()),
             "session id suffix must be base62: {id}"
-        );
-    }
-
-    #[test]
-    fn cline_factory_sets_sdk_client_header() {
-        let provider = cline();
-        assert!(
-            provider.has_header("X-CLIENT-TYPE", CLINE_SDK_CLIENT_TYPE),
-            "Cline requests must identify the cline-sdk client"
         );
     }
 

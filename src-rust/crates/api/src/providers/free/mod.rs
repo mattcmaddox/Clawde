@@ -72,11 +72,11 @@ pub use conformance::{
 };
 pub use continuity::{continuity_snapshot, ContinuityCounters, ContinuitySnapshot};
 pub use discovery::{
-    discovery_for, fetch_cline_free_model, fetch_cline_free_models,
-    fetch_cloudflare_available_free_models, fetch_gemini_free_models, fetch_gemini_models,
-    fetch_openai_compat_free_models, fetch_openai_compat_model_list, fetch_opencode_zen_free_model,
-    fetch_opencode_zen_free_models, fetch_openrouter_free_model, fetch_openrouter_free_models,
-    run_live_discovery, run_live_discovery_models, FreeModelDiscovery,
+    discovery_for, fetch_cloudflare_available_free_models, fetch_gemini_free_models,
+    fetch_gemini_models, fetch_openai_compat_free_models, fetch_openai_compat_model_list,
+    fetch_opencode_zen_free_model, fetch_opencode_zen_free_models, fetch_openrouter_free_model,
+    fetch_openrouter_free_models, run_live_discovery, run_live_discovery_models,
+    FreeModelDiscovery,
 };
 
 // Further sub-modules: inherent impl + streaming + trait impl (mutually
@@ -388,7 +388,7 @@ const THINKING_OPTION_KEYS: &[&str] = &[
 /// The query layer shapes `provider_options` against the *requested* provider
 /// and model. For a `free` request that provider is the composite id, so the
 /// shaping it applies is not necessarily right for any given upstream: a
-/// model-gated arm still fires (a pinned `cline/deepseek/...` trips the
+/// model-gated arm still fires (a pinned `deepseek/...` model trips the
 /// deepseek arm and writes `thinking`), and an arm gated on a real provider
 /// id (`google`) never fires at all. Every attempt here re-dispatches the
 /// cloned request to a different upstream, so an uncleared parameter rides
@@ -808,7 +808,7 @@ fn set_private_dir_permissions(_path: &std::path::Path) {}
 /// How long a persisted discovery result is trusted before a refetch. Both the
 /// models.dev catalog and the per-upstream model lists are slow-moving.
 // 6h: the per-upstream probes (OpenAI-compat /models, cloudflare account
-// search, cline, openrouter, zen, gemini) are cheap single GETs, so a shorter
+// search, openrouter, zen, gemini) are cheap single GETs, so a shorter
 // TTL keeps new models visible sooner without meaningful cost. The 24h window
 // previously made a stale pick stick for a full day.
 const DISCOVERY_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
@@ -992,7 +992,7 @@ pub enum Liveness {
     /// and must never be retried.
     Gone,
     /// The credentials are rejected, or the model is gated on a plan the
-    /// account does not hold. Cline returns 403 for both.
+    /// account does not hold.
     Unauthorized,
     /// Transport failure, or the probe could not be completed. Deliberately
     /// distinct from `Gone`: an unreachable network is not evidence that a
@@ -1218,8 +1218,8 @@ pub(crate) fn observe_attempt_liveness_in(
         }
         // Out of credits. This is only evidence that the whole upstream
         // is finished when the provider's profile says so: cerebras'
-        // $5 trial never refills, while a Cline 402 just means a paid
-        // model id was requested and its free models still work.
+        // $5 trial never refills, while a paid-model 402 on another provider
+        // may leave its free models working.
         RecoveryClass::QuotaExhausted
             if cooldown_profiles()
                 .profile_for(upstream_id)
@@ -2767,7 +2767,6 @@ pub fn query_rate_limits(upstream_id: &str, key: &str) -> Result<RateLimitInfo, 
         "openrouter" => "https://openrouter.ai/api/v1/models",
         "opencode-zen" => "https://opencode.ai/inference/v1/models",
         "zai" => "https://open.bigmodel.cn/api/paas/v4/models",
-        "cline" => "https://api.cline.bot/api/v1/ai/cline/recommended-models",
         _ => return Err(format!("No validation endpoint for '{}'", upstream_id)),
     };
     let base_url = match free_upstream_base_url_override(upstream_id) {
@@ -2968,10 +2967,6 @@ fn classify_openrouter_key_probe(status: u16) -> UpstreamKeyProbe {
 /// support GET at all (405), so every probe goes through the chat endpoint
 /// (see [`probe_cloudflare_chat`]).
 fn models_endpoint_validates_auth(upstream_id: &str) -> bool {
-    // Cline's /recommended-models endpoint DOES reject bad keys with 401,
-    // so the models response alone proves key validity — no chat probe needed.
-    // (Conversely, forcing a chat probe would flag keys as unhealthy during
-    // Cline's upstream chat outages even though the key itself is fine.)
     !matches!(upstream_id, "nvidia" | "openrouter" | "cloudflare")
 }
 
@@ -3271,7 +3266,6 @@ pub fn probe_upstream_key(upstream_id: &str, key: &str) -> UpstreamKeyProbe {
         "openrouter" => "https://openrouter.ai/api/v1/models",
         "opencode-zen" => "https://opencode.ai/inference/v1/models",
         "zai" => "https://open.bigmodel.cn/api/paas/v4/models",
-        "cline" => "https://api.cline.bot/api/v1/ai/cline/recommended-models",
         "github-copilot" => "https://api.githubcopilot.com/models",
         _ => {
             return UpstreamKeyProbe::Transient(format!(
@@ -4000,10 +3994,6 @@ pub struct ProviderCooldownProfile {
     ///   permanently free tier: the $5 trial is credit- and time-bounded, so a
     ///   402 will never clear. Marking the upstream blocked saves one failed
     ///   request every turn, forever.
-    /// - **cline** — `402 insufficient_credits` means the request was routed to
-    ///   a *paid* model id. The account's `cline-free/*` models keep working at
-    ///   zero balance, so treating 402 as terminal here would disable a healthy
-    ///   lane.
     ///
     /// Default `false` because a wrongly-disabled upstream is worse than a
     /// wasted request.

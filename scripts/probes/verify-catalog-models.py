@@ -35,12 +35,6 @@ CASES = {
     ),
     "google": ("https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite", {}, "first"),
     "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b", {}, "first"),
-    "cline": (
-        "https://api.cline.bot/api/v1",
-        "cline-free/minimax-m3.1-flash",
-        {"X-CLIENT-TYPE": "cline-sdk"},
-        "first",
-    ),
     "zai": ("https://open.bigmodel.cn/api/paas/v4", "glm-4.7-flash", {}, "first"),
     "openrouter": ("https://openrouter.ai/api/v1", "openrouter/free", {}, "first"),
     "cloudflare": ("", CLOUDFLARE_PROBE_MODEL, {}, "composite"),

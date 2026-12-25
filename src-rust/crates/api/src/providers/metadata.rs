@@ -87,11 +87,6 @@ pub const ALL_PROVIDERS: &[ProviderMetadata] = &[
         key_url: "cloud.cerebras.ai",
     },
     ProviderMetadata {
-        id: "cline",
-        env_var: "CLINE_API_KEY",
-        key_url: "app.cline.bot/settings",
-    },
-    ProviderMetadata {
         id: "cloudflare",
         env_var: "CLOUDFLARE_API_TOKEN",
         key_url: "dash.cloudflare.com",

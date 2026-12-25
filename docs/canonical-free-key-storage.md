@@ -99,7 +99,6 @@ ensures no regressions.
 | google | API key |
 | cloudflare | Composite key (ACCOUNT_ID:TOKEN) |
 | groq | API key |
-| cline | API key |
 | zai | API key |
 | openrouter | API key |
 
