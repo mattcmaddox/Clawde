@@ -666,6 +666,20 @@ fn map_hooks_field(
     }
 }
 
+fn parse_string_allowlist(entry: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    entry
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_mcp_servers(value: &Value) -> Result<Vec<McpServerConfig>> {
     let Some(obj) = value.as_object() else {
         return Err(anyhow!("mcpServers must be an object"));
@@ -713,6 +727,20 @@ fn parse_mcp_servers(value: &Value) -> Result<Vec<McpServerConfig>> {
             .unwrap_or(if url.is_some() { "http" } else { "stdio" })
             .to_string();
 
+        let tools = parse_string_allowlist(entry_obj, "tools");
+        let read_only_tools = entry_obj
+            .get("read_only_tools")
+            .or_else(|| entry_obj.get("readOnlyTools"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
         servers.push(McpServerConfig {
             name: name.clone(),
             command,
@@ -722,6 +750,9 @@ fn parse_mcp_servers(value: &Value) -> Result<Vec<McpServerConfig>> {
             server_type,
             // Imported from a user-chosen config (e.g. Claude Desktop): trusted.
             origin: Default::default(),
+            tools,
+            read_only_tools,
+            allow_in_private: false,
         });
     }
 

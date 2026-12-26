@@ -106,11 +106,12 @@ pub fn build_agent_tools(
     allowed: Option<&[String]>,
     exclude_agent_tool: bool,
 ) -> Vec<Box<dyn Tool>> {
-    clawde_tools_for_network_mode(
-        allowed,
-        exclude_agent_tool,
-        clawde_core::is_ollama_network_blocked(),
-    )
+    let mode = if clawde_core::is_network_blocked() {
+        clawde_core::NetworkMode::Offline
+    } else {
+        clawde_core::NetworkMode::Public
+    };
+    clawde_tools_for_network_mode(allowed, exclude_agent_tool, mode)
 }
 
 fn build_agent_tools_for_config(
@@ -118,8 +119,7 @@ fn build_agent_tools_for_config(
     exclude_agent_tool: bool,
     config: &clawde_core::config::Config,
 ) -> Vec<Box<dyn Tool>> {
-    let network_blocked = clawde_core::network_isolation_enabled(config);
-    clawde_tools_for_network_mode(allowed, exclude_agent_tool, network_blocked)
+    clawde_tools_for_network_mode(allowed, exclude_agent_tool, config.resolve_network_mode())
         .into_iter()
         .filter(|tool| {
             (config.allowed_tools.is_empty()
@@ -138,7 +138,7 @@ fn build_agent_tools_for_config(
 fn clawde_tools_for_network_mode(
     allowed: Option<&[String]>,
     exclude_agent_tool: bool,
-    network_blocked: bool,
+    mode: clawde_core::NetworkMode,
 ) -> Vec<Box<dyn Tool>> {
     clawde_tools::all_tools()
         .into_iter()
@@ -146,11 +146,16 @@ fn clawde_tools_for_network_mode(
             if exclude_agent_tool && tool.name() == clawde_core::constants::TOOL_NAME_AGENT {
                 return false;
             }
-            if network_blocked
-                && tool.network_capable()
-                && !tool.available_in_ollama_isolated_mode()
-            {
-                return false;
+            if tool.network_capable() && !tool.available_in_ollama_isolated_mode() {
+                match mode {
+                    clawde_core::NetworkMode::Public => {}
+                    clawde_core::NetworkMode::Offline => return false,
+                    clawde_core::NetworkMode::Private => {
+                        if tool.name() != clawde_core::constants::TOOL_NAME_WEB_SEARCH {
+                            return false;
+                        }
+                    }
+                }
             }
             allowed.is_none_or(|allowed| allowlisted_tool_name(allowed, tool.name()))
         })
@@ -785,7 +790,7 @@ fn semantic_agent_network_allowed(params: &AgentInput, ctx: &ToolContext) -> boo
     match ctx.config.selected_provider_id() {
         "free" => {}
         "ollama" => {
-            if ctx.config.resolve_ollama_mode() != clawde_core::config::OllamaMode::Isolated {
+            if ctx.config.resolve_network_mode() == clawde_core::config::NetworkMode::Public {
                 return false;
             }
             let Some(base) = ctx.config.resolve_provider_api_base("ollama") else {
@@ -1245,12 +1250,6 @@ impl Tool for AgentTool {
         // validated free-mode or remote-Ollama request contract; matching JSON
         // from an ordinary AgentTool is insufficient.
         if !(self.semantic_internal && semantic_agent_network_allowed(&params, ctx)) {
-            if clawde_core::network_isolation_enabled(&ctx.config) {
-                return ToolResult::error(format!(
-                    "Tool '{}' is unavailable in Ollama offline mode: network-capable tools are disabled.",
-                    self.name()
-                ));
-            }
             if let Err(e) = ctx.ensure_network_allowed_for_tool(self.name(), true) {
                 return ToolResult::error(e.to_string());
             }
@@ -2455,10 +2454,10 @@ mod tests {
         );
         let ctx = test_context(config);
         let input = semantic_verify_input(&sample_request(), "ollama/deepseek-coder:latest", 3);
-        let was_blocked = clawde_core::is_ollama_network_blocked();
-        clawde_core::set_ollama_network_blocked(false);
+        let was_blocked = clawde_core::is_network_blocked();
+        clawde_core::set_network_blocked(false);
         let result = AgentTool::default().execute(input, &ctx).await;
-        clawde_core::set_ollama_network_blocked(was_blocked);
+        clawde_core::set_network_blocked(was_blocked);
         assert!(result.is_error);
         assert!(result
             .content

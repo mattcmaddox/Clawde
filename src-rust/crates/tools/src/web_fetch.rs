@@ -8,7 +8,7 @@
 // (https://github.com/KSD-CO/IronCode,
 //  commit 3f4577e32f68fb2394deb19a4274cdbcb569c9f1, MIT). See NOTICE.
 
-use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
+use crate::{PermissionLevel, Tool, ToolContext, ToolErrorCode, ToolResult};
 use async_trait::async_trait;
 use base64::Engine;
 use serde::Deserialize;
@@ -48,44 +48,153 @@ struct WebFetchInput {
     prompt: Option<String>,
 }
 
-/// Remove `<script>` and `<style>` elements before Markdown conversion.
-/// html2md keeps their text, which is not page content.
-fn strip_raw_text_elements(html: &str) -> String {
+const VOID_HTML_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+struct HtmlTag {
+    name_start: usize,
+    name_end: usize,
+    tag_end: usize,
+    closing: bool,
+    self_closing: bool,
+}
+
+fn find_tag_end(lower: &str, start: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(open_quote) = quote {
+            if byte == open_quote {
+                quote = None;
+            }
+        } else if byte == b'\"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_html_tag(lower: &str, start: usize) -> Option<HtmlTag> {
+    let bytes = lower.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let mut i = start + 1;
+    if matches!(bytes.get(i), Some(b'!') | Some(b'?')) {
+        return None;
+    }
+    let closing = bytes.get(i) == Some(&b'/');
+    if closing {
+        i += 1;
+    }
+    let name_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':')
+    {
+        i += 1;
+    }
+    if i == name_start {
+        return None;
+    }
+    let name_end = i;
+    let tag_end = find_tag_end(lower, start)?;
+    let mut before_end = tag_end;
+    while before_end > name_end && bytes[before_end - 1].is_ascii_whitespace() {
+        before_end -= 1;
+    }
+    let self_closing = !closing && before_end > name_end && bytes[before_end - 1] == b'/';
+    Some(HtmlTag {
+        name_start,
+        name_end,
+        tag_end,
+        closing,
+        self_closing,
+    })
+}
+
+fn matching_close(lower: &str, content_start: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut i = content_start;
+    while i < lower.len() {
+        let Some(rel) = lower[i..].find('<') else {
+            break;
+        };
+        let start = i + rel;
+        let Some(tag) = parse_html_tag(lower, start) else {
+            i = start + 1;
+            continue;
+        };
+        let name = &lower[tag.name_start..tag.name_end];
+        if name == tag_name {
+            if tag.closing {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((start, tag.tag_end + 1));
+                }
+            } else if !tag.self_closing && !VOID_HTML_TAGS.contains(&name) {
+                depth += 1;
+            }
+        }
+        i = tag.tag_end + 1;
+    }
+    None
+}
+
+/// Strip matching HTML elements from a document. The predicate receives the
+/// lowercased tag name and its attributes slice.
+fn strip_html_blocks<F>(html: &str, should_strip: F) -> String
+where
+    F: Fn(&str, &str) -> bool,
+{
     let lower = html.to_ascii_lowercase();
-    let bytes = html.as_bytes();
+    let bytes = lower.as_bytes();
     let mut out = String::with_capacity(html.len());
     let mut i = 0usize;
     while i < html.len() {
         if bytes[i] == b'<' {
-            let rest = &lower[i..];
-            let close_tag = if rest.starts_with("<script")
-                && rest[7..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
-            {
-                Some("</script")
-            } else if rest.starts_with("<style")
-                && rest[6..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
-            {
-                Some("</style")
-            } else {
-                None
-            };
-            if let Some(close_tag) = close_tag {
-                let Some(rel_close) = lower[i..].find(close_tag) else {
-                    // Unclosed element: drop the rest of the document.
+            if lower[i..].starts_with("<!--") {
+                let Some(rel_end) = lower[i..].find("-->") else {
                     break;
                 };
-                let after_close = i + rel_close + close_tag.len();
-                if let Some(rel_gt) = lower[after_close..].find('>') {
-                    i = after_close + rel_gt + 1;
-                } else {
-                    break;
+                i += rel_end + 3;
+                continue;
+            }
+            if let Some(tag) = parse_html_tag(&lower, i) {
+                let name = &lower[tag.name_start..tag.name_end];
+                let attrs = &lower[tag.name_end..tag.tag_end];
+                let is_void = VOID_HTML_TAGS.contains(&name);
+                if tag.closing && should_strip(name, attrs) {
+                    i = tag.tag_end + 1;
+                    continue;
                 }
+                if !tag.closing && should_strip(name, attrs) {
+                    if tag.self_closing || is_void {
+                        i = tag.tag_end + 1;
+                        continue;
+                    }
+                    if let Some((_, after_close)) = matching_close(&lower, tag.tag_end + 1, name) {
+                        i = after_close;
+                        continue;
+                    }
+                    // Unclosed script/style: drop the rest; other unclosed
+                    // boilerplate tags keep their content to avoid losing the
+                    // entire page on malformed HTML.
+                    if matches!(name, "script" | "style") {
+                        break;
+                    }
+                    i = tag.tag_end + 1;
+                    continue;
+                }
+                let end = tag.tag_end + 1;
+                out.push_str(&html[i..end]);
+                i = end;
                 continue;
             }
         }
@@ -98,10 +207,210 @@ fn strip_raw_text_elements(html: &str) -> String {
     out
 }
 
-/// Convert an HTML document to Markdown.
+fn attrs_mark_banner(tag: &str, attrs: &str) -> bool {
+    matches!(tag, "div" | "section" | "dialog")
+        && (attrs.contains("cookie") || attrs.contains("consent") || attrs.contains("gdpr"))
+}
+
+fn strip_boilerplate(html: &str) -> String {
+    strip_html_blocks(html, |tag, attrs| {
+        matches!(
+            tag,
+            "script"
+                | "style"
+                | "noscript"
+                | "template"
+                | "head"
+                | "nav"
+                | "footer"
+                | "aside"
+                | "form"
+                | "iframe"
+                | "svg"
+        ) || attrs_mark_banner(tag, attrs)
+    })
+}
+
+/// Extract `<main>` (largest), then `<article>` (largest); otherwise strip the
+/// whole document. This keeps primary content and removes page chrome.
+fn extract_content_html(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut chosen: Option<&str> = None;
+    for target in ["main", "article"] {
+        let mut best: Option<&str> = None;
+        let mut i = 0usize;
+        while i < lower.len() {
+            let Some(rel) = lower[i..].find('<') else {
+                break;
+            };
+            let start = i + rel;
+            let Some(tag) = parse_html_tag(&lower, start) else {
+                i = start + 1;
+                continue;
+            };
+            if tag.closing || tag.self_closing || &lower[tag.name_start..tag.name_end] != target {
+                i = tag.tag_end + 1;
+                continue;
+            }
+            if let Some((close_start, after_close)) =
+                matching_close(&lower, tag.tag_end + 1, target)
+            {
+                let content = &html[tag.tag_end + 1..close_start];
+                if !content.trim().is_empty()
+                    && best.is_none_or(|current| content.chars().count() > current.chars().count())
+                {
+                    best = Some(content);
+                }
+                i = after_close;
+            } else {
+                i = tag.tag_end + 1;
+            }
+        }
+        if best.is_some() {
+            chosen = best;
+            break;
+        }
+    }
+    strip_boilerplate(chosen.unwrap_or(html))
+}
+
+fn heading_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let level = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    match trimmed.as_bytes().get(level) {
+        Some(b' ') | Some(b'\t') | None => Some(level),
+        _ => None,
+    }
+}
+
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn demote_headings(markdown: &str) -> String {
+    let mut in_fence = false;
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+            out.push(line.to_string());
+            continue;
+        }
+        if !in_fence {
+            if let Some(level) = heading_level(line) {
+                if level < 6 {
+                    let leading = line.len() - line.trim_start().len();
+                    let hashes_end = leading + level;
+                    out.push(format!("{}#{}", &line[..hashes_end], &line[hashes_end..]));
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
+}
+
+fn normalized_section_key(section: &str) -> String {
+    section
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Drop sections whose normalized text repeats an earlier section (same page
+/// chrome blocks, repeated cards). Headings inside code fences do not split.
+fn dedupe_sections(markdown: &str) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+        }
+        let starts_section = !in_fence && heading_level(line).is_some();
+        if starts_section && !current.trim().is_empty() {
+            sections.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.trim().is_empty() {
+        sections.push(current);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::new();
+    for section in sections {
+        let trimmed = section.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalized_section_key(trimmed);
+        if !key.is_empty() && seen.insert(key) {
+            kept.push(trimmed.to_string());
+        }
+    }
+    kept.join("\n\n")
+}
+
+/// html2md emits setext headings (`Title` + `====`) for h1/h2. Convert them
+/// to ATX form so section splitting and heading demotion see one shape.
+fn normalize_setext_headings(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if !in_fence
+            && !line.trim().is_empty()
+            && i + 1 < lines.len()
+            && !is_fence_line(lines[i + 1])
+            && heading_level(line).is_none()
+        {
+            let underline = lines[i + 1].trim();
+            let is_underline = underline.len() >= 2
+                && (underline.bytes().all(|byte| byte == b'=')
+                    || underline.bytes().all(|byte| byte == b'-'));
+            if is_underline {
+                let marker = if underline.starts_with('=') {
+                    "#"
+                } else {
+                    "##"
+                };
+                out.push(format!("{marker} {}", line.trim()));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    out.join("\n")
+}
+
+/// Convert an HTML document to Markdown, preferring primary content and
+/// removing boilerplate and repeated sections.
 fn markdown_from_html(html: &str) -> String {
-    let cleaned = strip_raw_text_elements(html);
-    html2md::parse_html(&cleaned).trim().to_string()
+    let content = extract_content_html(html);
+    let markdown = html2md::parse_html(&content).trim().to_string();
+    let normalized = normalize_setext_headings(&markdown);
+    let deduped = dedupe_sections(&normalized);
+    demote_headings(&deduped).trim().to_string()
 }
 
 /// Truncate text by character count, never splitting a UTF-8 code point.
@@ -242,6 +551,12 @@ impl Tool for WebFetchTool {
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult {
+        if clawde_core::network_private_enabled(&ctx.config) {
+            return ToolResult::error_with_code(
+                ToolErrorCode::NetworkIsolationBlocked,
+                "Tool 'WebFetch' is unavailable in network private mode because it connects directly. Use the SearXNG MCP page reader instead, or switch to /online (public) mode.".to_string(),
+            );
+        }
         let params: WebFetchInput = match serde_json::from_value(input) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
@@ -273,6 +588,8 @@ impl Tool for WebFetchTool {
             Ok(r) => r,
             Err(e) => return ToolResult::error(e),
         };
+        let status = resp.status().as_u16();
+        let final_url = resp.url().to_string();
 
         if let Some(len) = resp
             .headers()
@@ -322,7 +639,9 @@ impl Tool for WebFetchTool {
             ))
             .with_images(vec![image])
             .with_metadata(json!({
-                "url": params.url,
+                "url": final_url,
+                "requested_url": params.url,
+                "status": status,
                 "mime_type": mime,
                 "size": bytes.len(),
             }));
@@ -342,7 +661,9 @@ impl Tool for WebFetchTool {
         }
 
         ToolResult::success(text).with_metadata(json!({
-            "url": params.url,
+            "url": final_url,
+            "requested_url": params.url,
+            "status": status,
             "content_type": content_type,
             "format": if is_html { "markdown" } else { "text" },
         }))
@@ -371,6 +692,68 @@ mod tests {
         assert!(md.contains("visible"), "{md}");
         assert!(!md.contains("xss"), "{md}");
         assert!(!md.contains("color:red"), "{md}");
+    }
+
+    #[test]
+    fn extraction_prefers_main_and_drops_page_chrome() {
+        let html = "<html><head><title>Site</title></head><body>\
+            <nav>Home About Login</nav>\
+            <main><article><h1>Docs Title</h1><p>Primary body text.</p>\
+            <aside>Related links</aside><form>Subscribe now</form>\
+            <div class=\"cookie-banner\">Accept cookies</div>\
+            <pre><code>fn main() { println!(\"keep\"); }</code></pre>\
+            </article></main>\
+            <footer>Copyright notice</footer></body></html>";
+        let md = markdown_from_html(html);
+        assert!(md.contains("Docs Title"), "{md}");
+        assert!(md.contains("Primary body text."), "{md}");
+        assert!(md.contains("fn main()"), "{md}");
+        assert!(md.contains("keep"), "{md}");
+        assert!(!md.contains("Home About Login"), "{md}");
+        assert!(!md.contains("Related links"), "{md}");
+        assert!(!md.contains("Subscribe now"), "{md}");
+        assert!(!md.contains("Accept cookies"), "{md}");
+        assert!(!md.contains("Copyright notice"), "{md}");
+        assert!(
+            md.contains("## Docs Title"),
+            "headings demote one level: {md}"
+        );
+    }
+
+    #[test]
+    fn extraction_prefers_largest_article_when_no_main() {
+        let html = "<body><article><h1>Small</h1><p>tiny</p></article>\
+            <article><h1>Guide</h1><p>This is the full guide body with details.</p></article>\
+            <footer>footer text</footer></body>";
+        let md = markdown_from_html(html);
+        assert!(md.contains("Guide"), "{md}");
+        assert!(md.contains("full guide body"), "{md}");
+        assert!(!md.contains("Small"), "{md}");
+        assert!(!md.contains("footer text"), "{md}");
+    }
+
+    #[test]
+    fn extraction_removes_exact_duplicate_sections_case_and_whitespace_normalized() {
+        let html = "<main>\
+            <section><h2>Overview</h2><p>Same   content here.</p></section>\
+            <section><h2>Unique</h2><p>Other content.</p></section>\
+            <section><h2>OVERVIEW</h2><p>same content here.</p></section>\
+            </main>";
+        let md = markdown_from_html(html);
+        let count = md.matches("content here").count();
+        assert_eq!(count, 1, "duplicate section removed: {md}");
+        assert!(md.contains("Unique"), "{md}");
+        assert!(md.contains("Other content."), "{md}");
+    }
+
+    #[test]
+    fn extraction_preserves_code_fences_when_deduping_and_demoting() {
+        let html = "<main><h1>Code</h1>\
+            <pre><code># not a heading\nfn demo() {}\n</code></pre>\
+            <pre><code># not a heading\nfn demo() {}\n</code></pre></main>";
+        let md = markdown_from_html(html);
+        assert!(md.contains("fn demo()"), "{md}");
+        assert!(md.contains("# not a heading"), "{md}");
     }
 
     #[test]
@@ -437,6 +820,37 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Serve a redirect from `/start` to `location_path`, then the final page.
+    fn serve_redirect_once(location_path: &str, body: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let location = format!("http://{addr}{location_path}");
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = std::io::Read::read(&mut sock, &mut buf);
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = std::io::Write::write_all(&mut sock, head.as_bytes());
+            }
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = std::io::Read::read(&mut sock, &mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut sock, body.as_bytes());
+            }
+        });
+        format!("http://{addr}/start")
+    }
+
     /// Serve response headers with an oversized Content-Length and no body.
     fn serve_oversized_once() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -491,6 +905,32 @@ mod tests {
             .await;
         assert!(res.is_error);
         assert!(res.content.contains("http://"), "{}", res.content);
+    }
+
+    #[tokio::test]
+    async fn fetch_reports_final_url_and_status_metadata() {
+        with_temp_home(|home| async move {
+            let url = serve_redirect_once("/final", "redirect target");
+            let ctx = crate::test_support::allow_all_context(home);
+            let res = WebFetchTool.execute(json!({ "url": url }), &ctx).await;
+            assert!(!res.is_error, "fetch failed: {}", res.content);
+            assert_eq!(res.content, "redirect target");
+            let metadata = res.metadata.expect("fetch metadata");
+            assert_eq!(metadata["status"], 200);
+            assert_eq!(
+                metadata["requested_url"]
+                    .as_str()
+                    .map(|value| value.ends_with("/start")),
+                Some(true)
+            );
+            assert_eq!(
+                metadata["url"]
+                    .as_str()
+                    .map(|value| value.ends_with("/final")),
+                Some(true)
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

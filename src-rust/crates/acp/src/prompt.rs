@@ -476,13 +476,13 @@ mod tests {
     #[test]
     fn failed_tool_output_preserves_stable_error_code() {
         let output = super::acp_tool_output(
-            "Tool is unavailable in Ollama offline mode",
+            "Tool is unavailable in network offline mode",
             true,
             Some("network_isolation_blocked"),
         );
         assert_eq!(
             output.get("error").and_then(|value| value.as_str()),
-            Some("Tool is unavailable in Ollama offline mode")
+            Some("Tool is unavailable in network offline mode")
         );
         assert_eq!(
             output.get("error_code").and_then(|value| value.as_str()),

@@ -1887,7 +1887,7 @@ pub struct App {
     pub discovered_models: std::sync::Arc<parking_lot::Mutex<Vec<clawde_api::ModelInfo>>>,
     /// Ollama connectivity mode — Auto (participates in free-model
     /// fallback) or Isolated (manual selection only).
-    pub ollama_mode: clawde_core::OllamaMode,
+    pub network_mode: clawde_core::NetworkMode,
     /// Models currently loaded in Ollama's VRAM (polled periodically via
     /// `/api/ps`). Empty when no models are loaded or when Ollama is not
     /// configured.
@@ -2584,7 +2584,7 @@ impl App {
             free_model_lists: Vec::new(),
             free_usage: clawde_api::providers::free::free_usage_snapshot(),
             discovered_models: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
-            ollama_mode: clawde_core::OllamaMode::default(),
+            network_mode: clawde_core::NetworkMode::default(),
             ollama_loaded_models: Vec::new(),
             ollama_vram: clawde_core::config::OllamaVramStatus::default(),
             ollama_server_info: None,
@@ -3786,10 +3786,9 @@ impl App {
         let canonical = clawde_api::providers::ollama_options::canonical_options(
             &Settings::load_sync().unwrap_or_default(),
         );
-        self.ollama_config_dialog.set_mode_and_options(
-            self.config.resolve_ollama_mode() == clawde_core::OllamaMode::Isolated,
-            &canonical,
-        );
+        let network_mode = self.config.resolve_network_mode();
+        self.ollama_config_dialog
+            .set_mode_and_options(network_mode, &canonical);
         self.ollama_config_dialog.open(current_url, current_model);
         if has_saved_host {
             // Refresh the health dot in the background while keeping the
@@ -3798,25 +3797,21 @@ impl App {
         }
     }
 
-    /// Apply an Ollama Online/Isolated mode immediately: update the live
-    /// session config, persist to settings, rebuild the free chain, and sync
-    /// the network-block flag. Shared by `/ollama online|isolated` (command
-    /// consolidation) and the Alt+O toggle path.
-    fn apply_ollama_mode(&mut self, mode: clawde_core::OllamaMode) {
+    /// Apply a network mode immediately: update the live session config,
+    /// persist to settings, rebuild the free chain, and sync the network-block
+    /// flag. Shared by `/online`, `/private`, `/offline` and `/ollama …`.
+    fn apply_network_mode(&mut self, mode: clawde_core::NetworkMode) {
         // Update the live session config before persisting. The CLI copies
         // App.config into ToolContext before the next turn; without this, the
         // global flag would be the only live signal and could leak one
-        // session's isolation state into another. The nested
-        // `config.provider_configs.ollama.options.mode` is both the live
-        // store and the canonical persisted location (see
-        // `Settings::set_ollama_mode`): it wins the effective-config merge,
-        // so a stale value there can no longer shadow the user's choice.
-        self.config.set_ollama_mode(mode);
-        // Persist to settings so the choice survives restarts. The nested
-        // location is canonical; the setter also clears a stale top-level
-        // `providers.ollama.options.mode` so the two can never disagree.
+        // session's mode into another. `config.networkMode` is the canonical
+        // persisted location (see `Settings::set_network_mode`).
+        self.config.set_network_mode(mode);
+        // Persist to settings so the choice survives restarts. The setter
+        // also clears legacy Ollama-scoped `mode` keys so they cannot
+        // disagree with the user's choice.
         if let Ok(mut settings) = Settings::load_sync() {
-            settings.set_ollama_mode(mode);
+            settings.set_network_mode(mode);
             let _ = settings.save_sync();
             // Rebuild the free provider chain so the mode change takes effect
             // immediately without a restart, and refresh the TUI's free-model
@@ -3824,14 +3819,17 @@ impl App {
             // rebuilt chain.
             self.refresh_free_provider();
         }
-        self.ollama_mode = mode;
+        self.network_mode = mode;
         // Sync the network-block flag so tools are denied immediately.
-        clawde_core::set_ollama_network_blocked(mode == clawde_core::OllamaMode::Isolated);
+        clawde_core::set_network_blocked(mode == clawde_core::NetworkMode::Offline);
         let label = match mode {
-            clawde_core::OllamaMode::Online => "online (network allowed)",
-            clawde_core::OllamaMode::Isolated => "offline (isolated, network blocked)",
+            clawde_core::NetworkMode::Public => "public (network tools allowed)",
+            clawde_core::NetworkMode::Private => {
+                "private (WebSearch via SearXNG only; other network tools blocked)"
+            }
+            clawde_core::NetworkMode::Offline => "offline (network blocked)",
         };
-        self.status_message = Some(format!("Ollama mode: {}.", label));
+        self.status_message = Some(format!("Network mode: {}.", label));
     }
 
     /// Persist the dialog's request options immediately, mirroring the Mode
@@ -5343,14 +5341,18 @@ impl App {
         };
         let cmd = cmd.as_str();
 
-        // Quick Ollama connectivity switches: /online and /offline apply and
-        // persist the mode immediately without opening a screen.
+        // Quick network-mode switches: /online, /private and /offline apply
+        // and persist the mode immediately without opening a screen.
         if cmd == "online" {
-            self.apply_ollama_mode(clawde_core::OllamaMode::Online);
+            self.apply_network_mode(clawde_core::NetworkMode::Public);
+            return true;
+        }
+        if cmd == "private" {
+            self.apply_network_mode(clawde_core::NetworkMode::Private);
             return true;
         }
         if cmd == "offline" {
-            self.apply_ollama_mode(clawde_core::OllamaMode::Isolated);
+            self.apply_network_mode(clawde_core::NetworkMode::Offline);
             return true;
         }
 
@@ -5422,13 +5424,16 @@ impl App {
                     self.open_ollama_config_screen();
                     return true;
                 }
-                "online" | "isolated" | "offline" => {
-                    let mode = if args.trim().eq_ignore_ascii_case("online") {
-                        clawde_core::OllamaMode::Online
-                    } else {
-                        clawde_core::OllamaMode::Isolated
-                    };
-                    self.apply_ollama_mode(mode);
+                "public" | "online" => {
+                    self.apply_network_mode(clawde_core::NetworkMode::Public);
+                    return true;
+                }
+                "private" => {
+                    self.apply_network_mode(clawde_core::NetworkMode::Private);
+                    return true;
+                }
+                "isolated" | "offline" => {
+                    self.apply_network_mode(clawde_core::NetworkMode::Offline);
                     return true;
                 }
                 "refresh" => {
@@ -5932,11 +5937,15 @@ impl App {
         self.dismiss_error_notifications();
         match cmd {
             "online" => {
-                self.apply_ollama_mode(clawde_core::OllamaMode::Online);
+                self.apply_network_mode(clawde_core::NetworkMode::Public);
+                true
+            }
+            "private" => {
+                self.apply_network_mode(clawde_core::NetworkMode::Private);
                 true
             }
             "offline" => {
-                self.apply_ollama_mode(clawde_core::OllamaMode::Isolated);
+                self.apply_network_mode(clawde_core::NetworkMode::Offline);
                 true
             }
             "config" | "settings" => {
@@ -8905,30 +8914,22 @@ impl App {
                         KeyCode::Esc => {
                             self.ollama_config_dialog.close();
                         }
-                        // Mode row: toggle Online/Isolated and apply
+                        // Mode row: cycle Public/Private/Offline and apply
                         // immediately through the shared helper (spec: mode
                         // changes apply immediately and persist). Arms below
                         // the generic Enter (connect) arm are unreachable, so
                         // the Mode/Options value-row arms come FIRST.
                         KeyCode::Enter if active_field == OllamaConfigField::Mode => {
                             self.ollama_config_dialog.toggle_mode();
-                            let mode = if self.ollama_config_dialog.mode_isolated {
-                                clawde_core::OllamaMode::Isolated
-                            } else {
-                                clawde_core::OllamaMode::Online
-                            };
-                            self.apply_ollama_mode(mode);
+                            let mode = self.ollama_config_dialog.network_mode;
+                            self.apply_network_mode(mode);
                         }
                         KeyCode::Left | KeyCode::Right
                             if active_field == OllamaConfigField::Mode =>
                         {
                             self.ollama_config_dialog.toggle_mode();
-                            let mode = if self.ollama_config_dialog.mode_isolated {
-                                clawde_core::OllamaMode::Isolated
-                            } else {
-                                clawde_core::OllamaMode::Online
-                            };
-                            self.apply_ollama_mode(mode);
+                            let mode = self.ollama_config_dialog.network_mode;
+                            self.apply_network_mode(mode);
                         }
                         // Options rows: ←/→ cycles the focused option's
                         // value through its presets and persists immediately
@@ -20790,80 +20791,97 @@ mod tests {
     }
 
     #[test]
-    fn ollama_mode_args_apply_and_persist_immediately() {
+    fn network_mode_args_apply_and_persist_immediately() {
         let _home = TestHome::acquire();
-        let was_blocked = clawde_core::is_ollama_network_blocked();
+        let was_blocked = clawde_core::is_network_blocked();
         let mut app = make_app();
         assert_eq!(
-            app.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Online
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Public
         );
         assert!(app.intercept_slash_command_with_args("ollama", "isolated"));
         assert_eq!(
-            app.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
         );
-        assert!(clawde_core::is_ollama_network_blocked());
+        assert!(clawde_core::is_network_blocked());
         assert!(app.intercept_slash_command_with_args("ollama", "online"));
         assert_eq!(
-            app.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Online
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Public
         );
-        assert!(!clawde_core::is_ollama_network_blocked());
-        // The mode was persisted to the canonical nested location.
-        let persisted = Settings::load_sync()
-            .expect("settings load")
+        assert!(!clawde_core::is_network_blocked());
+        // The mode was persisted to config.networkMode.
+        let settings_after = Settings::load_sync().expect("settings load");
+        assert_eq!(
+            settings_after.config.network_mode,
+            Some(clawde_core::NetworkMode::Public)
+        );
+        // No legacy Ollama-scoped copy remains to shadow a later read.
+        let nested_legacy = settings_after
             .config
             .provider_configs
             .get("ollama")
-            .and_then(|c| c.options.get("mode"))
-            .and_then(|v| v.as_str().map(str::to_owned));
-        assert_eq!(persisted.as_deref(), Some("online"));
-        // No stale top-level copy remains to shadow a later read.
-        let settings_after = Settings::load_sync().expect("settings load");
+            .and_then(|c| c.options.get("mode"));
+        assert!(nested_legacy.is_none());
         let top_level = settings_after
             .providers
             .get("ollama")
             .and_then(|c| c.options.get("mode"));
         assert!(top_level.is_none());
-        clawde_core::set_ollama_network_blocked(was_blocked);
+        clawde_core::set_network_blocked(was_blocked);
     }
 
     #[test]
     fn online_and_offline_quick_commands_apply_and_persist_immediately() {
         let _home = TestHome::acquire();
-        let was_blocked = clawde_core::is_ollama_network_blocked();
+        let was_blocked = clawde_core::is_network_blocked();
         let mut app = make_app();
 
         assert!(app.intercept_slash_command_with_args("offline", ""));
         assert_eq!(
-            app.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
         );
-        assert!(clawde_core::is_ollama_network_blocked());
+        assert!(clawde_core::is_network_blocked());
         assert_eq!(
             Settings::load_sync()
                 .expect("settings load")
                 .config
-                .resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+                .resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
         );
 
         assert!(app.intercept_slash_command_with_args("online", ""));
         assert_eq!(
-            app.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Online
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Public
         );
-        assert!(!clawde_core::is_ollama_network_blocked());
+        assert!(!clawde_core::is_network_blocked());
+
+        // `/private` shares the private online path.
+        assert!(app.intercept_slash_command_with_args("private", ""));
+        assert_eq!(
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        assert!(!clawde_core::is_network_blocked());
+
+        // `/ollama private` shares the same path.
+        assert!(app.intercept_slash_command_with_args("ollama", "private"));
+        assert_eq!(
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
 
         // `/ollama offline` shares the isolated/offline path.
         assert!(app.intercept_slash_command_with_args("ollama", "offline"));
         assert_eq!(
-            app.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
         );
-        assert!(clawde_core::is_ollama_network_blocked());
-        clawde_core::set_ollama_network_blocked(was_blocked);
+        assert!(clawde_core::is_network_blocked());
+        clawde_core::set_network_blocked(was_blocked);
     }
 
     #[test]
@@ -20910,7 +20928,7 @@ mod tests {
     #[test]
     fn ollama_screen_mode_row_applies_immediately() {
         let _home = TestHome::acquire();
-        let was_blocked = clawde_core::is_ollama_network_blocked();
+        let was_blocked = clawde_core::is_network_blocked();
         let mut app = make_app();
         app.ollama_config_dialog
             .open(Some("http://gpu.example.test:11434".to_string()), None);
@@ -20919,15 +20937,25 @@ mod tests {
         app.ollama_config_dialog.move_next_field(); // Model
         app.ollama_config_dialog.move_next_field(); // Mode
         app.handle_key_event(press_key(KeyCode::Right, KeyModifiers::NONE));
-        assert!(app.ollama_config_dialog.mode_isolated);
         assert_eq!(
-            app.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+            app.ollama_config_dialog.network_mode,
+            clawde_core::NetworkMode::Private
         );
-        assert!(clawde_core::is_ollama_network_blocked());
+        assert_eq!(
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        assert!(!clawde_core::is_network_blocked());
         // Screen stays open after the flip (no connect was triggered).
         assert!(app.ollama_config_dialog.visible);
-        clawde_core::set_ollama_network_blocked(was_blocked);
+        // A second flip cycles to Offline and sets the global block flag.
+        app.handle_key_event(press_key(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
+        );
+        assert!(clawde_core::is_network_blocked());
+        clawde_core::set_network_blocked(was_blocked);
     }
 
     #[test]

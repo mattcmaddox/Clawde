@@ -75,6 +75,20 @@ pub fn server_fingerprint(cfg: &McpServerConfig) -> String {
         feed(&mut hasher, k);
         feed(&mut hasher, v);
     }
+    // Tool exposure and the declared read-only grant are part of the approval
+    // identity: changing either must re-prompt rather than silently widening
+    // what an approved project server can do.
+    hasher.update((cfg.tools.len() as u64).to_le_bytes());
+    for tool in &cfg.tools {
+        feed(&mut hasher, tool);
+    }
+    hasher.update((cfg.read_only_tools.len() as u64).to_le_bytes());
+    for tool in &cfg.read_only_tools {
+        feed(&mut hasher, tool);
+    }
+    // Private-mode opt-in widens what an approved project server may reach
+    // while the session is in private mode, so it is part of the identity.
+    hasher.update([u8::from(cfg.allow_in_private)]);
     hex::encode(hasher.finalize())
 }
 
@@ -220,6 +234,9 @@ mod tests {
             url: None,
             server_type: "stdio".to_string(),
             origin: McpServerOrigin::User,
+            tools: vec![],
+            read_only_tools: vec![],
+            allow_in_private: false,
         }
     }
 
@@ -232,7 +249,29 @@ mod tests {
             url: None,
             server_type: "stdio".to_string(),
             origin: McpServerOrigin::Project,
+            tools: vec![],
+            read_only_tools: vec![],
+            allow_in_private: false,
         }
+    }
+
+    #[test]
+    fn fingerprint_changes_when_tool_policy_changes() {
+        let base = project_server("p", "bin");
+        let mut narrowed = base.clone();
+        narrowed.tools = vec!["web_url_read".to_string()];
+        assert_ne!(server_fingerprint(&base), server_fingerprint(&narrowed));
+
+        let mut read_only = narrowed.clone();
+        read_only.read_only_tools = vec!["web_url_read".to_string()];
+        assert_ne!(
+            server_fingerprint(&narrowed),
+            server_fingerprint(&read_only)
+        );
+
+        let mut private = read_only.clone();
+        private.allow_in_private = true;
+        assert_ne!(server_fingerprint(&read_only), server_fingerprint(&private));
     }
 
     #[test]

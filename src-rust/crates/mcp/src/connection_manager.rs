@@ -402,6 +402,9 @@ mod tests {
                         url: None,
                         server_type: "stdio".to_string(),
                         origin: Default::default(),
+                        tools: vec![],
+                        read_only_tools: vec![],
+                        allow_in_private: false,
                     },
                 )
             })

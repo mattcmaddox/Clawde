@@ -148,10 +148,13 @@ For a Clawde agent endpoint, ACP is also unauthenticated. Keep it on
 `127.0.0.1` unless you add a protected tunnel or a separately authenticated
 reverse proxy.
 
-Clawde's normal Ollama mode keeps tools and web access available. Its isolated
-/offline mode blocks online tools and other process/network capabilities; the
-local ACP profile above intentionally uses isolated mode so external privacy
-apps cannot send online tool requests through that endpoint.
+Clawde's default `public` network mode keeps tools and web access available.
+`/private` allows only strict-SearXNG `WebSearch` and blocks direct tools.
+`/offline` blocks online tools and other process/network capabilities; the
+local ACP profile above intentionally uses offline mode so external privacy
+apps cannot send online tool requests through that endpoint. The network mode
+is independent of the Ollama provider (`config.networkMode`, commands
+`/online`, `/private`, `/offline`).
 
 ---
 

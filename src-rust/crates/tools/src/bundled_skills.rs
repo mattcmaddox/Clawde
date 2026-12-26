@@ -406,6 +406,69 @@ $ARGUMENTS"#,
         allowed_tools: Some(&["CronCreate", "CronList"]),
         user_invocable: true,
     },
+
+    // -----------------------------------------------------------------------
+    // search-docs
+    // -----------------------------------------------------------------------
+    BundledSkill {
+        name: "search-docs",
+        description: "Find official documentation and code examples with WebSearch mode=docs, then read the best page.",
+        aliases: &["docs-search"],
+        when_to_use: Some("When looking up an API, library usage, configuration, install steps, or an error message."),
+        argument_hint: Some("<question or error>"),
+        prompt_template: r#"# Documentation Search
+
+Answer this question from official documentation and primary sources$ARGUMENTS_SUFFIX.
+
+1. Call WebSearch with `mode: "docs"` and a short query. Add `engines` or `language` only when the first search needs it.
+2. Read the best 1-2 documentation URLs with WebFetch. In Tor mode, read with the MCP page reader instead (`searxng_web_url_read` when configured), not WebFetch.
+3. Base the answer on the page text. Cite each URL and keep code examples exact.
+4. If results are empty or degraded, say so and report which engines failed. Do not invent an answer."#,
+        allowed_tools: Some(&["WebSearch", "WebFetch"]),
+        user_invocable: true,
+    },
+
+    // -----------------------------------------------------------------------
+    // search-news
+    // -----------------------------------------------------------------------
+    BundledSkill {
+        name: "search-news",
+        description: "Find current events and releases with WebSearch mode=news and verify dates in the pages.",
+        aliases: &["news-search"],
+        when_to_use: Some("When the user asks about recent events, releases, prices, or anything that changes over time."),
+        argument_hint: Some("<topic>"),
+        prompt_template: r#"# News Search
+
+Find current information about this topic$ARGUMENTS_SUFFIX.
+
+1. Call WebSearch with `mode: "news"` (freshness filter, default `time_range: "week"`). Use `time_range` explicitly for a narrower or wider window.
+2. Read the top 1-2 sources with WebFetch. In Tor mode, use the MCP page reader instead (`searxng_web_url_read` when configured).
+3. Report only what the pages say, include the publication date and URL for each claim, and note conflicting reports.
+4. If the search is empty or degraded, say so and report the failing engines. Do not guess."#,
+        allowed_tools: Some(&["WebSearch", "WebFetch"]),
+        user_invocable: true,
+    },
+
+    // -----------------------------------------------------------------------
+    // search-facts
+    // -----------------------------------------------------------------------
+    BundledSkill {
+        name: "search-facts",
+        description: "Answer factual questions with WebSearch mode=lookup and cite the source page.",
+        aliases: &["search-lookup", "fact-lookup"],
+        when_to_use: Some("When the user asks who/what/when/where, a definition, a conversion, or another short factual lookup."),
+        argument_hint: Some("<question>"),
+        prompt_template: r#"# Factual Lookup
+
+Look up this fact$ARGUMENTS_SUFFIX.
+
+1. Call WebSearch with `mode: "lookup"` and the question in plain words.
+2. Use answers and infoboxes when WebSearch returns them. Otherwise read the top result with WebFetch (in Tor mode, the MCP page reader `searxng_web_url_read` when configured).
+3. Give the answer first, then the source URL. State the date when the fact changes over time.
+4. If the results do not answer the question, say so. Do not guess."#,
+        allowed_tools: Some(&["WebSearch", "WebFetch"]),
+        user_invocable: true,
+    },
 ];
 
 // ---------------------------------------------------------------------------

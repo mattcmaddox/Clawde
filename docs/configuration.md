@@ -151,27 +151,42 @@ non-loopback remote endpoint. Clawde fails closed rather than using
 The nested `config.provider_configs` value wins when both locations are set.
 
 Ollama never participates in free-model / auto routing; it is always an
-explicit-selection provider for local/LAN models. The connectivity mode
-controls tool access only:
+explicit-selection provider for local/LAN models.
 
-- `online` (default) — Ollama keeps tools and web search available.
-- `isolated` — network-capable tools are removed and rejected at dispatch,
+### Session network mode
+
+The session network policy is separate from the model provider. It is not
+stored under Ollama and applies with any provider (Ollama, Free Mode, or a
+cloud model). It controls tool egress only:
+
+- `public` (default) — network-capable tools are allowed directly. Legacy
+  name: `online`.
+- `private` — online mode for private search only. `WebSearch` stays
+  available and is forced to strict SearXNG (ignores `auto`, any preferred
+  backend, and `PREFERRED_SEARCH_BACKEND`); there is no Firecrawl or
+  DuckDuckGo fallback. `WebFetch`, shell, sub-agents, MCP tools, and every
+  other network-capable tool are removed and rejected at dispatch, even
+  under bypass permissions, except tools of an MCP server that explicitly
+  sets `allowInPrivate: true` (see `docs/mcp.md`). `WebFetch` explains that it connects directly
+  and names the SearXNG MCP page reader as the alternative. The host Tor
+  switch (`searxng-egress`) remains the operator boundary; Clawde cannot
+  verify it from the client.
+- `offline` — network-capable tools are removed and rejected at dispatch,
   even under bypass permissions, while inference continues through the
-  configured Ollama endpoint. Isolated mode also removes shell, interpreter,
-  sub-agent, LSP, MCP-resource, test/lint, formatter, and other indirect
-  process capabilities from the active tool set. A separate OS/container
-  firewall is still recommended for defense in depth. The mode is
-  process-wide, so do not run conflicting isolated and online sessions in
-  the same process.
+  configured endpoint. Legacy name: `isolated`. Offline mode also removes
+  shell, interpreter, sub-agent, LSP, MCP-resource, test/lint, formatter, and
+  other indirect process capabilities from the active tool set. A separate
+  OS/container firewall is still recommended for defense in depth.
 
-The mode is persisted at the canonical nested location
-`config.provider_configs.ollama.options.mode`. Quick switches are `/online`
-(online) and `/offline` (isolated); `/ollama online`, `/ollama isolated`, and
-`/ollama offline` apply the same setting, and the `/ollama` screen toggles it
-in place. A legacy top-level
-`providers.ollama.options.mode` is still honored when the nested key is
-absent, but the nested value wins when both are set, so a stale top-level
-`mode` cannot override the TUI's choice.
+The mode is persisted at `config.networkMode`, and it is process-wide, so do
+not run conflicting modes in the same process. Quick switches are `/online`
+(`public`), `/private`, and `/offline`; `/ollama public|online`,
+`/ollama private`, and `/ollama isolated|offline` apply the same setting, and
+the `/ollama` screen cycles it in place. A legacy
+`config.provider_configs.ollama.options.mode` (or top-level
+`providers.ollama.options.mode`) is still honored when `config.networkMode` is
+absent, with old values mapped `online` → `public` and `isolated` → `offline`;
+a write clears the legacy keys.
 
 All canonical request options live under `config.provider_configs.ollama.options`:
 `num_ctx`, `num_predict`, `keep_alive`, `temperature`, `top_p`, `top_k`, `seed`,
@@ -242,6 +257,15 @@ See [Permission Modes](#permission-modes) for a full description of each value.
 | `output_style` | string \| null | null | Named output style (persona). Built-in values: `"default"`, `"concise"`, `"explanatory"`, `"learning"`, `"caveman"`, `"cathead"`. Custom styles can be added as Markdown or JSON files under `~/.clawde/output-styles/`; a JSON style may additionally declare decision knobs (`effort`, `plan`, `askOnAmbiguity`, `checkinCadence`). See [Output styles (personas)](advanced.md#output-styles-personas). |
 | `output_format` | string | `"text"` | Output format for headless (`--print`) mode. One of `"text"`, `"json"`, `"stream-json"`. |
 | `verbose` | boolean | false | Enable debug-level log output. |
+
+### Web search
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `preferredSearchBackend` | string | `"auto"` | Last-resort backend preference: `auto`, `searxng`, `firecrawl`, or `duckduckgo`. `PREFERRED_SEARCH_BACKEND` overrides it per process/session. `auto` tries SearXNG, Firecrawl, then DuckDuckGo and can fall back to non-Tor backends; set `searxng` for strict SearXNG-only search. |
+| `searxngUrls` | array of strings | `[]` | SearXNG base URLs tried in order. Each must be `http://` or `https://` without embedded credentials. A single `searxngUrl` string is accepted as an alias; `SEARXNG_URL` comma-separated env override wins. A non-empty project list overrides the global list; an empty project list inherits the global list. |
+
+Selecting `preferredSearchBackend` in `/settings` updates the warning immediately without mutating the process environment. `/sources` reports the last backend, the configured preference, and resolved SearXNG endpoints (never credentials).
 
 ### Context compaction
 
@@ -384,12 +408,20 @@ Each `McpServerConfig` object:
   "command": "/path/to/server",
   "args": ["--flag"],
   "env": { "MY_VAR": "value" },
-  "type": "stdio"
+  "type": "stdio",
+  "tools": ["web_url_read"],
+  "read_only_tools": ["web_url_read"]
 }
 ```
 
 `type` can be `"stdio"` (default) or `"http"` (for HTTP-SSE servers, in which
-case `command` is the base URL).
+case `url` is the endpoint). `tools` is an optional allowlist of exact remote
+tool names; empty means all, and it applies to user- and project-origin servers.
+`read_only_tools` is an optional list of exact remote names granted read-only
+permission without an approval prompt; it is honored only for user-origin
+servers (a project config ignores it). Tool annotations from the server are
+preserved for diagnostics but never grant permission. See [MCP](mcp.md) for
+permission, Plan-mode, and headless behavior.
 
 ### Environment variables injected into tools
 

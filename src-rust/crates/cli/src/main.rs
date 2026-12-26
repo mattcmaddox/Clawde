@@ -1557,8 +1557,8 @@ async fn main() -> anyhow::Result<()> {
     // Sync the mode before constructing providers or tools. In isolated mode
     // this removes network-capable tools immediately and also makes the global
     // dispatcher backstop effective for headless CLI runs.
-    clawde_core::set_ollama_network_blocked(
-        config.resolve_ollama_mode() == clawde_core::OllamaMode::Isolated,
+    clawde_core::set_network_blocked(
+        config.resolve_network_mode() == clawde_core::NetworkMode::Offline,
     );
 
     // --list-models fast path: print all models and exit
@@ -1790,12 +1790,15 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    let mcp_manager_arc = if config.resolve_ollama_mode() == clawde_core::OllamaMode::Isolated {
-        // Isolated mode must not launch HTTP or stdio MCP servers at startup;
-        // they are arbitrary network/process capabilities, not merely tools.
+    let mcp_startup_servers: Vec<clawde_core::config::McpServerConfig> =
+        mcp_servers_allowed_in_network_mode(&mcp_decision.allowed, config.resolve_network_mode());
+    let mcp_manager_arc = if mcp_startup_servers.is_empty() {
+        // Offline mode never launches MCP servers. Private mode launches only
+        // servers explicitly opted in with `allowInPrivate: true` — they are
+        // arbitrary network/process capabilities, not merely tools.
         None
     } else {
-        connect_mcp_manager_arc(&mcp_decision.allowed).await
+        connect_mcp_manager_arc(&mcp_startup_servers).await
     };
 
     let pending_permissions = Arc::new(ParkingMutex::new(
@@ -2121,6 +2124,24 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
+/// Filter MCP server definitions to the ones the session network mode allows
+/// to start: public starts all, private starts only servers that opted in with
+/// `allowInPrivate: true`, and offline starts none.
+fn mcp_servers_allowed_in_network_mode(
+    servers: &[clawde_core::config::McpServerConfig],
+    mode: clawde_core::NetworkMode,
+) -> Vec<clawde_core::config::McpServerConfig> {
+    match mode {
+        clawde_core::NetworkMode::Public => servers.to_vec(),
+        clawde_core::NetworkMode::Private => servers
+            .iter()
+            .filter(|server| server.allow_in_private)
+            .cloned()
+            .collect(),
+        clawde_core::NetworkMode::Offline => Vec::new(),
+    }
+}
+
 async fn connect_mcp_manager_arc(
     servers: &[clawde_core::config::McpServerConfig],
 ) -> Option<Arc<clawde_mcp::McpManager>> {
@@ -2140,6 +2161,7 @@ fn build_tools_with_mcp_vec(
     non_interactive: bool,
 ) -> Vec<Box<dyn clawde_tools::Tool>> {
     let network_blocked = clawde_core::network_isolation_enabled(config);
+    let non_public = config.resolve_network_mode() != clawde_core::NetworkMode::Public;
     // `StructuredOutput` (SyntheticOutputTool) is a capture mechanism for
     // coordinator / SDK / headless sessions only. Exposing it in interactive
     // sessions makes small local models "answer" via a tool call (its
@@ -2153,9 +2175,12 @@ fn build_tools_with_mcp_vec(
         .into_iter()
         .filter(|tool| {
             (tool.name() != "StructuredOutput" || expose_synthetic_output)
-                && (!network_blocked
-                    || !tool.network_capable()
-                    || tool.available_in_ollama_isolated_mode())
+                && !clawde_core::network_mode_blocks_tool(
+                    config,
+                    tool.name(),
+                    tool.network_capable(),
+                    tool.available_in_ollama_isolated_mode(),
+                )
                 && (config.allowed_tools.is_empty()
                     || config
                         .allowed_tools
@@ -2176,28 +2201,31 @@ fn build_tools_with_mcp_vec(
         .disallowed_tools
         .iter()
         .any(|name| name.eq_ignore_ascii_case(clawde_core::constants::TOOL_NAME_AGENT));
-    if agent_allowed && !agent_denied && !network_blocked {
+    if agent_allowed && !agent_denied && !non_public {
         v.push(Box::new(clawde_query::AgentTool::default()));
     }
 
     if let Some(ref manager_arc) = mcp_manager {
-        if !network_blocked {
-            v.extend(
-                clawde_tools::mcp_tool_wrappers(manager_arc.clone())
-                    .into_iter()
-                    .filter(|tool| {
-                        (config.allowed_tools.is_empty()
-                            || config
-                                .allowed_tools
-                                .iter()
-                                .any(|name| name.eq_ignore_ascii_case(tool.name())))
-                            && !config
-                                .disallowed_tools
-                                .iter()
-                                .any(|name| name.eq_ignore_ascii_case(tool.name()))
-                    }),
-            );
-        }
+        v.extend(
+            clawde_tools::mcp_tool_wrappers(manager_arc.clone())
+                .into_iter()
+                .filter(|tool| {
+                    !clawde_core::network_mode_blocks_tool(
+                        config,
+                        tool.name(),
+                        tool.network_capable(),
+                        tool.available_in_ollama_isolated_mode(),
+                    ) && (config.allowed_tools.is_empty()
+                        || config
+                            .allowed_tools
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(tool.name())))
+                        && !config
+                            .disallowed_tools
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(tool.name()))
+                }),
+        );
         debug!(
             total_tools = v.len(),
             network_blocked, "MCP tools registered"
@@ -2264,6 +2292,33 @@ mod synthetic_output_exposure_tests {
             names.iter().any(|n| n == "StructuredOutput"),
             "coordinator sessions keep the structured-output capture tool"
         );
+    }
+
+    fn mcp_server(name: &str, allow_in_private: bool) -> clawde_core::config::McpServerConfig {
+        clawde_core::config::McpServerConfig {
+            name: name.to_string(),
+            command: None,
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            url: Some(format!("http://127.0.0.1:3008/{name}")),
+            server_type: "http".to_string(),
+            origin: clawde_core::config::McpServerOrigin::User,
+            tools: vec![],
+            read_only_tools: vec![],
+            allow_in_private,
+        }
+    }
+
+    #[test]
+    fn mcp_startup_follows_network_mode_and_allow_in_private() {
+        use clawde_core::NetworkMode;
+        let servers = vec![mcp_server("searxng", true), mcp_server("other", false)];
+        let public = mcp_servers_allowed_in_network_mode(&servers, NetworkMode::Public);
+        assert_eq!(public.len(), 2);
+        let private = mcp_servers_allowed_in_network_mode(&servers, NetworkMode::Private);
+        assert_eq!(private.len(), 1);
+        assert_eq!(private[0].name, "searxng");
+        assert!(mcp_servers_allowed_in_network_mode(&servers, NetworkMode::Offline).is_empty());
     }
 }
 
@@ -2870,7 +2925,15 @@ fn filter_tools_for_agent(
     non_interactive: bool,
 ) -> Arc<Vec<Box<dyn clawde_tools::Tool>>> {
     use clawde_tools::PermissionLevel as PL;
-    let network_blocked = clawde_core::network_isolation_enabled(config);
+    let network_blocked = config.resolve_network_mode() != clawde_core::NetworkMode::Public;
+    let mode_blocks = |t: &dyn clawde_tools::Tool| {
+        clawde_core::network_mode_blocks_tool(
+            config,
+            t.name(),
+            t.network_capable(),
+            t.available_in_ollama_isolated_mode(),
+        )
+    };
     let allowlist_allows = |tool: &dyn clawde_tools::Tool| {
         allowed_tools.is_empty()
             || allowed_tools
@@ -2884,11 +2947,7 @@ fn filter_tools_for_agent(
             // are preserved when the active mode changes.
             let allowed_names: Vec<String> = tools
                 .iter()
-                .filter(|t| {
-                    !network_blocked
-                        || !t.network_capable()
-                        || t.available_in_ollama_isolated_mode()
-                })
+                .filter(|t| !mode_blocks(&***t))
                 .filter(|t| {
                     (matches!(t.permission_level(), PL::ReadOnly | PL::None)
                         || t.name() == "AskUserQuestion")
@@ -2911,11 +2970,7 @@ fn filter_tools_for_agent(
             let filtered: Vec<Box<dyn clawde_tools::Tool>> = rebuilt
                 .into_iter()
                 .filter(|t| SEARCH_TOOLS.contains(&t.name()))
-                .filter(|t| {
-                    !network_blocked
-                        || !t.network_capable()
-                        || t.available_in_ollama_isolated_mode()
-                })
+                .filter(|t| !mode_blocks(&**t))
                 .filter(|t| allowlist_allows(&**t))
                 .collect();
             Arc::new(filtered)
@@ -2929,12 +2984,7 @@ fn filter_tools_for_agent(
                 Arc::new(
                     rebuilt
                         .into_iter()
-                        .filter(|t| {
-                            (!network_blocked
-                                || !t.network_capable()
-                                || t.available_in_ollama_isolated_mode())
-                                && allowlist_allows(&**t)
-                        })
+                        .filter(|t| !mode_blocks(&**t) && allowlist_allows(&**t))
                         .collect(),
                 )
             } else if network_blocked {
@@ -4743,10 +4793,10 @@ async fn run_interactive(
     }
 
     // Ollama mode is a config-level setting, not registry-dependent.
-    app.ollama_mode = config.resolve_ollama_mode();
+    app.network_mode = config.resolve_network_mode();
     // Sync the global network-block flag so PermissionManager can deny
     // Network-level tools immediately on startup.
-    clawde_core::set_ollama_network_blocked(app.ollama_mode == clawde_core::OllamaMode::Isolated);
+    clawde_core::set_network_blocked(app.network_mode == clawde_core::NetworkMode::Offline);
 
     // `/edit-skill` is TUI-only, so its argument completion is served from the
     // same skill discovery the editor uses. Discovery is cached briefly because
@@ -7282,7 +7332,7 @@ async fn run_interactive(
                         continue;
                     }
 
-                    let previous_ollama_mode = app.ollama_mode;
+                    let previous_network_mode = app.network_mode;
                     let previous_permission_mode = app.config.permission_mode.clone();
                     let previous_allowed_tools = app.config.allowed_tools.clone();
                     let previous_disallowed_tools = app.config.disallowed_tools.clone();
@@ -7322,7 +7372,7 @@ async fn run_interactive(
                     cmd_ctx.effort = current_effort;
                     let tool_access_changed = previous_allowed_tools != app.config.allowed_tools
                         || previous_disallowed_tools != app.config.disallowed_tools;
-                    if app.ollama_mode != previous_ollama_mode || tool_access_changed {
+                    if app.network_mode != previous_network_mode || tool_access_changed {
                         // `/ollama` and the settings screen can both change
                         // the active tool boundary. Rebuild both the full
                         // registry and the current agent-filtered slice so
@@ -9181,7 +9231,11 @@ async fn run_interactive(
                 &app.mcp_session_trusted,
                 &store,
             );
-            let new_mcp_manager = connect_mcp_manager_arc(&decision.allowed).await;
+            let startup_servers = mcp_servers_allowed_in_network_mode(
+                &decision.allowed,
+                cmd_ctx.config.resolve_network_mode(),
+            );
+            let new_mcp_manager = connect_mcp_manager_arc(&startup_servers).await;
             tool_ctx.mcp_manager = new_mcp_manager.clone();
             app.mcp_manager = new_mcp_manager.clone();
             all_tools_arc = build_tools_with_mcp(

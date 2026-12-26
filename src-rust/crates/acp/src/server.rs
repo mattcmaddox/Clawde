@@ -331,6 +331,9 @@ fn validate_session_mcp_servers(
                     url: None,
                     server_type: "stdio".to_string(),
                     origin: Default::default(),
+                    tools: vec![],
+                    read_only_tools: vec![],
+                    allow_in_private: false,
                 });
             }
             acp::McpServer::Http(http) => {
@@ -343,6 +346,9 @@ fn validate_session_mcp_servers(
                     url: Some(http.url.clone()),
                     server_type: "http".to_string(),
                     origin: Default::default(),
+                    tools: vec![],
+                    read_only_tools: vec![],
+                    allow_in_private: false,
                 });
             }
             acp::McpServer::Sse(sse) => {
@@ -355,6 +361,9 @@ fn validate_session_mcp_servers(
                     url: Some(sse.url.clone()),
                     server_type: "sse".to_string(),
                     origin: Default::default(),
+                    tools: vec![],
+                    read_only_tools: vec![],
+                    allow_in_private: false,
                 });
             }
             _ => {

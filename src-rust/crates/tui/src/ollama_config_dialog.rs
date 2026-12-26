@@ -124,9 +124,10 @@ pub struct OllamaConfigDialogState {
     pub last_rect: Cell<Rect>,
     pub host_url_input: String,
     pub model_input: String,
-    /// Connectivity mode for the session: Online (network tools allowed) or
-    /// Isolated (network tools blocked). Applied immediately on change.
-    pub mode_isolated: bool,
+    /// Session network mode: Public (network tools allowed), Private
+    /// (SearXNG-only WebSearch), or Offline (network tools blocked).
+    /// Applied immediately on change.
+    pub network_mode: clawde_core::NetworkMode,
     /// Canonical Ollama request options, display-label keyed (see
     /// `clawde_api::providers::ollama_options`). Missing key = unset
     /// ("Ollama/model default").
@@ -198,7 +199,7 @@ impl OllamaConfigDialogState {
             last_rect: Cell::new(Rect::default()),
             host_url_input: String::new(),
             model_input: String::new(),
-            mode_isolated: false,
+            network_mode: clawde_core::NetworkMode::default(),
             option_labels: std::collections::HashMap::new(),
             option_key_idx: 0,
             option_scroll_offset: 0,
@@ -346,11 +347,11 @@ impl OllamaConfigDialogState {
     /// as unset — which would delete it on the next save.
     pub fn set_mode_and_options(
         &mut self,
-        mode_isolated: bool,
+        network_mode: clawde_core::NetworkMode,
         options: &serde_json::Map<String, serde_json::Value>,
     ) {
         use clawde_api::providers::ollama_options as oo;
-        self.mode_isolated = mode_isolated;
+        self.network_mode = network_mode;
         self.option_labels.clear();
         for spec in oo::OLLAMA_OPTION_SPECS {
             if let Some(value) = options
@@ -527,10 +528,14 @@ impl OllamaConfigDialogState {
         }
     }
 
-    /// Toggle the connectivity mode row (Online ↔ Isolated). The caller
-    /// applies it immediately via the shared mode helper.
+    /// Cycle the network mode row (Public → Private → Offline → Public). The
+    /// caller applies it immediately via the shared mode helper.
     pub fn toggle_mode(&mut self) {
-        self.mode_isolated = !self.mode_isolated;
+        self.network_mode = match self.network_mode {
+            clawde_core::NetworkMode::Public => clawde_core::NetworkMode::Private,
+            clawde_core::NetworkMode::Private => clawde_core::NetworkMode::Offline,
+            clawde_core::NetworkMode::Offline => clawde_core::NetworkMode::Public,
+        };
     }
 
     /// The canonical raw option map for every edited row: the display
@@ -1214,12 +1219,15 @@ fn render_default_view(
         Span::styled(model_display, model_style),
     ]));
 
-    // Mode row (spec §TUI layout: run mode with tool-access explanation)
+    // Mode row (spec §TUI layout: network mode with tool-access explanation)
     let mode_indicator = if is_mode_selected { "▸" } else { " " };
-    let (mode_label, mode_detail) = if state.mode_isolated {
-        ("Isolated", " — network tools blocked")
-    } else {
-        ("Online", " — network tools allowed")
+    let (mode_label, mode_detail) = match state.network_mode {
+        clawde_core::NetworkMode::Public => ("Public", " — network tools allowed"),
+        clawde_core::NetworkMode::Private => (
+            "Private",
+            " — WebSearch via SearXNG only; direct tools blocked",
+        ),
+        clawde_core::NetworkMode::Offline => ("Offline", " — network tools blocked"),
     };
     lines.push(Line::from(vec![
         Span::styled(
@@ -2937,8 +2945,11 @@ mod tests {
             "temperature": 0.2,
             "keep_alive": 600i64,
         });
-        state.set_mode_and_options(true, options.as_object().unwrap());
-        assert!(state.mode_isolated);
+        state.set_mode_and_options(
+            clawde_core::NetworkMode::Offline,
+            options.as_object().unwrap(),
+        );
+        assert_eq!(state.network_mode, clawde_core::NetworkMode::Offline);
         assert_eq!(state.option_label("num_ctx"), "16K");
         assert_eq!(state.option_label("temperature"), "0.2 (precise)");
         assert_eq!(state.option_label("keep_alive"), "10 min");
@@ -2960,7 +2971,10 @@ mod tests {
             "temperature": 0.15,
             "top_p": 0.93,
         });
-        state.set_mode_and_options(false, options.as_object().unwrap());
+        state.set_mode_and_options(
+            clawde_core::NetworkMode::Public,
+            options.as_object().unwrap(),
+        );
         assert_eq!(state.option_label("num_ctx"), "49152 (custom)");
         assert_eq!(state.option_label("num_predict"), "3000 (custom)");
         assert_eq!(state.option_label("keep_alive"), "90 (custom)");
@@ -2981,7 +2995,10 @@ mod tests {
             "keep_alive": "5m",
             "temperature": "0.15",
         });
-        state.set_mode_and_options(false, options.as_object().unwrap());
+        state.set_mode_and_options(
+            clawde_core::NetworkMode::Public,
+            options.as_object().unwrap(),
+        );
         assert_eq!(state.option_label("num_ctx"), "64K");
         assert_eq!(state.option_label("keep_alive"), "5 min");
         assert_eq!(state.option_label("temperature"), "0.15 (custom)");

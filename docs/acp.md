@@ -31,7 +31,7 @@ CLAWDE_HOME=~/.clawde/ollama-acp
 provider: ollama
 model: deepseek-coder:latest
 api_base: http://127.0.0.1:11434/v1
-mode: isolated + allow_local_host: true
+networkMode: offline + allow_local_host: true
 ACP: 127.0.0.1:9876
 ```
 

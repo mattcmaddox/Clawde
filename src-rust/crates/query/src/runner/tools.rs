@@ -591,19 +591,19 @@ pub(crate) async fn execute_tool_for_task(
                 return blocked;
             }
 
-            // Isolated Ollama mode is a hard boundary for outbound tools. Keep
-            // this before the permission handler so bypass/allow rules cannot
-            // turn an offline session back into an online one.
-            if clawde_core::network_isolation_enabled(&ctx.config)
-                && unavailable_in_isolated_mode(tool)
-            {
-                warn!(tool = tool.name(), "Tool blocked by isolated Ollama mode");
+            // Offline and private network modes are a hard boundary for
+            // outbound tools. Keep this before the permission handler so
+            // bypass/allow rules cannot turn a restricted session back online.
+            if unavailable_in_network_mode(&ctx.config, tool) {
+                let mode = ctx.config.resolve_network_mode();
+                warn!(
+                    tool = tool.name(),
+                    mode = mode.as_str(),
+                    "Tool blocked by network mode"
+                );
                 return ToolResult::error_with_code(
                     ToolErrorCode::NetworkIsolationBlocked,
-                    format!(
-                        "Tool '{}' is unavailable in Ollama offline mode: network-capable tools are disabled.",
-                        tool.name()
-                    ),
+                    network_tool_blocked_message(tool.name(), mode),
                 );
             }
 
@@ -644,14 +644,13 @@ pub(crate) async fn execute_tool_for_task(
             warn!(tool = requested_name, "Unknown or inactive tool requested");
             let hint = tool_name_hint(requested_name, tools);
             let registered_tool = clawde_tools::find_tool(requested_name);
-            if clawde_core::network_isolation_enabled(&ctx.config)
-                && registered_tool
-                    .as_deref()
-                    .is_some_and(unavailable_in_isolated_mode)
+            if registered_tool
+                .as_deref()
+                .is_some_and(|tool| unavailable_in_network_mode(&ctx.config, tool))
             {
                 return ToolResult::error_with_code(
                     ToolErrorCode::NetworkIsolationBlocked,
-                    isolated_network_tool_message(requested_name),
+                    network_tool_blocked_message(requested_name, ctx.config.resolve_network_mode()),
                 );
             }
             let registered_elsewhere = registered_tool.is_some()
@@ -704,16 +703,27 @@ fn find_tool_for_name<'a>(name: &str, tools: &'a [Box<dyn Tool>]) -> Option<&'a 
     }
 }
 
-fn unavailable_in_isolated_mode(tool: &dyn Tool) -> bool {
-    tool.network_capable() && !tool.available_in_ollama_isolated_mode()
+fn unavailable_in_network_mode(config: &clawde_core::config::Config, tool: &dyn Tool) -> bool {
+    clawde_core::network_mode_blocks_tool(
+        config,
+        tool.name(),
+        tool.network_capable(),
+        tool.available_in_ollama_isolated_mode(),
+    )
 }
 
-/// Build a short recovery hint for an unknown provider-supplied tool name.
-fn isolated_network_tool_message(tool_name: &str) -> String {
-    format!(
-        "Tool '{}' is unavailable in Ollama offline mode because it is network-capable. Arbitrary shell and network tools remain blocked; use RunTests for validated local tests inside the network-isolated sandbox.",
-        tool_name
-    )
+/// Build a short recovery hint for a tool blocked by the session network mode.
+fn network_tool_blocked_message(tool_name: &str, mode: clawde_core::NetworkMode) -> String {
+    match mode {
+        clawde_core::NetworkMode::Private => format!(
+            "Tool '{}' is unavailable in network private mode because it is network-capable. Only WebSearch through strict SearXNG and MCP servers opted in with allowInPrivate are allowed; use /online for public access.",
+            tool_name
+        ),
+        _ => format!(
+            "Tool '{}' is unavailable in network offline mode because it is network-capable. Arbitrary shell and network tools remain blocked; use RunTests for validated local tests inside the network-isolated sandbox.",
+            tool_name
+        ),
+    }
 }
 
 fn active_tool_list(tools: &[Box<dyn Tool>]) -> String {
@@ -1406,21 +1416,92 @@ mod tests {
     }
 
     #[test]
-    fn isolated_mode_blocks_arbitrary_shell_but_keeps_run_tests() {
+    fn offline_mode_blocks_arbitrary_shell_but_keeps_run_tests() {
+        let offline = clawde_core::config::Config {
+            network_mode: Some(clawde_core::NetworkMode::Offline),
+            ..Default::default()
+        };
+        let private = clawde_core::config::Config {
+            network_mode: Some(clawde_core::NetworkMode::Private),
+            ..Default::default()
+        };
         let bash = clawde_tools::find_tool("Bash").expect("Bash is registered");
         let run_tests = clawde_tools::find_tool("RunTests").expect("RunTests is registered");
         let run_lints = clawde_tools::find_tool("RunLints").expect("RunLints is registered");
-        assert!(unavailable_in_isolated_mode(bash.as_ref()));
-        assert!(!unavailable_in_isolated_mode(run_tests.as_ref()));
-        assert!(!unavailable_in_isolated_mode(run_lints.as_ref()));
+        let web_search = clawde_tools::find_tool("WebSearch").expect("WebSearch is registered");
+        let web_fetch = clawde_tools::find_tool("WebFetch").expect("WebFetch is registered");
+        assert!(unavailable_in_network_mode(&offline, bash.as_ref()));
+        assert!(!unavailable_in_network_mode(&offline, run_tests.as_ref()));
+        assert!(!unavailable_in_network_mode(&offline, run_lints.as_ref()));
+        // Private keeps only WebSearch; WebFetch connects directly and is blocked.
+        assert!(!unavailable_in_network_mode(&private, web_search.as_ref()));
+        assert!(unavailable_in_network_mode(&private, web_fetch.as_ref()));
+        assert!(unavailable_in_network_mode(&private, bash.as_ref()));
     }
 
     #[test]
-    fn isolated_network_tool_message_explains_the_safe_alternative() {
-        let message = isolated_network_tool_message("Bash");
-        assert!(message.contains("Ollama offline mode"));
-        assert!(message.contains("network-capable"));
-        assert!(message.contains("RunTests"));
+    fn network_tool_blocked_message_explains_the_mode() {
+        let offline = network_tool_blocked_message("Bash", clawde_core::NetworkMode::Offline);
+        assert!(offline.contains("network offline mode"));
+        assert!(offline.contains("network-capable"));
+        assert!(offline.contains("RunTests"));
+        let private = network_tool_blocked_message("WebFetch", clawde_core::NetworkMode::Private);
+        assert!(private.contains("network private mode"));
+        assert!(private.contains("WebSearch"));
+        assert!(private.contains("allowInPrivate"));
+    }
+
+    #[test]
+    fn private_mode_admits_only_mcp_servers_opted_in_with_allow_in_private() {
+        struct StubMcpTool;
+        #[async_trait::async_trait]
+        impl Tool for StubMcpTool {
+            fn name(&self) -> &str {
+                "searxng_web_url_read"
+            }
+            fn description(&self) -> &str {
+                "stub MCP tool"
+            }
+            fn permission_level(&self) -> clawde_tools::PermissionLevel {
+                clawde_tools::PermissionLevel::ReadOnly
+            }
+            fn network_capable(&self) -> bool {
+                true
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                _input: serde_json::Value,
+                _ctx: &clawde_tools::ToolContext,
+            ) -> clawde_tools::ToolResult {
+                clawde_tools::ToolResult::success("ok")
+            }
+        }
+        let mut config = clawde_core::config::Config {
+            network_mode: Some(clawde_core::NetworkMode::Private),
+            ..Default::default()
+        };
+        let tool = StubMcpTool;
+        assert!(unavailable_in_network_mode(&config, &tool));
+        config
+            .mcp_servers
+            .push(clawde_core::config::McpServerConfig {
+                name: "searxng".to_string(),
+                command: None,
+                args: vec![],
+                env: std::collections::HashMap::new(),
+                url: Some("http://192.168.1.55:3008/mcp".to_string()),
+                server_type: "http".to_string(),
+                origin: clawde_core::config::McpServerOrigin::User,
+                tools: vec![],
+                read_only_tools: vec![],
+                allow_in_private: true,
+            });
+        assert!(!unavailable_in_network_mode(&config, &tool));
+        config.network_mode = Some(clawde_core::NetworkMode::Offline);
+        assert!(unavailable_in_network_mode(&config, &tool));
     }
 
     #[tokio::test]
@@ -1442,7 +1523,7 @@ mod tests {
             result.error_code,
             Some(ToolErrorCode::NetworkIsolationBlocked)
         );
-        assert!(result.content.contains("Ollama offline mode"));
+        assert!(result.content.contains("network offline mode"));
     }
 
     #[tokio::test]
@@ -1821,7 +1902,7 @@ mod tests {
             result.error_code,
             Some(ToolErrorCode::NetworkIsolationBlocked)
         );
-        assert!(result.content.contains("Ollama offline mode"));
+        assert!(result.content.contains("network offline mode"));
     }
 
     #[tokio::test]

@@ -1,17 +1,19 @@
 // WebSearch tool that queries SearXNG, the Firecrawl Search API, or DuckDuckGo
 // depending on which backend is configured.
 //
-// Key sources (checked in order):
-//   SEARXNG_URL         → SearXNG URLs (comma-separated for rotation)
-//   FIRECRAWL_API_KEY   → Firecrawl keys (comma-separated for rotation)
-//   AuthStore firecrawl → Firecrawl keys from /keys command
-//   (none)              → DuckDuckGo (fallback, Instant Answers only)
+// Configuration sources (precedence in resolve_search_config):
+//   PREFERRED_SEARCH_BACKEND env → preferredSearchBackend setting (auto default)
+//   SEARXNG_URL env              → searxngUrls setting (comma-separated / array)
+//   FIRECRAWL_API_KEY            → Firecrawl keys (comma-separated for rotation)
+//   AuthStore firecrawl          → Firecrawl keys from /keys command
+//   (none)                       → DuckDuckGo (fallback, Instant Answers only)
 //
 // Cooldown tracking is used for Firecrawl keys: after a key is exhausted
 // (408/429/401/403/5xx), it is skipped for a cooldown period before being retried.
 
 use crate::{PermissionLevel, Tool, ToolContext, ToolResult};
 use async_trait::async_trait;
+use clawde_core::config::Settings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -19,6 +21,135 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tracing::debug;
+
+mod searxng;
+use searxng::{
+    format_searxng_failures, format_searxng_results, search_searxng, SearxngOutcome, SearxngQuery,
+};
+
+// ---------------------------------------------------------------------------
+// Search modes
+// ---------------------------------------------------------------------------
+
+/// Deterministic search method for one WebSearch call. The `mode` argument
+/// selects it explicitly; `auto` (the default) derives it from the query text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchMode {
+    General,
+    News,
+    Docs,
+    Images,
+    Lookup,
+}
+
+impl SearchMode {
+    fn label(self) -> &'static str {
+        match self {
+            SearchMode::General => "general",
+            SearchMode::News => "news",
+            SearchMode::Docs => "docs",
+            SearchMode::Images => "images",
+            SearchMode::Lookup => "lookup",
+        }
+    }
+
+    /// Parse an explicit mode. `None` means `auto` (derive from the query).
+    fn explicit(value: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "auto" => Ok(None),
+            "general" | "web" => Ok(Some(SearchMode::General)),
+            "news" => Ok(Some(SearchMode::News)),
+            "docs" | "documentation" => Ok(Some(SearchMode::Docs)),
+            "images" | "image" => Ok(Some(SearchMode::Images)),
+            "lookup" | "facts" => Ok(Some(SearchMode::Lookup)),
+            other => Err(format!(
+                "Invalid mode '{}'. Valid values: auto, general, news, docs, images, lookup.",
+                other
+            )),
+        }
+    }
+}
+
+fn query_words(lower: &str) -> Vec<&str> {
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Pick a mode from the query text with a small, deterministic cue list.
+/// Explicit `mode` arguments always override this.
+fn detect_search_mode(query: &str) -> SearchMode {
+    let lower = query.to_ascii_lowercase();
+    if lower.contains("site:") {
+        return SearchMode::General;
+    }
+    let words = query_words(&lower);
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "docs"
+                | "documentation"
+                | "api"
+                | "reference"
+                | "manual"
+                | "tutorial"
+                | "error"
+                | "install"
+                | "syntax"
+                | "crate"
+        )
+    }) || lower.contains("how to")
+    {
+        return SearchMode::Docs;
+    }
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "latest"
+                | "news"
+                | "today"
+                | "yesterday"
+                | "breaking"
+                | "recent"
+                | "current"
+                | "live"
+                | "release"
+                | "releases"
+        )
+    }) {
+        return SearchMode::News;
+    }
+    if [
+        "who is ",
+        "what is ",
+        "when was ",
+        "when did ",
+        "where is ",
+        "define ",
+        "meaning of ",
+        "exchange rate",
+        "how many ",
+        "how much ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return SearchMode::Lookup;
+    }
+    SearchMode::General
+}
+
+fn searxng_result_content(formatted: &str, mode: SearchMode) -> String {
+    if mode == SearchMode::General {
+        format!("[via SearXNG]\n{formatted}")
+    } else {
+        format!("[via SearXNG] (mode: {})\n{formatted}", mode.label())
+    }
+}
 
 pub struct WebSearchTool;
 
@@ -211,19 +342,85 @@ fn record_backend(name: &str) {
     }
 }
 
-/// Check if a specific search backend is properly configured (has the required env vars).
-/// Returns Ok(()) if configured, or an error message explaining what's missing.
-pub fn check_backend_configured(backend: &str) -> Result<(), String> {
+/// Resolved search configuration for one tool call.
+///
+/// Pure: env values are passed in explicitly so callers and tests never need
+/// to mutate the process environment. An empty or `auto` backend means auto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSearchConfig {
+    pub preferred_backend: Option<String>,
+    pub searxng_urls: Vec<String>,
+}
+
+/// Validate and normalize one SearXNG base URL: require http(s), reject
+/// credentials/query/fragment, and strip trailing slashes.
+fn normalize_searxng_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let normalized = trimmed.trim_end_matches('/').to_string();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn resolve_searxng_urls(env_value: Option<&str>, persisted: &[String]) -> Vec<String> {
+    let from_env = env_value.map(parse_comma_separated).unwrap_or_default();
+    let source = if from_env.is_empty() {
+        persisted.to_vec()
+    } else {
+        from_env
+    };
+    source
+        .iter()
+        .filter_map(|url| normalize_searxng_base_url(url))
+        .collect()
+}
+
+/// Resolve backend preference and SearXNG endpoints from env overrides and
+/// effective settings. Env wins; persisted settings fill the gaps.
+pub fn resolve_search_config(
+    env_backend: Option<&str>,
+    env_searxng_url: Option<&str>,
+    settings: &Settings,
+) -> ResolvedSearchConfig {
+    ResolvedSearchConfig {
+        preferred_backend: preferred_backend_from_values(
+            env_backend,
+            &settings.preferred_search_backend,
+        ),
+        searxng_urls: resolve_searxng_urls(env_searxng_url, &settings.searxng_urls),
+    }
+}
+
+/// Settings-aware backend configuration check. Reads env overrides for
+/// endpoints but never mutates the process environment.
+pub fn check_backend_configured_with_settings(
+    backend: &str,
+    settings: &Settings,
+) -> Result<(), String> {
     match backend {
         "searxng" => {
-            if std::env::var("SEARXNG_URL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .is_some()
-            {
-                Ok(())
+            let env_url = std::env::var("SEARXNG_URL").ok();
+            let urls = resolve_searxng_urls(env_url.as_deref(), &settings.searxng_urls);
+            if urls.is_empty() {
+                Err(
+                    "No SearXNG endpoint configured (set searxngUrls in settings or SEARXNG_URL)"
+                        .to_string(),
+                )
             } else {
-                Err("SEARXNG_URL env var not set".to_string())
+                Ok(())
             }
         }
         "firecrawl" => {
@@ -242,6 +439,13 @@ pub fn check_backend_configured(backend: &str) -> Result<(), String> {
         }
         other => Err(format!("Unknown search backend '{}'", other)),
     }
+}
+
+/// Check if a specific search backend is properly configured. Uses the global
+/// settings snapshot; the settings screen calls the settings-aware variant.
+pub fn check_backend_configured(backend: &str) -> Result<(), String> {
+    let settings = Settings::load_sync().unwrap_or_default();
+    check_backend_configured_with_settings(backend, &settings)
 }
 
 /// Public API: return the last search backend name.
@@ -384,6 +588,81 @@ struct WebSearchInput {
         deserialize_with = "crate::lenient_num::usize_or_5"
     )]
     num_results: usize,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    categories: Option<String>,
+    #[serde(default)]
+    engines: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient_num::opt_usize")]
+    pageno: Option<usize>,
+    #[serde(default)]
+    time_range: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient_num::opt_usize")]
+    safesearch: Option<usize>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+fn trimmed_optional(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
+impl WebSearchInput {
+    fn to_searxng_query(&self) -> Result<SearxngQuery, String> {
+        let query = self.query.trim();
+        if query.is_empty() {
+            return Err("query must not be empty".to_string());
+        }
+        let time_range = match trimmed_optional(self.time_range.as_deref()) {
+            Some(value) => {
+                let lower = value.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "day" | "week" | "month" | "year") {
+                    return Err(format!(
+                        "Invalid time_range '{}'. Valid values: day, week, month, year.",
+                        value
+                    ));
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+        let explicit_mode = SearchMode::explicit(self.mode.as_deref())?;
+        let mode = explicit_mode.unwrap_or_else(|| detect_search_mode(query));
+        let mut categories = trimmed_optional(self.categories.as_deref());
+        let mut engines = trimmed_optional(self.engines.as_deref());
+        let mut time_range = time_range;
+        match mode {
+            SearchMode::News => {
+                if time_range.is_none() {
+                    time_range = Some("week".to_string());
+                }
+            }
+            SearchMode::Images => {
+                if categories.is_none() {
+                    categories = Some("images".to_string());
+                }
+                if engines.is_none() {
+                    engines = Some("wikicommons.images,tineye".to_string());
+                }
+            }
+            SearchMode::General | SearchMode::Docs | SearchMode::Lookup => {}
+        }
+        Ok(SearxngQuery {
+            query: query.to_string(),
+            num_results: self.num_results.clamp(1, 10),
+            language: trimmed_optional(self.language.as_deref()),
+            categories,
+            engines,
+            pageno: self.pageno.unwrap_or(1).clamp(1, 10),
+            time_range,
+            safesearch: self.safesearch.unwrap_or(0).min(2) as u8,
+            mode,
+        })
+    }
 }
 
 #[async_trait]
@@ -396,7 +675,9 @@ impl Tool for WebSearchTool {
         "Search the web for information. Returns a list of relevant web pages with \
          titles, URLs, and snippets. Use this when you need current information \
          not available in your training data, or when searching for documentation, \
-         examples, or news."
+         examples, or news. Set `mode` to pick a method: auto (default), general, \
+         news (recent, time range), docs (official docs first), images, or lookup \
+         (encyclopedia/answers first)."
     }
 
     fn permission_level(&self) -> PermissionLevel {
@@ -417,7 +698,41 @@ impl Tool for WebSearchTool {
                 },
                 "num_results": {
                     "type": "number",
-                    "description": "Number of results to return (default: 5, max: 10)"
+                    "description": "Number of results to return (default: 5, max: 10; clamped to 1-10)"
+                },
+                "language": {
+                    "type": "string",
+                    "description": "SearXNG language code, e.g. \"en\". Overrides the instance default for this search."
+                },
+                "categories": {
+                    "type": "string",
+                    "description": "SearXNG category filter, e.g. \"general\", \"images\", \"news\"."
+                },
+                "engines": {
+                    "type": "string",
+                    "description": "SearXNG engine filter by configured engine name(s), e.g. \"yahoo,bing\". Empty uses the instance pool."
+                },
+                "pageno": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "description": "SearXNG result page (default 1)."
+                },
+                "time_range": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "year"],
+                    "description": "Restrict results to a recent time range."
+                },
+                "safesearch": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2,
+                    "description": "Safesearch level: 0 off (default), 1 moderate, 2 strict."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "general", "news", "docs", "images", "lookup"],
+                    "description": "Search method. auto (default) chooses from the query: docs for APIs/docs/errors, news for recent events, lookup for questions, general otherwise. news defaults time_range to week; docs ranks official docs first; images uses the image engines; lookup ranks encyclopedia/answers first. Explicit filters (engines, categories, time_range) win."
                 }
             },
             "required": ["query"]
@@ -434,182 +749,237 @@ impl Tool for WebSearchTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
         };
 
-        let num_results = params.num_results.clamp(1, 10);
-        debug!(query = %params.query, num_results, "Web search");
-
-        // An explicit environment override wins over the persisted setting.
-        let configured_backend = clawde_core::config::Settings::load_sync()
-            .ok()
-            .map(|settings| settings.preferred_search_backend)
-            .unwrap_or_default();
-        let preferred = preferred_backend_from_values(
-            std::env::var("PREFERRED_SEARCH_BACKEND").ok().as_deref(),
-            &configured_backend,
-        );
-
-        if let Some(pref) = preferred.as_deref() {
-            match pref {
-                "searxng" => {
-                    let urls = std::env::var("SEARXNG_URL")
-                        .ok()
-                        .map(|value| parse_comma_separated(&value))
-                        .unwrap_or_default();
-                    if urls.is_empty() {
-                        return ToolResult::error(
-                            "Preferred SearXNG backend has no SEARXNG_URL configured.".to_string(),
-                        );
-                    }
-                    return search_searxng(&params.query, num_results, &urls).await;
-                }
-                "firecrawl" => {
-                    let fc_keys = collect_firecrawl_keys();
-                    if fc_keys.is_empty() {
-                        return ToolResult::error(
-                            "Preferred Firecrawl backend has no API keys configured.".to_string(),
-                        );
-                    }
-                    let fc_refs: Vec<&str> = fc_keys.iter().map(String::as_str).collect();
-                    return search_firecrawl(&params.query, num_results, &fc_refs).await;
-                }
-                "duckduckgo" => return search_duckduckgo(&params.query, num_results).await,
-                other => {
-                    return ToolResult::error(format!(
-                        "Unknown preferred search backend '{}'. Valid values: auto, searxng, firecrawl, duckduckgo.",
-                        other
-                    ));
-                }
+        let query = match params.to_searxng_query() {
+            Ok(query) => query,
+            Err(error) => {
+                return ToolResult::error(format!("Invalid search parameters: {}", error));
             }
-        }
+        };
+        debug!(query = %query.query, num_results = query.num_results, "Web search");
 
-        // Auto mode tries each configured backend and continues after a
-        // failure. A configured but unavailable SearXNG/Firecrawl instance
-        // must not disable the later fallbacks.
-        let mut backend_errors = Vec::new();
+        let settings = Settings::load_effective_sync(&ctx.working_dir);
+        let env_backend = std::env::var("PREFERRED_SEARCH_BACKEND").ok();
+        let env_searxng = std::env::var("SEARXNG_URL").ok();
+        let resolved =
+            resolve_search_config(env_backend.as_deref(), env_searxng.as_deref(), &settings);
+        let resolved =
+            apply_network_mode_to_search_config(resolved, ctx.config.resolve_network_mode());
 
-        if let Ok(env_val) = std::env::var("SEARXNG_URL") {
-            let urls = parse_comma_separated(&env_val);
-            if !urls.is_empty() {
-                let result = search_searxng(&params.query, num_results, &urls).await;
-                if !result.is_error {
-                    return result;
-                }
-                backend_errors.push(format!("SearXNG: {}", result.content));
-            }
-        }
-
-        let fc_keys = collect_firecrawl_keys();
-        if !fc_keys.is_empty() {
-            let fc_refs: Vec<&str> = fc_keys.iter().map(String::as_str).collect();
-            let result = search_firecrawl(&params.query, num_results, &fc_refs).await;
-            if !result.is_error {
-                return result;
-            }
-            backend_errors.push(format!("Firecrawl: {}", result.content));
-        }
-
-        let result = search_duckduckgo(&params.query, num_results).await;
-        if result.is_error && !backend_errors.is_empty() {
-            return ToolResult::error(format!(
-                "All configured search backends failed.\n{}\nDuckDuckGo: {}",
-                backend_errors.join("\n"),
-                result.content
-            ));
-        }
-        result
+        let firecrawl_keys = collect_firecrawl_keys();
+        let execution = SearchExecution {
+            firecrawl_keys: &firecrawl_keys,
+            firecrawl_endpoint: FIRECRAWL_SEARCH_URL,
+            firecrawl_persist_state: true,
+            duckduckgo_endpoint: DUCKDUCKGO_API_URL,
+        };
+        execute_search(&query, &resolved, &execution).await
     }
 }
 
-/// Searches multiple SearXNG instances in order, rotating to the next on failure.
-/// Accepts a list of base URLs (comma-separated in SEARXNG_URL).
-async fn search_searxng(query: &str, num_results: usize, urls: &[String]) -> ToolResult {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap_or_default();
+const DUCKDUCKGO_API_URL: &str = "https://api.duckduckgo.com";
+const DDG_EMPTY_PREFIX: &str = "No instant answer found for '";
 
-    let mut last_error: Option<String> = None;
+/// Private network mode forces strict SearXNG. It ignores `auto` and any
+/// preferred/env backend, so search cannot fall back to Firecrawl or
+/// DuckDuckGo, which connect directly.
+fn apply_network_mode_to_search_config(
+    resolved: ResolvedSearchConfig,
+    mode: clawde_core::NetworkMode,
+) -> ResolvedSearchConfig {
+    if mode == clawde_core::NetworkMode::Private {
+        ResolvedSearchConfig {
+            preferred_backend: Some("searxng".to_string()),
+            ..resolved
+        }
+    } else {
+        resolved
+    }
+}
 
-    for base in urls {
-        let search_url = format!(
-            "{}/search?q={}&format=json&safesearch=0",
-            base.trim_end_matches('/'),
-            urlencoding_simple(query)
-        );
+struct SearchExecution<'a> {
+    firecrawl_keys: &'a [String],
+    firecrawl_endpoint: &'a str,
+    firecrawl_persist_state: bool,
+    duckduckgo_endpoint: &'a str,
+}
 
-        let resp = match client
-            .get(&search_url)
-            .header("Accept", "application/json")
-            .send()
+async fn execute_search(
+    query: &SearxngQuery,
+    resolved: &ResolvedSearchConfig,
+    execution: &SearchExecution<'_>,
+) -> ToolResult {
+    match resolved.preferred_backend.as_deref() {
+        Some("searxng") => strict_searxng_search(query, resolved).await,
+        Some("firecrawl") => {
+            if execution.firecrawl_keys.is_empty() {
+                return ToolResult::error(
+                    "Preferred Firecrawl backend has no API keys configured.".to_string(),
+                );
+            }
+            let refs: Vec<&str> = execution
+                .firecrawl_keys
+                .iter()
+                .map(String::as_str)
+                .collect();
+            search_firecrawl_at(
+                query.query.as_str(),
+                query.num_results,
+                &refs,
+                execution.firecrawl_endpoint,
+                execution.firecrawl_persist_state,
+            )
             .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                last_error = Some(format!("SearXNG '{}' failed: {}", base, e));
-                continue;
-            }
-        };
-
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            last_error = Some(format!(
-                "SearXNG '{}' returned status {} (is JSON format enabled in settings.yml?)",
-                base, status
-            ));
-            continue;
         }
-
-        let data: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                last_error = Some(format!(
-                    "Failed to parse SearXNG '{}' response: {}",
-                    base, e
-                ));
-                continue;
-            }
-        };
-
-        let output = format_searxng_results(&data, num_results);
-        record_backend("searxng");
-        if output.is_empty() {
-            return ToolResult::success("No results found.".to_string());
+        Some("duckduckgo") => {
+            search_duckduckgo_at(
+                query.query.as_str(),
+                query.num_results,
+                execution.duckduckgo_endpoint,
+            )
+            .await
         }
-        return ToolResult::success(format!("[via SearXNG]\n{}", output));
+        Some(other) => ToolResult::error(format!(
+            "Unknown preferred search backend '{}'. Valid values: auto, searxng, firecrawl, duckduckgo.",
+            other
+        )),
+        None => auto_search(query, resolved, execution).await,
     }
-
-    let msg = last_error.unwrap_or_else(|| "All SearXNG instances failed.".to_string());
-    ToolResult::error(msg)
 }
 
-fn format_searxng_results(data: &Value, max: usize) -> String {
-    let mut output = String::new();
-    if let Some(items) = data.get("results").and_then(Value::as_array) {
-        for (i, item) in items.iter().take(max).enumerate() {
-            let title = item
-                .get("title")
-                .and_then(Value::as_str)
-                .map(|value| clean_result_field(value, MAX_RESULT_FIELD_CHARS))
-                .unwrap_or_else(|| "(No title)".to_string());
-            let url = item
-                .get("url")
-                .and_then(Value::as_str)
-                .map(|value| clean_result_field(value, MAX_RESULT_FIELD_CHARS))
-                .unwrap_or_default();
-            let snippet = item
-                .get("content")
-                .and_then(Value::as_str)
-                .map(|value| clean_result_field(value, MAX_RESULT_FIELD_CHARS))
-                .unwrap_or_default();
-            output.push_str(&format!(
-                "{}. **{}**\n   URL: {}\n   {}\n\n",
-                i + 1,
-                title,
-                url,
-                snippet
-            ));
+async fn strict_searxng_search(
+    query: &SearxngQuery,
+    resolved: &ResolvedSearchConfig,
+) -> ToolResult {
+    if resolved.searxng_urls.is_empty() {
+        return ToolResult::error(
+            "Preferred SearXNG backend has no SearXNG endpoint configured (set searxngUrls in settings or SEARXNG_URL)."
+                .to_string(),
+        );
+    }
+    match search_searxng(query, &resolved.searxng_urls).await {
+        SearxngOutcome::Results { response, .. } => {
+            record_backend("searxng");
+            let formatted = format_searxng_results(
+                &response,
+                query.num_results,
+                query.time_range.as_deref(),
+                query.mode,
+            );
+            if formatted.is_empty() {
+                ToolResult::success(
+                    "SearXNG returned results, but none had a usable HTTP(S) URL.".to_string(),
+                )
+            } else {
+                ToolResult::success(searxng_result_content(&formatted, query.mode))
+            }
+        }
+        SearxngOutcome::HealthyEmpty => {
+            record_backend("searxng");
+            ToolResult::success("No results found.".to_string())
+        }
+        SearxngOutcome::Degraded { failures } => {
+            record_backend("searxng");
+            ToolResult::success(format!(
+                "SearXNG returned no usable results (degraded).\nUnresponsive engines: {}",
+                format_searxng_failures(&failures)
+            ))
+        }
+        SearxngOutcome::Failed(message) => ToolResult::error(message),
+    }
+}
+
+async fn auto_search(
+    query: &SearxngQuery,
+    resolved: &ResolvedSearchConfig,
+    execution: &SearchExecution<'_>,
+) -> ToolResult {
+    let mut backend_errors = Vec::new();
+
+    if !resolved.searxng_urls.is_empty() {
+        match search_searxng(query, &resolved.searxng_urls).await {
+            SearxngOutcome::Results { response, .. } => {
+                let formatted = format_searxng_results(
+                    &response,
+                    query.num_results,
+                    query.time_range.as_deref(),
+                    query.mode,
+                );
+                if formatted.is_empty() {
+                    backend_errors.push("SearXNG: results had no usable HTTP(S) URLs".to_string());
+                } else {
+                    record_backend("searxng");
+                    return ToolResult::success(searxng_result_content(&formatted, query.mode));
+                }
+            }
+            SearxngOutcome::HealthyEmpty => {
+                backend_errors.push("SearXNG: no results".to_string());
+            }
+            SearxngOutcome::Degraded { failures } => {
+                backend_errors.push(format!(
+                    "SearXNG: degraded ({})",
+                    format_searxng_failures(&failures)
+                ));
+            }
+            SearxngOutcome::Failed(message) => {
+                backend_errors.push(format!("SearXNG: {message}"));
+            }
         }
     }
-    truncate_chars(&output, MAX_SEARCH_OUTPUT_CHARS)
+
+    if !execution.firecrawl_keys.is_empty() {
+        let refs: Vec<&str> = execution
+            .firecrawl_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let result = search_firecrawl_at(
+            query.query.as_str(),
+            query.num_results,
+            &refs,
+            execution.firecrawl_endpoint,
+            execution.firecrawl_persist_state,
+        )
+        .await;
+        if result.is_error {
+            backend_errors.push(format!("Firecrawl: {}", result.content));
+        } else if firecrawl_result_is_empty(&result) {
+            backend_errors.push("Firecrawl: no results".to_string());
+        } else {
+            return result;
+        }
+    }
+
+    let result = search_duckduckgo_at(
+        query.query.as_str(),
+        query.num_results,
+        execution.duckduckgo_endpoint,
+    )
+    .await;
+    if result.is_error {
+        if backend_errors.is_empty() {
+            return result;
+        }
+        return ToolResult::error(format!(
+            "All configured search backends failed.\n{}\nDuckDuckGo: {}",
+            backend_errors.join("\n"),
+            result.content
+        ));
+    }
+    if duckduckgo_result_is_empty(&result) && !backend_errors.is_empty() {
+        return ToolResult::error(format!(
+            "All configured search backends returned no usable results.\n{}\nDuckDuckGo: no instant answer",
+            backend_errors.join("\n")
+        ));
+    }
+    result
+}
+
+fn firecrawl_result_is_empty(result: &ToolResult) -> bool {
+    result.content.trim_end() == "[via Firecrawl]\nNo results found."
+}
+
+fn duckduckgo_result_is_empty(result: &ToolResult) -> bool {
+    result.content.starts_with(DDG_EMPTY_PREFIX)
 }
 
 /// Search using the Firecrawl Search API (v2) with key rotation and cooldown tracking.
@@ -622,10 +992,6 @@ fn format_searxng_results(data: &Value, max: usize) -> String {
 /// 4. Non-retryable errors are returned immediately.
 ///
 /// API docs: https://docs.firecrawl.dev/api-reference/endpoint/search
-async fn search_firecrawl(query: &str, num_results: usize, keys: &[&str]) -> ToolResult {
-    search_firecrawl_at(query, num_results, keys, FIRECRAWL_SEARCH_URL, true).await
-}
-
 async fn search_firecrawl_at(
     query: &str,
     num_results: usize,
@@ -780,13 +1146,14 @@ fn format_firecrawl_results(data: &Value, max: usize) -> String {
 
 /// Fallback: DuckDuckGo Instant Answer API.
 /// Note: this doesn't return full search results, only instant answers.
-async fn search_duckduckgo(query: &str, num_results: usize) -> ToolResult {
+async fn search_duckduckgo_at(query: &str, num_results: usize, endpoint: &str) -> ToolResult {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_default();
     let url = format!(
-        "https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1",
+        "{}/?q={}&format=json&no_html=1&skip_disambig=1",
+        endpoint.trim_end_matches('/'),
         urlencoding_simple(query)
     );
 
@@ -860,8 +1227,9 @@ fn format_ddg_results(data: &Value, max: usize) -> String {
 
     if output.is_empty() {
         format!(
-            "No instant answer found for '{}'. Try using the Firecrawl Search API \
+            "{}{}'. Try using the Firecrawl Search API \
              by setting the FIRECRAWL_API_KEY environment variable for full web search.",
+            DDG_EMPTY_PREFIX,
             data.get("QuerySearchQuery")
                 .and_then(Value::as_str)
                 .map(|value| clean_result_field(value, MAX_RESULT_FIELD_CHARS))
@@ -900,11 +1268,11 @@ mod tests {
     use tokio::task::JoinHandle;
 
     #[derive(Debug)]
-    struct CapturedRequest {
-        method: String,
-        target: String,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
+    pub(super) struct CapturedRequest {
+        pub(super) method: String,
+        pub(super) target: String,
+        pub(super) headers: HashMap<String, String>,
+        pub(super) body: Vec<u8>,
     }
 
     async fn read_mock_request(stream: &mut TcpStream) -> Result<CapturedRequest, String> {
@@ -972,7 +1340,7 @@ mod tests {
         })
     }
 
-    async fn spawn_http_mock(
+    pub(super) async fn spawn_http_mock(
         responses: Vec<(u16, String)>,
     ) -> (String, JoinHandle<Result<Vec<CapturedRequest>, String>>) {
         let responses = responses
@@ -982,7 +1350,7 @@ mod tests {
         spawn_http_mock_with_headers(responses).await
     }
 
-    async fn spawn_http_mock_with_headers(
+    pub(super) async fn spawn_http_mock_with_headers(
         responses: Vec<(u16, Vec<(String, String)>, String)>,
     ) -> (String, JoinHandle<Result<Vec<CapturedRequest>, String>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -1150,22 +1518,6 @@ mod tests {
     }
 
     #[test]
-    fn searxng_results_are_sanitized_and_bounded_control() {
-        let response = json!({
-            "results": [{
-                "title": "A[31m Title\\u{1b}[31m\nTitle",
-                "url": "https://example.com",
-                "content": "Useful\tcontent"
-            }]
-        });
-        let output = format_searxng_results(&response, 5);
-        assert!(output.contains("**A"));
-        assert!(output.contains("Useful"));
-        assert!(!output.contains(char::from_u32(27).unwrap()));
-        assert!(output.chars().count() <= MAX_SEARCH_OUTPUT_CHARS);
-    }
-
-    #[test]
     fn ddg_results_are_sanitized_and_bounded_control() {
         let response = json!({
             "Abstract": "Answer with control",
@@ -1179,107 +1531,539 @@ mod tests {
         assert!(output.chars().count() <= MAX_SEARCH_OUTPUT_CHARS);
     }
 
+    fn test_query(text: &str, num_results: usize) -> SearxngQuery {
+        SearxngQuery {
+            query: text.to_string(),
+            num_results,
+            language: None,
+            categories: None,
+            engines: None,
+            pageno: 1,
+            time_range: None,
+            safesearch: 0,
+            mode: SearchMode::General,
+        }
+    }
+
     #[test]
-    fn searxng_results_strip_terminal_controls() {
-        let response = json!({
-            "results": [{
-                "title": format!("A{}[31m\nTitle", char::from_u32(27).unwrap()),
-                "url": "https://example.com",
-                "content": "Useful\tcontent"
-            }]
-        });
-        let output = format_searxng_results(&response, 5);
-        assert!(output.contains("**A[31m Title"));
-        assert!(output.contains("Useful content"));
-        assert!(!output.contains(char::from_u32(27).unwrap()));
-        assert!(output.chars().count() <= MAX_SEARCH_OUTPUT_CHARS);
+    fn resolve_search_config_prefers_env_and_normalizes_persisted_urls() {
+        let mut settings = Settings::default();
+        settings.preferred_search_backend = "searxng".to_string();
+        settings.searxng_urls = vec![
+            " http://persisted.example:8765/ ".to_string(),
+            " https://second.example/searx// ".to_string(),
+            "ftp://ignored.example".to_string(),
+            "https://user:pass@ignored.example".to_string(),
+            "https://query.example/?x=1".to_string(),
+        ];
+        let persisted = resolve_search_config(None, None, &settings);
+        assert_eq!(persisted.preferred_backend.as_deref(), Some("searxng"));
+        assert_eq!(
+            persisted.searxng_urls,
+            vec![
+                "http://persisted.example:8765".to_string(),
+                "https://second.example/searx".to_string()
+            ]
+        );
+
+        let auto = resolve_search_config(Some("auto"), None, &settings);
+        assert_eq!(auto.preferred_backend, None);
+        assert_eq!(auto.searxng_urls, persisted.searxng_urls);
+
+        let env_override = resolve_search_config(
+            Some(" firecrawl "),
+            Some("http://env.example:8765///"),
+            &settings,
+        );
+        assert_eq!(env_override.preferred_backend.as_deref(), Some("firecrawl"));
+        assert_eq!(
+            env_override.searxng_urls,
+            vec!["http://env.example:8765".to_string()]
+        );
+
+        let empty_env = resolve_search_config(None, Some("  "), &settings);
+        assert_eq!(empty_env.searxng_urls, persisted.searxng_urls);
+    }
+
+    #[test]
+    fn private_network_mode_forces_strict_searxng() {
+        let resolved = ResolvedSearchConfig {
+            preferred_backend: None,
+            searxng_urls: vec!["http://searx.example:8765".to_string()],
+        };
+        let private = apply_network_mode_to_search_config(
+            resolved.clone(),
+            clawde_core::NetworkMode::Private,
+        );
+        assert_eq!(private.preferred_backend.as_deref(), Some("searxng"));
+        assert_eq!(private.searxng_urls, resolved.searxng_urls);
+
+        let public =
+            apply_network_mode_to_search_config(resolved.clone(), clawde_core::NetworkMode::Public);
+        assert_eq!(public.preferred_backend, None);
+
+        let firecrawl = ResolvedSearchConfig {
+            preferred_backend: Some("firecrawl".to_string()),
+            searxng_urls: resolved.searxng_urls.clone(),
+        };
+        let forced =
+            apply_network_mode_to_search_config(firecrawl, clawde_core::NetworkMode::Private);
+        assert_eq!(forced.preferred_backend.as_deref(), Some("searxng"));
+    }
+
+    #[test]
+    fn check_backend_configured_with_settings_uses_persisted_searxng_urls() {
+        let mut settings = Settings::default();
+        settings.searxng_urls = vec!["http://192.168.1.55:8765".to_string()];
+        assert!(check_backend_configured_with_settings("searxng", &settings).is_ok());
+
+        let env_set = std::env::var("SEARXNG_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .is_some();
+        if !env_set {
+            let error = check_backend_configured_with_settings("searxng", &Settings::default())
+                .expect_err("empty settings must miss a SearXNG endpoint");
+            assert!(error.contains("searxngUrls"));
+            assert!(error.contains("SEARXNG_URL"));
+        }
+        assert!(check_backend_configured_with_settings("auto", &Settings::default()).is_ok());
+        assert!(check_backend_configured_with_settings("bogus", &Settings::default()).is_err());
+    }
+
+    #[test]
+    fn search_input_accepts_extended_filters_and_clamps() {
+        let input: WebSearchInput = serde_json::from_value(json!({
+            "query": " rust ",
+            "num_results": 50,
+            "language": " en ",
+            "categories": " general ",
+            "engines": " yahoo ",
+            "pageno": "12",
+            "time_range": "WEEK",
+            "safesearch": "5"
+        }))
+        .expect("extended input parses");
+        let query = input.to_searxng_query().expect("query builds");
+        assert_eq!(query.query, "rust");
+        assert_eq!(query.num_results, 10);
+        assert_eq!(query.language.as_deref(), Some("en"));
+        assert_eq!(query.categories.as_deref(), Some("general"));
+        assert_eq!(query.engines.as_deref(), Some("yahoo"));
+        assert_eq!(query.pageno, 10);
+        assert_eq!(query.time_range.as_deref(), Some("week"));
+        assert_eq!(query.safesearch, 2);
+
+        let bad: WebSearchInput =
+            serde_json::from_value(json!({"query": "x", "time_range": "decade"}))
+                .expect("struct parses");
+        assert!(bad
+            .to_searxng_query()
+            .expect_err("bad range")
+            .contains("time_range"));
+        let blank: WebSearchInput =
+            serde_json::from_value(json!({"query": "   "})).expect("struct parses");
+        assert!(blank.to_searxng_query().is_err());
+    }
+
+    #[test]
+    fn search_modes_parse_auto_classify_and_apply_defaults() {
+        let bad: WebSearchInput =
+            serde_json::from_value(json!({"query": "x", "mode": "deep"})).expect("parses");
+        assert!(bad
+            .to_searxng_query()
+            .expect_err("bad mode")
+            .contains("mode"));
+
+        let classify = |text: &str| {
+            let input: WebSearchInput =
+                serde_json::from_value(json!({"query": text})).expect("input parses");
+            input.to_searxng_query().expect("query builds").mode
+        };
+        assert_eq!(classify("rust async"), SearchMode::General);
+        assert_eq!(classify("example site:docs.rs"), SearchMode::General);
+        assert_eq!(classify("rust api reference"), SearchMode::Docs);
+        assert_eq!(classify("rust latest release"), SearchMode::News);
+        assert_eq!(
+            classify("what is the capital of france"),
+            SearchMode::Lookup
+        );
+
+        let news: WebSearchInput = serde_json::from_value(json!({
+            "query": "rust latest release",
+            "mode": "auto"
+        }))
+        .expect("news input parses");
+        let news_query = news.to_searxng_query().expect("news query builds");
+        assert_eq!(news_query.mode, SearchMode::News);
+        assert_eq!(news_query.time_range.as_deref(), Some("week"));
+
+        let explicit_range: WebSearchInput = serde_json::from_value(json!({
+            "query": "rust release",
+            "mode": "news",
+            "time_range": "day"
+        }))
+        .expect("explicit range parses");
+        let explicit_range_query = explicit_range.to_searxng_query().expect("query builds");
+        assert_eq!(explicit_range_query.time_range.as_deref(), Some("day"));
+
+        let images: WebSearchInput =
+            serde_json::from_value(json!({"query": "rust logo", "mode": "images"}))
+                .expect("images input parses");
+        let images_query = images.to_searxng_query().expect("images query builds");
+        assert_eq!(images_query.mode, SearchMode::Images);
+        assert_eq!(images_query.categories.as_deref(), Some("images"));
+        assert_eq!(
+            images_query.engines.as_deref(),
+            Some("wikicommons.images,tineye")
+        );
+
+        let explicit_filters: WebSearchInput = serde_json::from_value(json!({
+            "query": "rust logo",
+            "mode": "images",
+            "categories": "general",
+            "engines": "bing"
+        }))
+        .expect("explicit filters parse");
+        let explicit_query = explicit_filters.to_searxng_query().expect("query builds");
+        assert_eq!(explicit_query.categories.as_deref(), Some("general"));
+        assert_eq!(explicit_query.engines.as_deref(), Some("bing"));
+
+        let lookup: WebSearchInput =
+            serde_json::from_value(json!({"query": "what is rust", "mode": "lookup"}))
+                .expect("lookup input parses");
+        let lookup_query = lookup.to_searxng_query().expect("lookup query builds");
+        assert_eq!(lookup_query.categories, None);
+        assert_eq!(lookup_query.engines, None);
+        assert_eq!(lookup_query.time_range, None);
     }
 
     #[tokio::test]
-    async fn searxng_request_and_response_use_local_http_mock() {
-        let (base_url, server) = spawn_http_mock(vec![(
+    async fn news_mode_uses_default_time_range_and_labels_output() {
+        let (searx_url, server) = spawn_http_mock(vec![(
             200,
             json!({
                 "results": [{
-                    "title": "Rust HTTP",
-                    "url": "https://example.com/rust",
-                    "content": "A local fixture result"
+                    "title": "Fresh release",
+                    "url": "https://example.com/fresh",
+                    "content": "ok"
                 }]
             })
             .to_string(),
         )])
         .await;
-        let result = search_searxng("rust async", 2, std::slice::from_ref(&base_url)).await;
-        assert!(
-            !result.is_error,
-            "unexpected SearXNG error: {}",
-            result.content
-        );
-        assert!(result.content.contains("[via SearXNG]"));
-        assert!(result.content.contains("Rust HTTP"));
-
+        let resolved = ResolvedSearchConfig {
+            preferred_backend: Some("searxng".to_string()),
+            searxng_urls: vec![searx_url],
+        };
+        let no_keys: Vec<String> = Vec::new();
+        let execution = SearchExecution {
+            firecrawl_keys: &no_keys,
+            firecrawl_endpoint: "http://127.0.0.1:1/v2/search",
+            firecrawl_persist_state: false,
+            duckduckgo_endpoint: "http://127.0.0.1:1",
+        };
+        let input: WebSearchInput = serde_json::from_value(json!({
+            "query": "rust latest release",
+            "mode": "auto",
+            "num_results": 3
+        }))
+        .expect("input parses");
+        let query = input.to_searxng_query().expect("query builds");
+        let result = execute_search(&query, &resolved, &execution).await;
+        assert!(!result.is_error, "unexpected error: {}", result.content);
+        assert!(result.content.contains("[via SearXNG] (mode: news)"));
+        assert!(result.content.contains("Fresh release"));
         let requests = server
             .await
-            .expect("SearXNG mock task should join")
-            .expect("SearXNG mock should capture request");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(
-            requests[0].target,
-            "/search?q=rust+async&format=json&safesearch=0"
+            .expect("mock joins")
+            .expect("mock captures request");
+        assert!(
+            requests[0].target.contains("time_range=week"),
+            "missing default time range: {}",
+            requests[0].target
         );
-        assert_eq!(
-            requests[0].headers.get("accept").map(String::as_str),
-            Some("application/json")
-        );
-        assert!(requests[0].body.is_empty());
     }
 
     #[tokio::test]
-    async fn searxng_rotates_to_the_next_configured_instance() {
-        let (base_url, server) = spawn_http_mock(vec![
-            (500, "temporary failure".to_string()),
-            (
-                200,
-                json!({
-                    "results": [{
-                        "title": "Recovered SearXNG",
-                        "url": "https://example.com/recovered",
-                        "content": "Second instance succeeded"
-                    }]
-                })
-                .to_string(),
-            ),
-        ])
+    async fn auto_falls_back_after_healthy_empty_and_firecrawl_empty_to_duckduckgo() {
+        let (searx_url, searx_server) =
+            spawn_http_mock(vec![(200, json!({"results": []}).to_string())]).await;
+        let (firecrawl_base, firecrawl_server) = spawn_http_mock(vec![(
+            200,
+            json!({"success": true, "data": {"web": []}}).to_string(),
+        )])
         .await;
-        let urls = vec![base_url.clone(), base_url];
-        let result = search_searxng("rotate", 1, &urls).await;
-        assert!(
-            !result.is_error,
-            "unexpected SearXNG error: {}",
-            result.content
-        );
-        assert!(result.content.contains("Recovered SearXNG"));
+        let (ddg_url, ddg_server) = spawn_http_mock(vec![(
+            200,
+            json!({
+                "Abstract": "Fallback answer",
+                "AbstractSource": "Mock",
+                "AbstractURL": "https://example.com/answer",
+                "RelatedTopics": []
+            })
+            .to_string(),
+        )])
+        .await;
+        let resolved = ResolvedSearchConfig {
+            preferred_backend: None,
+            searxng_urls: vec![searx_url],
+        };
+        let keys = vec!["local-search-key-empty-fallback-123456".to_string()];
+        let firecrawl_endpoint = format!("{firecrawl_base}/v2/search");
+        let execution = SearchExecution {
+            firecrawl_keys: &keys,
+            firecrawl_endpoint: &firecrawl_endpoint,
+            firecrawl_persist_state: false,
+            duckduckgo_endpoint: &ddg_url,
+        };
+        let result = execute_search(&test_query("fallback", 3), &resolved, &execution).await;
+        assert!(!result.is_error, "unexpected error: {}", result.content);
+        assert!(result.content.contains("Fallback answer"));
 
-        let requests = server
+        let searx_requests = searx_server
             .await
-            .expect("SearXNG rotation mock task should join")
-            .expect("SearXNG rotation mock should capture requests");
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].target.starts_with("/search?q=rotate"));
-        assert!(requests[1].target.starts_with("/search?q=rotate"));
+            .expect("SearXNG mock joins")
+            .expect("SearXNG mock captures");
+        assert_eq!(searx_requests.len(), 1);
+        let firecrawl_requests = firecrawl_server
+            .await
+            .expect("Firecrawl mock joins")
+            .expect("Firecrawl mock captures");
+        assert_eq!(firecrawl_requests.len(), 1);
+        let ddg_requests = ddg_server
+            .await
+            .expect("DDG mock joins")
+            .expect("DDG mock captures");
+        assert_eq!(ddg_requests.len(), 1);
     }
 
     #[tokio::test]
-    async fn searxng_malformed_http_response_is_reported() {
-        let (base_url, server) = spawn_http_mock(vec![(200, "not-json".to_string())]).await;
-        let result = search_searxng("malformed", 1, &[base_url]).await;
-        assert!(result.is_error);
-        assert!(result.content.contains("Failed to parse SearXNG"));
-        server
-            .await
-            .expect("SearXNG malformed mock task should join")
-            .expect("SearXNG malformed mock should capture request");
+    async fn auto_falls_back_after_degraded_while_strict_preserves_diagnostics() {
+        let degraded_body = json!({
+            "results": [],
+            "unresponsive_engines": [["keenable", "Suspended: access denied"]]
+        })
+        .to_string();
+
+        let (searx_url, searx_server) = spawn_http_mock(vec![(200, degraded_body.clone())]).await;
+        let (firecrawl_base, firecrawl_server) = spawn_http_mock(vec![(
+            200,
+            json!({"success": true, "data": {"web": []}}).to_string(),
+        )])
+        .await;
+        let (ddg_url, ddg_server) = spawn_http_mock(vec![(
+            200,
+            json!({
+                "Abstract": "Fallback answer",
+                "AbstractSource": "Mock",
+                "AbstractURL": "https://example.com/answer",
+                "RelatedTopics": []
+            })
+            .to_string(),
+        )])
+        .await;
+        let resolved = ResolvedSearchConfig {
+            preferred_backend: None,
+            searxng_urls: vec![searx_url],
+        };
+        let keys = vec!["local-search-key-degraded-fallback-123456".to_string()];
+        let firecrawl_endpoint = format!("{firecrawl_base}/v2/search");
+        let execution = SearchExecution {
+            firecrawl_keys: &keys,
+            firecrawl_endpoint: &firecrawl_endpoint,
+            firecrawl_persist_state: false,
+            duckduckgo_endpoint: &ddg_url,
+        };
+        let result = execute_search(&test_query("degraded", 3), &resolved, &execution).await;
+        assert!(!result.is_error, "unexpected error: {}", result.content);
+        assert!(result.content.contains("Fallback answer"));
+        assert_eq!(
+            searx_server
+                .await
+                .expect("SearXNG joins")
+                .expect("captures")
+                .len(),
+            1
+        );
+        assert_eq!(
+            firecrawl_server
+                .await
+                .expect("Firecrawl joins")
+                .expect("captures")
+                .len(),
+            1
+        );
+        assert_eq!(
+            ddg_server
+                .await
+                .expect("DDG joins")
+                .expect("captures")
+                .len(),
+            1
+        );
+
+        let (strict_url, strict_server) = spawn_http_mock(vec![(200, degraded_body)]).await;
+        let strict_resolved = ResolvedSearchConfig {
+            preferred_backend: Some("searxng".to_string()),
+            searxng_urls: vec![strict_url],
+        };
+        let no_keys: Vec<String> = Vec::new();
+        let strict_execution = SearchExecution {
+            firecrawl_keys: &no_keys,
+            firecrawl_endpoint: "http://127.0.0.1:1/v2/search",
+            firecrawl_persist_state: false,
+            duckduckgo_endpoint: "http://127.0.0.1:1",
+        };
+        let strict = execute_search(
+            &test_query("degraded", 3),
+            &strict_resolved,
+            &strict_execution,
+        )
+        .await;
+        assert!(
+            !strict.is_error,
+            "strict degraded is diagnostic: {}",
+            strict.content
+        );
+        assert!(strict.content.contains("degraded"));
+        assert!(strict.content.contains("keenable"));
+        assert!(strict.content.contains("blocked"));
+        assert!(strict.content.contains("access denied"));
+        assert!(!strict.content.contains("No results found."));
+        assert_eq!(
+            strict_server
+                .await
+                .expect("strict mock joins")
+                .expect("captures")
+                .len(),
+            1
+        );
+
+        let (empty_url, empty_server) =
+            spawn_http_mock(vec![(200, json!({"results": []}).to_string())]).await;
+        let empty_resolved = ResolvedSearchConfig {
+            preferred_backend: Some("searxng".to_string()),
+            searxng_urls: vec![empty_url],
+        };
+        let empty =
+            execute_search(&test_query("empty", 3), &empty_resolved, &strict_execution).await;
+        assert!(!empty.is_error);
+        assert!(empty.content.contains("No results found."));
+        assert_eq!(
+            empty_server
+                .await
+                .expect("empty mock joins")
+                .expect("captures")
+                .len(),
+            1
+        );
+
+        let (failed_url, failed_server) =
+            spawn_http_mock(vec![(500, "secret body".to_string())]).await;
+        let failed_resolved = ResolvedSearchConfig {
+            preferred_backend: Some("searxng".to_string()),
+            searxng_urls: vec![failed_url],
+        };
+        let failed = execute_search(
+            &test_query("failed", 3),
+            &failed_resolved,
+            &strict_execution,
+        )
+        .await;
+        assert!(failed.is_error);
+        assert!(failed.content.contains("status 500"));
+        assert!(!failed.content.contains("secret body"));
+        assert!(!failed.content.contains("http://"));
+        assert_eq!(
+            failed_server
+                .await
+                .expect("failed mock joins")
+                .expect("captures")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_unresponsive_results_stop_auto_fallback() {
+        let (searx_url, searx_server) = spawn_http_mock(vec![(
+            200,
+            json!({
+                "results": [{
+                    "title": "Partial result",
+                    "url": "https://example.com/partial",
+                    "content": "kept"
+                }],
+                "unresponsive_engines": [["keenable", "Suspended: access denied"]]
+            })
+            .to_string(),
+        )])
+        .await;
+        let resolved = ResolvedSearchConfig {
+            preferred_backend: None,
+            searxng_urls: vec![searx_url],
+        };
+        let no_keys: Vec<String> = Vec::new();
+        let execution = SearchExecution {
+            firecrawl_keys: &no_keys,
+            firecrawl_endpoint: "http://127.0.0.1:1/v2/search",
+            firecrawl_persist_state: false,
+            duckduckgo_endpoint: "http://127.0.0.1:1",
+        };
+        let result = execute_search(&test_query("partial", 3), &resolved, &execution).await;
+        assert!(!result.is_error, "unexpected error: {}", result.content);
+        assert!(result.content.contains("Partial result"));
+        assert!(result.content.contains("Partial failures:"));
+        assert!(result.content.contains("keenable"));
+        assert_eq!(
+            searx_server
+                .await
+                .expect("partial mock joins")
+                .expect("captures")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_uses_persisted_searxng_endpoints_without_env_override() {
+        let (searx_url, searx_server) = spawn_http_mock(vec![(
+            200,
+            json!({
+                "results": [{
+                    "title": "Persisted endpoint",
+                    "url": "https://example.com/persisted",
+                    "content": "ok"
+                }]
+            })
+            .to_string(),
+        )])
+        .await;
+        let mut settings = Settings::default();
+        settings.searxng_urls = vec![format!("{searx_url}/")];
+        let resolved = resolve_search_config(None, None, &settings);
+        assert!(resolved.preferred_backend.is_none());
+        assert_eq!(resolved.searxng_urls, vec![searx_url]);
+        let no_keys: Vec<String> = Vec::new();
+        let execution = SearchExecution {
+            firecrawl_keys: &no_keys,
+            firecrawl_endpoint: "http://127.0.0.1:1/v2/search",
+            firecrawl_persist_state: false,
+            duckduckgo_endpoint: "http://127.0.0.1:1",
+        };
+        let result = execute_search(&test_query("persisted", 2), &resolved, &execution).await;
+        assert!(!result.is_error, "unexpected error: {}", result.content);
+        assert!(result.content.contains("[via SearXNG]"));
+        assert!(result.content.contains("Persisted endpoint"));
+        assert_eq!(
+            searx_server
+                .await
+                .expect("persisted mock joins")
+                .expect("captures")
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

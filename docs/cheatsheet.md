@@ -48,9 +48,10 @@ The essentials. Type `/command` at the prompt. For everything else, type `/help`
 | `/keys` | Add / manage API keys |
 | `/effort` | Set effort level: low / medium / high / max |
 | `/fast` | Toggle fast mode |
-| `/ollama` | Open the Ollama screen (also `/ollama options`, `/ollama set <option> <value>`, `/ollama unset <option>`, `/ollama online`, `/ollama isolated`, `/ollama offline`) |
-| `/online` | Quick-switch Ollama to online mode (network tools allowed) |
-| `/offline` | Quick-switch Ollama to offline/isolated mode (network tools blocked) |
+| `/ollama` | Open the Ollama screen (also `/ollama options`, `/ollama set <option> <value>`, `/ollama unset <option>`, `/ollama public`, `/ollama private`, `/ollama offline`) |
+| `/online` | Quick-switch to public network mode (network tools allowed) |
+| `/private` | Quick-switch to private network mode (strict SearXNG WebSearch only; direct tools blocked) |
+| `/offline` | Quick-switch to offline network mode (network tools blocked) |
 
 ## Code & git
 

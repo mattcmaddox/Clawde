@@ -4425,17 +4425,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ));
         }
 
-        // Ollama connectivity mode indicator.
-        //   - Online  + no VRAM loaded → dim "ollama:online"
-        //   - Online  + VRAM loaded    → bright badge with VRAM in use
+        // Network mode indicator.
+        //   - Public  + no VRAM loaded → dim "net:public"
+        //   - Public  + VRAM loaded    → bright badge with VRAM in use
         //     (summed from `/api/ps` size_vram) and the loaded model name.
         //     Ollama's API exposes no free/total GPU memory — only per-model
         //     VRAM usage — so "in use" is the honest metric here.
-        //   - Isolated                → "ollama:offline" (lock)
+        //   - Private                 → "net:private" (SearXNG-only search)
+        //   - Offline                 → "net:offline" (lock)
         {
             let has_loaded = !app.ollama_loaded_models.is_empty();
-            let (label, color, modifier) = match app.ollama_mode {
-                clawde_core::OllamaMode::Online if has_loaded => {
+            let (label, color, modifier) = match app.network_mode {
+                clawde_core::NetworkMode::Public if has_loaded => {
                     let vram_bytes: u64 = app
                         .ollama_loaded_models
                         .iter()
@@ -4456,18 +4457,23 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
                         format!(" · {model_name}")
                     };
                     (
-                        format!(" \u{1f310} ollama:online{detail} "),
+                        format!(" \u{1f310} net:public{detail} "),
                         Color::Rgb(80, 200, 80),
                         Modifier::BOLD,
                     )
                 }
-                clawde_core::OllamaMode::Online => (
-                    " ollama:online ".to_string(),
+                clawde_core::NetworkMode::Public => (
+                    " net:public ".to_string(),
                     Color::Rgb(80, 140, 80),
                     Modifier::DIM,
                 ),
-                clawde_core::OllamaMode::Isolated => (
-                    " \u{1f512} ollama:offline ".to_string(),
+                clawde_core::NetworkMode::Private => (
+                    " \u{1f512} net:private ".to_string(),
+                    Color::Rgb(60, 160, 200),
+                    Modifier::DIM,
+                ),
+                clawde_core::NetworkMode::Offline => (
+                    " \u{1f512} net:offline ".to_string(),
                     Color::Rgb(60, 140, 200),
                     Modifier::DIM,
                 ),
@@ -7552,18 +7558,18 @@ mod ollama_indicator_tests {
     #[test]
     fn ollama_auto_no_vram_shows_dim_label() {
         let mut app = App::new(Config::default(), CostTracker::new());
-        app.ollama_mode = clawde_core::OllamaMode::Online;
+        app.network_mode = clawde_core::NetworkMode::Public;
         app.ollama_loaded_models = Vec::new();
         app.status_message = Some("test".to_string());
         let out = render_screen(&app);
         assert!(
-            out.contains("ollama:online"),
-            "'ollama:online' should appear when online + no VRAM. Output: {:?}",
+            out.contains("net:public"),
+            "'net:public' should appear when online + no VRAM. Output: {:?}",
             out
         );
         assert!(
-            !out.contains("ollama:offline"),
-            "'ollama:offline' must NOT appear in online mode. Output: {:?}",
+            !out.contains("net:offline"),
+            "'net:offline' must NOT appear in online mode. Output: {:?}",
             out
         );
     }
@@ -7571,7 +7577,7 @@ mod ollama_indicator_tests {
     #[test]
     fn ollama_auto_with_vram_shows_online() {
         let mut app = App::new(Config::default(), CostTracker::new());
-        app.ollama_mode = clawde_core::OllamaMode::Online;
+        app.network_mode = clawde_core::NetworkMode::Public;
         app.ollama_loaded_models = vec![clawde_core::OllamaLoadedModel {
             name: "llama3.2".to_string(),
             size: Some(2_000_000_000),
@@ -7582,13 +7588,13 @@ mod ollama_indicator_tests {
         app.status_message = Some("test".to_string());
         let out = render_screen(&app);
         assert!(
-            out.contains("ollama:online"),
-            "'ollama:online' should appear when online + VRAM loaded. Output: {:?}",
+            out.contains("net:public"),
+            "'net:public' should appear when online + VRAM loaded. Output: {:?}",
             out
         );
         assert!(
-            !out.contains("ollama:offline"),
-            "'ollama:offline' must NOT appear when online models are loaded. Output: {:?}",
+            !out.contains("net:offline"),
+            "'net:offline' must NOT appear when online models are loaded. Output: {:?}",
             out
         );
     }
@@ -7598,7 +7604,7 @@ mod ollama_indicator_tests {
         // With models loaded, the badge surfaces the summed `/api/ps`
         // size_vram and the (first) loaded model name.
         let mut app = App::new(Config::default(), CostTracker::new());
-        app.ollama_mode = clawde_core::OllamaMode::Online;
+        app.network_mode = clawde_core::NetworkMode::Public;
         app.ollama_loaded_models = vec![
             clawde_core::OllamaLoadedModel {
                 name: "qwen3:32b".to_string(),
@@ -7633,7 +7639,7 @@ mod ollama_indicator_tests {
         // A model without size_vram (older server) still names the model;
         // no "NaN"/"0.0GiB" nonsense is rendered.
         let mut app = App::new(Config::default(), CostTracker::new());
-        app.ollama_mode = clawde_core::OllamaMode::Online;
+        app.network_mode = clawde_core::NetworkMode::Public;
         app.ollama_loaded_models = vec![clawde_core::OllamaLoadedModel {
             name: "llama3.2".to_string(),
             size: None,
@@ -7656,18 +7662,18 @@ mod ollama_indicator_tests {
     #[test]
     fn ollama_isolated_shows_offline_with_lock() {
         let mut app = App::new(Config::default(), CostTracker::new());
-        app.ollama_mode = clawde_core::OllamaMode::Isolated;
+        app.network_mode = clawde_core::NetworkMode::Offline;
         app.ollama_loaded_models = Vec::new();
         app.status_message = Some("test".to_string());
         let out = render_screen(&app);
         assert!(
-            out.contains("ollama:offline"),
-            "'ollama:offline' should appear in isolated mode. Output: {:?}",
+            out.contains("net:offline"),
+            "'net:offline' should appear in isolated mode. Output: {:?}",
             out
         );
         assert!(
-            !out.contains("ollama:online"),
-            "'ollama:online' must NOT appear in isolated mode. Output: {:?}",
+            !out.contains("net:public"),
+            "'net:public' must NOT appear in isolated mode. Output: {:?}",
             out
         );
     }
@@ -7676,7 +7682,7 @@ mod ollama_indicator_tests {
     fn ollama_isolated_with_vram_still_shows_offline() {
         // Even with models loaded, isolated mode always shows offline.
         let mut app = App::new(Config::default(), CostTracker::new());
-        app.ollama_mode = clawde_core::OllamaMode::Isolated;
+        app.network_mode = clawde_core::NetworkMode::Offline;
         app.ollama_loaded_models = vec![clawde_core::OllamaLoadedModel {
             name: "llama3.2".to_string(),
             size: Some(2_000_000_000),
@@ -7687,13 +7693,13 @@ mod ollama_indicator_tests {
         app.status_message = Some("test".to_string());
         let out = render_screen(&app);
         assert!(
-            out.contains("ollama:offline"),
-            "'ollama:offline' should appear even with VRAM loaded in isolated mode. Output: {:?}",
+            out.contains("net:offline"),
+            "'net:offline' should appear even with VRAM loaded in isolated mode. Output: {:?}",
             out
         );
         assert!(
-            !out.contains("ollama:online"),
-            "'ollama:online' must NOT appear in isolated mode. Output: {:?}",
+            !out.contains("net:public"),
+            "'net:public' must NOT appear in isolated mode. Output: {:?}",
             out
         );
     }
@@ -7891,6 +7897,22 @@ mod ollama_indicator_tests {
             used_bytes: None,
             total_bytes: total_mib * MIB,
         }
+    }
+
+    #[test]
+    fn private_mode_shows_private_badge() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.network_mode = clawde_core::NetworkMode::Private;
+        app.ollama_loaded_models = Vec::new();
+        app.status_message = Some("test".to_string());
+        let out = render_screen(&app);
+        assert!(
+            out.contains("net:private"),
+            "'net:private' should appear in private mode. Output: {:?}",
+            out
+        );
+        assert!(!out.contains("net:public"));
+        assert!(!out.contains("net:offline"));
     }
 
     #[test]

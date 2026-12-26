@@ -141,7 +141,7 @@ impl Tool for RunLintsTool {
             if !is_local_lint_command(&command) {
                 return ToolResult::error_with_code(
                     ToolErrorCode::NetworkIsolationBlocked,
-                    "Ollama offline mode only permits a direct local lint/typecheck command "
+                    "network offline mode only permits a direct local lint/typecheck command "
                         .to_string()
                         + "(for example, `cargo clippy -- -D warnings`); shell wrappers and "
                         + "arbitrary commands are blocked.",
@@ -150,7 +150,7 @@ impl Tool for RunLintsTool {
             if !network_isolation_available() {
                 return ToolResult::error_with_code(
                     ToolErrorCode::NetworkSandboxUnavailable,
-                    "Cannot run local lint/typecheck commands in Ollama offline mode: no network "
+                    "Cannot run local lint/typecheck commands in network offline mode: no network "
                         .to_string()
                         + "namespace backend (bwrap or unshare) is available.",
                 );

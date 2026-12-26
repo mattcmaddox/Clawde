@@ -743,10 +743,11 @@ clawde --provider ollama --model llama3.2 "explain this code"
   `/ollama unset temperature`.
 - `/ollama status` reports loaded models and the VRAM sizes reported by
   Ollama (headless-safe text output).
-- `/online` and `/offline` are top-level quick switches for Ollama's online
-  and isolated/offline modes. `/ollama online`, `/ollama isolated`, and
-  `/ollama offline` apply and persist the same mode immediately, in both the
-  TUI and headless slash-command execution.
+- `/online`, `/private`, and `/offline` are top-level quick switches for the
+  session network mode (public, private search, offline). `/ollama public`,
+  `/ollama private`, `/ollama offline` (plus legacy `online`/`isolated`)
+  apply and persist the same mode immediately, in both the TUI and headless
+  slash-command execution.
 - `/ollama refresh` re-probes the configured host and reopens the model
   list.
 - `/ollama discover` runs a bounded LAN scan for Ollama servers (never
@@ -898,22 +899,28 @@ are rejected. The old `require_explicit_host` option is retained for settings
 compatibility but is no longer needed: remote-only fail-closed behavior is now
 the default.
 
-**Tools and connectivity modes:**
+**Network mode (independent of Ollama):**
 
 Ollama never participates in free-model / auto routing; it is always an
-explicit-selection provider for local/LAN models. Connectivity modes control
-tool access only:
+explicit-selection provider for local/LAN models. The session network policy
+(`config.networkMode`) applies with any provider:
 
-- `online` (default) keeps Clawde's tools enabled, including `WebSearch` and
-  `WebFetch`.
-- `isolated` (also called `offline`) removes network-capable tools (web
-  search/fetch, remote triggers, MCP tools) and blocks them at dispatch,
-  including with `--dangerously-skip-permissions`. Toggle with `/offline`,
-  `/ollama isolated`, `/ollama offline`, or the Mode row in the Ollama screen.
-Ollama inference itself remains available through the configured endpoint in
-both modes. Isolated mode also removes shell/interpreter execution, sub-agents,
-LSP/MCP resources, test/lint commands, and configured formatter subprocesses;
-use an OS/container firewall as defense in depth for a strict air gap.
+- `public` (default) keeps Clawde's tools enabled, including direct
+  `WebSearch` and `WebFetch`. Legacy name: `online`.
+- `private` allows only `WebSearch` forced to strict SearXNG, with no
+  Firecrawl/DuckDuckGo fallback. `WebFetch` (direct), shell, MCP, and other
+  network-capable tools are removed and blocked at dispatch, except tools of
+  an MCP server that sets `allowInPrivate: true`.
+- `offline` removes network-capable tools (web search/fetch, remote triggers,
+  MCP tools) and blocks them at dispatch, including with
+  `--dangerously-skip-permissions`. Legacy name: `isolated`.
+
+Toggle with `/online` (public), `/private`, `/offline`, `/ollama …`, or the
+Mode row in the Ollama screen. Inference remains available through the
+configured endpoint in every mode. Offline mode also removes shell/interpreter
+execution, sub-agents, LSP/MCP resources, test/lint commands, and configured
+formatter subprocesses; use an OS/container firewall as defense in depth for a
+strict air gap.
 
 ---
 

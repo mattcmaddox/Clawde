@@ -962,21 +962,29 @@ impl ToolContext {
         }
     }
 
-    /// Enforce the isolated-mode boundary using the tool's capability metadata.
+    /// Enforce the session network-mode boundary using the tool's capability
+    /// metadata.
     ///
     /// The dispatcher calls this with `Tool::network_capable()`. Self-gating
     /// tools must call it with `true` when they can execute arbitrary code or
     /// otherwise reach the network, so bypass permissions cannot turn an
-    /// isolated session back online.
+    /// offline or private session back online. Private mode keeps only
+    /// WebSearch (which then requires strict SearXNG).
     pub fn ensure_network_allowed_for_tool(
         &self,
         tool_name: &str,
         network_capable: bool,
     ) -> Result<(), clawde_core::error::ClaudeError> {
-        if clawde_core::network_isolation_enabled(&self.config) && network_capable {
+        if clawde_core::network_mode_blocks_tool(&self.config, tool_name, network_capable, false) {
+            let reason = match self.config.resolve_network_mode() {
+                clawde_core::NetworkMode::Offline => {
+                    "network offline mode: network-capable tools are disabled"
+                }
+                _ => "network private mode: only SearXNG-backed WebSearch is allowed; direct and non-search network tools are disabled",
+            };
             return Err(clawde_core::error::ClaudeError::PermissionDenied(format!(
-                "Tool '{}' is unavailable in Ollama offline mode: network-capable tools are disabled.",
-                tool_name
+                "Tool '{}' is unavailable in {}.",
+                tool_name, reason
             )));
         }
         Ok(())
@@ -2175,6 +2183,37 @@ mod tests {
             PermissionDecision::Deny,
         ));
         assert!(store.lock().waiting.is_empty());
+    }
+
+    #[test]
+    fn private_mode_backstop_admits_only_opted_in_mcp_tools() {
+        let mut ctx = test_tool_context(Arc::new(AskPermissionHandler {
+            reason: "should not reach permission handler".to_string(),
+        }));
+        ctx.config.network_mode = Some(clawde_core::NetworkMode::Private);
+        let error = ctx
+            .ensure_network_allowed_for_tool("searxng_web_url_read", true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("private mode"));
+        ctx.config
+            .mcp_servers
+            .push(clawde_core::config::McpServerConfig {
+                name: "searxng".to_string(),
+                command: None,
+                args: vec![],
+                env: std::collections::HashMap::new(),
+                url: Some("http://192.168.1.55:3008/mcp".to_string()),
+                server_type: "http".to_string(),
+                origin: clawde_core::config::McpServerOrigin::User,
+                tools: vec![],
+                read_only_tools: vec![],
+                allow_in_private: true,
+            });
+        ctx.ensure_network_allowed_for_tool("searxng_web_url_read", true)
+            .expect("opted-in MCP tool must pass the private-mode backstop");
+        ctx.ensure_network_allowed_for_tool("WebFetch", true)
+            .expect_err("WebFetch stays blocked in private mode");
     }
 
     #[test]

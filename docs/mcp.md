@@ -61,6 +61,9 @@ Each entry in the `mcpServers` / `mcp_servers` array (or the `config.mcp_servers
 | `env` | object | No | Extra environment variables set for the child process |
 | `url` | string | HTTP only | Full URL of the SSE endpoint |
 | `type` | string | No | Transport type: `"stdio"` (default) or `"http"` |
+| `tools` | array of strings | No | Exact remote tool names to expose; empty means all. Applies to user- and project-origin servers and is checked when bindings are built. |
+| `read_only_tools` | array of strings | No | Exact remote tool names granted read-only permission without approval. Honored only when the server origin is User; project-origin servers ignore it. `readOnlyTools` is accepted as an alias. |
+| `allow_in_private` | boolean | No | Allow this server to start and expose its tools in network `private` mode. Default `false`, because private mode blocks network-capable tools. `allowInPrivate` is accepted as an alias, and `private` as a shorter alias. Offline mode ignores it. |
 
 ---
 
@@ -128,6 +131,77 @@ Add servers to the `config.mcp_servers` array in `~/.clawde/settings.json`:
 Project-level MCP servers can be added to a `.clawde/settings.json` in your project root. Project settings take precedence over global settings.
 
 ---
+
+## Tool Allowlists and Read-Only Tools
+
+Clawde exposes each discovered MCP tool under the exact public name
+`<server>_<remote_tool>`. Bindings keep the public name and remote name
+separately, so execution never parses the public name. Example: a server named
+`searxng` exposing `web_url_read` is `searxng_web_url_read`.
+
+```json
+{
+  "name": "searxng",
+  "url": "http://192.168.1.55:3008/mcp",
+  "type": "http",
+  "tools": ["web_url_read"],
+  "read_only_tools": ["web_url_read"]
+}
+```
+
+- `tools` filters the tool bindings at discovery/refresh time. Use it to hide
+  duplicate search/suggestion tools and expose only a page reader. Filtering
+  happens before duplicate-public-name validation, so narrowing one ambiguous
+  server can resolve a collision.
+- `read_only_tools` is an explicit user-origin grant. An MCP server's
+  `readOnlyHint`/other annotations are preserved on `McpTool.annotations` for
+  diagnostics but **never** grant read-only permission on their own. A
+  project-origin config (`.clawde/settings.json`) ignores `read_only_tools`.
+- Declared read-only tools report `PermissionLevel::ReadOnly` and a read-only
+  contract (`ReadOnly`, idempotent, retry-safe, no approval requirement,
+  network scope). They still run the per-call permission check and the
+  network-isolation check, so offline sessions block them, and private network
+  mode blocks MCP tools unless the server sets `allowInPrivate: true`. Plan mode and headless `Default` mode allow declared read-only tools;
+  undeclared MCP tools remain `Execute`/`Mutating` and are denied in Plan mode
+  and prompt in interactive sessions.
+- Tool policy changes (`tools`, `read_only_tools`, `allow_in_private`) are part
+  of the project-MCP trust fingerprint, so a project server cannot widen its
+  policy after approval without a new prompt.
+- Never add a global `allowed_tools` allowlist just to expose MCP tools; it is
+  a whole-session hard filter, not an MCP-only filter.
+
+### Native search vs MCP reader
+
+Native `WebSearch` is the default search path and uses the persisted
+`preferredSearchBackend` / `searxngUrls` settings (or environment overrides).
+Use native search for ordinary queries. When a SearXNG MCP server is connected,
+use `searxng_web_url_read` for page reads that must follow the MCP server's
+Tor egress, and request `response_format="json"` and `result_detail="full"`
+when using `searxng_web_search` so answers, infoboxes, and unresponsive-engine
+diagnostics are preserved. Recorded results show `"cached": true` within the
+MCP cache TTL (5 minutes with the hardened runtime).
+
+`WebFetch` is direct and does not automatically use Tor. With a URL-reader
+proxy, DNS resolution happens at the proxy, so the client-side SSRF check
+cannot see the resolved address; keep the egress/firewall boundary and leave
+private URLs disabled.
+
+In network `private` mode, MCP servers do not start by default. To keep the
+SearXNG page reader available for private search, opt that one server in:
+
+```json
+{
+  "name": "searxng",
+  "url": "http://192.168.1.55:3008/mcp",
+  "type": "http",
+  "tools": ["web_url_read"],
+  "read_only_tools": ["web_url_read"],
+  "allowInPrivate": true
+}
+```
+
+Every other MCP server stays stopped in private mode unless it also sets
+`allowInPrivate: true`. Each call still passes the normal permission check.
 
 ## The /mcp Command
 

@@ -354,14 +354,14 @@ Search available tools by name or keyword to retrieve their full parameter schem
 
 **Permission level:** ReadOnly
 
-Fetch the content of a URL. HTML pages are converted to Markdown (with `<script>` and `<style>` contents removed); plain text and JSON are returned as text. Responses over 5 MB are rejected, returned text is capped at 100,000 characters with a truncation note, and image responses are attached as image blocks instead of base64 text. Fetched text that matches a small prompt-injection phrase list gets a warning note appended to the result. The `prompt` parameter is accepted for compatibility but does not run model-side extraction.
+Fetch the content of a URL. HTML pages are converted to Markdown with primary-content extraction: `<main>` (largest) or `<article>` (largest) is preferred when present; `<script>`, `<style>`, `<noscript>`, `<template>`, `<head>`, `<nav>`, `<footer>`, `<aside>`, `<form>`, `<iframe>`, `<svg>`, and cookie/consent banner blocks are removed; code blocks are preserved; headings are demoted one level; and exact duplicate sections (case/whitespace normalized) are dropped. Plain text and JSON are returned as text. Responses over 5 MB are rejected, returned text is capped at 100,000 characters with a truncation note, and image responses are attached as image blocks instead of base64 text. Fetched text that matches a small prompt-injection phrase list gets a warning note appended to the result. The `prompt` parameter is accepted for compatibility but does not run model-side extraction. Success metadata includes `url` (final URL after redirects), `requested_url`, and `status`.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `url` | string | yes | URL to fetch |
 | `prompt` | string | no | Accepted for compatibility; content is returned without extraction |
 
-Network requests are subject to the host's firewall and proxy settings. A fetch that hits a Cloudflare challenge retries with the browser headers.
+**WebFetch is direct and does not follow SearXNG's egress or Tor proxy.** In Tor mode, read pages with an MCP `web_url_read` tool (for example `searxng_web_url_read` when the SearXNG MCP server is configured) instead; ordinary WebFetch exits from the host network. In network private mode (`/private`), WebFetch is blocked and returns an error that names the MCP page reader; that reader works in private mode only when its MCP server sets `allowInPrivate: true`. Network requests are subject to the host's firewall and proxy settings. A fetch that hits a Cloudflare challenge retries with the browser headers.
 
 ---
 
@@ -369,20 +369,29 @@ Network requests are subject to the host's firewall and proxy settings. A fetch 
 
 **Permission level:** ReadOnly
 
-Perform a web search and return a list of results with titles, URLs, and snippets.
+Perform a web search and return a list of results with titles, URLs, and snippets. SearXNG responses also include source engine names and published dates when the instance returns them; answers and infoboxes are folded into the text output. Results are deduplicated by canonical URL, capped per domain, and ordered with authority/freshness tie-breaks; partial engine failures with results are returned as success with a warning.
 
 The backend is selected by an explicit `PREFERRED_SEARCH_BACKEND` environment override, then the persisted `preferredSearchBackend` setting, and otherwise automatic fallback:
 
-1. **SearXNG** — set `SEARXNG_URL` to a self-hosted instance's base URL (its `settings.yml` must have the JSON `format` enabled).
-2. **Firecrawl** — set `FIRECRAWL_API_KEY` (recommended, full web search results), or manage keys with `/keys add firecrawl <key>`. `FIRECRAWL_API_KEY` accepts comma-separated keys for rotation.
+1. **SearXNG** — configure `searxngUrls` in settings (array of base URLs, or a single `searxngUrl` string), or set `SEARXNG_URL` as an environment override (comma-separated list). Endpoints must be `http://` or `https://` without embedded credentials; they are tried in order, and the instance's `settings.yml` must enable the JSON format.
+2. **Firecrawl** — set `FIRECRAWL_API_KEY` (recommended, full web search results), or manage keys with `/keys add firecrawl <key>`. `FIRECRAWL_API_KEY` accepts comma-separated keys for rotation. Firecrawl cooldown state stores key fingerprints rather than API keys.
 3. **DuckDuckGo** — no-config fallback.
 
-In automatic mode, a configured SearXNG or Firecrawl backend that fails is skipped so the next backend is tried. Explicitly selecting a backend keeps failures visible instead of silently falling through. Firecrawl cooldown state stores key fingerprints rather than API keys.
+In automatic mode (`auto`), a configured SearXNG or Firecrawl backend that fails, returns a healthy empty result, or returns only degraded/all-unresponsive diagnostics is skipped so the next backend is tried. Responses with at least one result plus `unresponsive_engines` are a success with a partial warning, not a reason to fall through. Explicitly selecting a backend (`searxng`, `firecrawl`, or `duckduckgo`) keeps failures, empty results, and engine diagnostics visible and never falls through. **`auto` can fall back to Firecrawl or DuckDuckGo, which do not use Tor; set `preferredSearchBackend` to `searxng` (or `PREFERRED_SEARCH_BACKEND=searxng`) for strict SearXNG/Tor search.** Network private mode (`/private`) forces this strict SearXNG path even when `preferredSearchBackend` is `auto` or the environment names another backend; every other network-capable tool is blocked in that mode (tools of an MCP server with `allowInPrivate: true` are the only exception). `/sources` shows the last backend and resolved SearXNG endpoints without credentials. There are no per-backend retries for 402/403/429 or timeouts; only the ordered fallback in `auto` mode applies. Native SearXNG requests share one HTTP client, use 6 s per attempt / 10 s max, allow 2 concurrent upstream searches, and coalesce identical in-flight queries.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `query` | string | yes | Search query |
-| `num_results` | integer | no | Number of results to return |
+| `num_results` | integer | no | Number of results to return (1–10, default 5; lenient with `5.0`/`"5"`) |
+| `language` | string | no | SearXNG language code (for example `en`) |
+| `categories` | string | no | Comma-separated SearXNG categories (for example `general`) |
+| `engines` | string | no | Comma-separated SearXNG engines, intersected with the host allowlist |
+| `pageno` | integer | no | SearXNG page number (1–10, default 1) |
+| `time_range` | string | no | Freshness filter: `day`, `week`, `month`, or `year` |
+| `safesearch` | integer | no | SearXNG safe-search level (0, 1, or 2; default 0) |
+| `mode` | string | no | Search method: `auto` (default), `general`, `news`, `docs`, `images`, or `lookup` |
+
+**Search modes.** `auto` picks a mode from the query with a small deterministic rule set: a `site:` query stays `general`; code/docs cues (`docs`, `api`, `reference`, `error`, `install`, `how to`, …) pick `docs`; time cues (`latest`, `news`, `today`, `release`, …) pick `news`; question prefixes (`who is`, `what is`, `define`, …) pick `lookup`; anything else is `general`. An explicit `mode` always wins. `news` sets a default `time_range` of `week` and sorts by publication date; `docs` ranks documentation hosts ahead of `.gov`/`.edu` and other sites; `lookup` ranks Wikipedia first and keeps answers/infoboxes at the top; `images` sets the `images` category and the `wikicommons.images,tineye` engine set. Explicit `time_range`, `categories`, and `engines` values override the mode defaults. Non-general SearXNG results start with `[via SearXNG] (mode: <mode>)` so the selected method is visible. Bundled skills `search-docs`, `search-news`, and `search-facts` wrap these modes into reusable search-then-read workflows.
 
 ---
 
@@ -488,7 +497,7 @@ Status values: `pending`, `in_progress`, `completed`. Priority values: `low`, `m
 
 ## MCP Integration Tools
 
-Model Context Protocol (MCP) tools bridge Clawde to external MCP servers.
+Model Context Protocol (MCP) tools bridge Clawde to external MCP servers. Each discovered server tool is also exposed under the exact public name `<server>_<remote_tool>` (for example `searxng_web_url_read`); per-server allowlists and explicit read-only grants are covered in [MCP](mcp.md#tool-allowlists-and-read-only-tools).
 
 ### ListMcpResourcesTool
 
@@ -589,7 +598,7 @@ Trigger a remote agent or scheduled workflow by name. Used by the cron/schedule 
 
 **Permission level:** Execute
 
-Invoke a named skill (bundled prompt-command) programmatically from within a tool call chain.
+Invoke a named skill (bundled prompt-command) programmatically from within a tool call chain. Built-in search workflow skills are `search-docs`, `search-news`, and `search-facts`; they call `WebSearch` with the matching `mode` and then read the top results. Use `skill="list"` to see all available skills.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

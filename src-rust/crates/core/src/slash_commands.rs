@@ -112,9 +112,10 @@ pub const PROMPT_COMMANDS: &[PromptCommand] = &[
     PromptCommand { name: "upgrade", description: "Check for updates and upgrade to the latest version", category: "Commands", tui_only: false },
     PromptCommand { name: "vim", description: "Toggle vim keybindings", category: "Commands", tui_only: false },
     PromptCommand { name: "voice", description: "Toggle voice input mode", category: "Model & Provider", tui_only: false },
-    PromptCommand { name: "ollama", description: "Open the Ollama screen (config | status | online | isolated | offline | refresh | discover)", category: "Model & Provider", tui_only: false },
-    PromptCommand { name: "online", description: "Switch Ollama to online mode (network tools allowed)", category: "Model & Provider", tui_only: false },
-    PromptCommand { name: "offline", description: "Switch Ollama to offline/isolated mode (network tools blocked)", category: "Model & Provider", tui_only: false },
+    PromptCommand { name: "ollama", description: "Open the Ollama screen (config | status | options | public | private | offline | refresh | discover)", category: "Model & Provider", tui_only: false },
+    PromptCommand { name: "online", description: "Switch to public network mode (network tools allowed)", category: "Model & Provider", tui_only: false },
+    PromptCommand { name: "private", description: "Switch to private network mode (SearXNG-only WebSearch)", category: "Model & Provider", tui_only: false },
+    PromptCommand { name: "offline", description: "Switch to offline network mode (network tools blocked)", category: "Model & Provider", tui_only: false },
     // Keep every visible executable command discoverable. This block is
     // intentionally explicit so adding a command without adding prompt
     // metadata fails the commands-crate registry audit.

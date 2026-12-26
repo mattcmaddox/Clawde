@@ -9,7 +9,7 @@ This document is the complete reference for every slash command available in Cla
 1. [Command System Overview](#command-system-overview)
 2. [Session & Navigation](#session--navigation)
 3. [Streaming & Interrupts](#streaming--interrupts)
-4. [Model & Provider](#model--provider) — `/model`, `/models`, `/online`, `/offline`, `/keys`, `/providers`, `/connect`, `/thinking`, `/effort`, `/advisor`, `/fast`, `/routing`, `/compare`
+4. [Model & Provider](#model--provider) — `/model`, `/models`, `/online`, `/private`, `/offline`, `/keys`, `/providers`, `/connect`, `/thinking`, `/effort`, `/advisor`, `/fast`, `/routing`, `/compare`
 5. [Configuration & Settings](#configuration--settings) — `/config`, `/keybindings`, `/permissions`, `/autopilot`, `/hooks`, `/privacy-settings`, `/mcp`, `/output-style`, `/theme`, `/statusline`, `/vim`, `/voice`, `/terminal-setup`, `/mode`
 6. [Code & Git](#code--git) — `/commit`, `/diff`, `/undo`, `/review`, `/spec`, `/spec-mode`, `/spec-review`, `/security-review`, `/init`, `/search`
 7. [Search & Files](#search--files) — `/files`, `/context`
@@ -409,7 +409,8 @@ and the complete scrollable request-options editor. Headless-friendly forms:
 /ollama set <option> <value>            — set and persist one option (e.g. /ollama set num_ctx 32K)
 /ollama unset <option>                  — clear an override (Ollama/model default)
 /ollama status                          — loaded models and per-model VRAM
-/ollama online | isolated | offline     — apply and persist tool-access mode
+/ollama public | private | offline      — apply and persist the session network mode
+/ollama online | isolated               — legacy aliases (public / offline)
 /ollama refresh                         — re-probe the host and reopen the model list
 /ollama discover                        — bounded LAN scan for Ollama servers
 ```
@@ -427,7 +428,7 @@ is also the context window Clawde uses for auto-compaction, `/context`,
 
 ### /online
 
-Quick-switch Ollama to online mode: network tools (including web search) are allowed, and the mode applies immediately and persists to `settings.json`. Equivalent to `/ollama online`.
+Quick-switch to public network mode: network tools (including direct WebSearch, WebFetch, shell, and MCP) are allowed, and the mode applies immediately and persists to `settings.json`. Equivalent to `/ollama public` and the legacy `/ollama online`.
 
 ```
 /online
@@ -435,9 +436,19 @@ Quick-switch Ollama to online mode: network tools (including web search) are all
 
 ---
 
+### /private
+
+Quick-switch to private network mode: online private search. `WebSearch` is forced to strict SearXNG (no Firecrawl or DuckDuckGo fallback). `WebFetch`, shell, MCP, and other network-capable tools are blocked. The mode applies immediately and persists to `settings.json`. Equivalent to `/ollama private`.
+
+```
+/private
+```
+
+---
+
 ### /offline
 
-Quick-switch Ollama to offline/isolated mode: network-capable tools are blocked immediately for the process, and the mode persists to `settings.json`. Equivalent to `/ollama isolated` and `/ollama offline`.
+Quick-switch to offline network mode: all network-capable tools are blocked immediately for the process, and the mode persists to `settings.json`. Equivalent to `/ollama offline` and the legacy `/ollama isolated`.
 
 ```
 /offline

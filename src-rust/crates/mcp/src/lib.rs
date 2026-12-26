@@ -14,7 +14,7 @@
 // - Connection manager with exponential-backoff reconnection
 
 use async_trait::async_trait;
-use clawde_core::config::McpServerConfig;
+use clawde_core::config::{McpServerConfig, McpServerOrigin};
 use clawde_core::mcp_templates::TemplateRenderer;
 use clawde_core::types::ToolDefinition;
 use dashmap::DashMap;
@@ -108,6 +108,10 @@ pub fn expand_server_config(config: &McpServerConfig) -> McpServerConfig {
         // Preserve origin: expansion must not launder a project server into
         // a trusted one.
         origin: config.origin,
+        // Tool allowlists are exact remote names; env expansion does not apply.
+        tools: config.tools.clone(),
+        read_only_tools: config.read_only_tools.clone(),
+        allow_in_private: config.allow_in_private,
     }
 }
 
@@ -212,6 +216,23 @@ pub mod types {
         pub version: String,
     }
 
+    /// Tool behavior hints published by an MCP server. Preserved for display
+    /// and diagnostics only; they never grant Clawde permission.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct McpToolAnnotations {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub read_only_hint: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub destructive_hint: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub idempotent_hint: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub open_world_hint: Option<bool>,
+    }
+
     /// An MCP tool definition.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -220,6 +241,8 @@ pub mod types {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub description: Option<String>,
         pub input_schema: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub annotations: Option<McpToolAnnotations>,
     }
 
     impl From<&McpTool> for ToolDefinition {
@@ -583,6 +606,20 @@ pub mod client {
                 resources: snapshot.resources,
                 prompts: snapshot.prompts,
                 instructions: snapshot.instructions,
+                backend: None,
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn from_test_tools(server_name: &str, tools: Vec<McpTool>) -> Self {
+            Self {
+                server_name: server_name.to_string(),
+                server_info: None,
+                capabilities: ServerCapabilities::default(),
+                tools,
+                resources: Vec::new(),
+                prompts: Vec::new(),
+                instructions: None,
                 backend: None,
             }
         }
@@ -977,6 +1014,9 @@ pub struct McpToolBinding {
     pub server_name: String,
     pub remote_name: String,
     pub definition: ToolDefinition,
+    /// Explicit user-origin grant from `read_only_tools`. Server annotations
+    /// never set this flag.
+    pub read_only: bool,
 }
 
 /// Build the compatibility public name used by existing CLI/TUI callers.
@@ -1306,12 +1346,27 @@ impl McpManager {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (server_name, client) in &self.clients {
+            let server_config = self.server_configs.get(server_name);
             let tools = refreshed
                 .get(server_name)
                 .map(Vec::as_slice)
                 .unwrap_or(client.tools.as_slice());
             for tool in tools {
                 let remote_name = tool.name.clone();
+                if let Some(config) = server_config {
+                    if !config.tools.is_empty()
+                        && !config.tools.iter().any(|allowed| allowed == &remote_name)
+                    {
+                        continue;
+                    }
+                }
+                let read_only = server_config.is_some_and(|config| {
+                    matches!(config.origin, McpServerOrigin::User)
+                        && config
+                            .read_only_tools
+                            .iter()
+                            .any(|allowed| allowed == &remote_name)
+                });
                 let public_name = public_tool_name(server_name, &remote_name);
                 let definition = ToolDefinition {
                     name: public_name.clone(),
@@ -1327,6 +1382,7 @@ impl McpManager {
                     server_name: server_name.clone(),
                     remote_name,
                     definition,
+                    read_only,
                 });
             }
         }
@@ -1894,8 +1950,13 @@ mod tests {
             url: None,
             server_type: "stdio".to_string(),
             origin: Default::default(),
+            tools: vec!["web_url_read".to_string()],
+            read_only_tools: vec!["web_url_read".to_string()],
+            allow_in_private: false,
         };
         let expanded = expand_server_config(&cfg);
+        assert_eq!(expanded.tools, cfg.tools);
+        assert_eq!(expanded.read_only_tools, cfg.read_only_tools);
         assert_eq!(expanded.command.as_deref(), Some("/home/user/bin/server"));
         assert_eq!(expanded.args[1], "/home/user");
         assert_eq!(
@@ -1936,6 +1997,7 @@ mod tests {
                 "type": "object",
                 "properties": { "query": { "type": "string" } }
             }),
+            annotations: None,
         };
         let def: ToolDefinition = (&tool).into();
         assert_eq!(def.name, "search");
@@ -2053,6 +2115,7 @@ mod tests {
                 description: "test".to_string(),
                 input_schema: serde_json::json!({"type": "object"}),
             },
+            read_only: false,
         };
 
         assert_eq!(binding.public_name, "server_with_underscore_remote_tool");
@@ -2071,6 +2134,7 @@ mod tests {
                 description: String::new(),
                 input_schema: serde_json::json!({"type": "object"}),
             },
+            read_only: false,
         };
 
         let error = validate_unique_tool_bindings(&[
@@ -2091,6 +2155,163 @@ mod tests {
     fn tool_registry_revision_starts_at_zero() {
         let mgr = McpManager::new();
         assert_eq!(mgr.tool_registry_revision(), 0);
+    }
+
+    fn test_mcp_tool(name: &str, annotations: Option<McpToolAnnotations>) -> McpTool {
+        McpTool {
+            name: name.to_string(),
+            description: Some(format!("test tool {name}")),
+            input_schema: serde_json::json!({"type": "object"}),
+            annotations,
+        }
+    }
+
+    fn test_tool_manager(
+        server: &str,
+        origin: McpServerOrigin,
+        config_tools: &[&str],
+        read_only_tools: &[&str],
+        tools: Vec<McpTool>,
+    ) -> McpManager {
+        let mut manager = McpManager::new();
+        manager.server_configs.insert(
+            server.to_string(),
+            McpServerConfig {
+                name: server.to_string(),
+                command: None,
+                args: vec![],
+                env: HashMap::new(),
+                url: Some("https://example.com/mcp".to_string()),
+                server_type: "http".to_string(),
+                origin,
+                tools: config_tools.iter().map(|name| name.to_string()).collect(),
+                read_only_tools: read_only_tools
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect(),
+                allow_in_private: false,
+            },
+        );
+        manager.clients.insert(
+            server.to_string(),
+            Arc::new(client::McpClient::from_test_tools(server, tools)),
+        );
+        manager
+    }
+
+    #[test]
+    fn allowlist_filters_exact_remote_tool_names_and_keeps_public_names() {
+        let manager = test_tool_manager(
+            "searxng",
+            McpServerOrigin::User,
+            &["web_url_read"],
+            &[],
+            vec![
+                test_mcp_tool("web_url_read", None),
+                test_mcp_tool("web_search", None),
+                test_mcp_tool("web_url_read_extra", None),
+            ],
+        );
+        let bindings = manager.try_tool_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].public_name, "searxng_web_url_read");
+        assert_eq!(bindings[0].remote_name, "web_url_read");
+        assert!(!bindings[0].read_only);
+    }
+
+    #[test]
+    fn allowlist_hides_one_side_of_ambiguous_public_names() {
+        let mut manager = test_tool_manager(
+            "a_b",
+            McpServerOrigin::User,
+            &[],
+            &[],
+            vec![test_mcp_tool("c", None)],
+        );
+        let mut other = test_tool_manager(
+            "a",
+            McpServerOrigin::User,
+            &[],
+            &[],
+            vec![test_mcp_tool("b_c", None), test_mcp_tool("other", None)],
+        );
+        let other_clients = std::mem::take(&mut other.clients);
+        let other_configs = std::mem::take(&mut other.server_configs);
+        for (name, value) in other_clients {
+            manager.clients.insert(name, value);
+        }
+        for (name, value) in other_configs {
+            manager.server_configs.insert(name, value);
+        }
+        assert!(manager.try_tool_bindings().is_err());
+
+        manager.server_configs.get_mut("a_b").unwrap().tools = vec!["missing".to_string()];
+        manager.server_configs.get_mut("a").unwrap().tools = vec!["other".to_string()];
+        let bindings = manager.try_tool_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].public_name, "a_other");
+        assert_eq!(bindings[0].server_name, "a");
+        assert_eq!(bindings[0].remote_name, "other");
+    }
+
+    #[test]
+    fn annotations_alone_do_not_grant_read_only_permission() {
+        let annotated = test_mcp_tool(
+            "web_search",
+            Some(McpToolAnnotations {
+                read_only_hint: Some(true),
+                open_world_hint: Some(true),
+                ..Default::default()
+            }),
+        );
+        let manager =
+            test_tool_manager("searxng", McpServerOrigin::User, &[], &[], vec![annotated]);
+        let bindings = manager.try_tool_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert!(!bindings[0].read_only);
+    }
+
+    #[test]
+    fn user_origin_read_only_tools_sets_explicit_binding_flag() {
+        let manager = test_tool_manager(
+            "searxng",
+            McpServerOrigin::User,
+            &["web_url_read", "web_search"],
+            &["web_url_read"],
+            vec![
+                test_mcp_tool("web_url_read", None),
+                test_mcp_tool("web_search", None),
+            ],
+        );
+        let bindings = manager.try_tool_bindings().unwrap();
+        let read = bindings
+            .iter()
+            .find(|binding| binding.public_name == "searxng_web_url_read")
+            .expect("read binding");
+        assert!(read.read_only);
+        let search = bindings
+            .iter()
+            .find(|binding| binding.public_name == "searxng_web_search")
+            .expect("search binding");
+        assert!(!search.read_only);
+    }
+
+    #[test]
+    fn project_origin_read_only_tools_is_ignored() {
+        let manager = test_tool_manager(
+            "searxng",
+            McpServerOrigin::Project,
+            &["web_url_read"],
+            &["web_url_read"],
+            vec![
+                test_mcp_tool("web_url_read", None),
+                test_mcp_tool("web_search", None),
+            ],
+        );
+        let bindings = manager.try_tool_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].public_name, "searxng_web_url_read");
+        assert!(!bindings[0].read_only);
     }
 
     #[tokio::test]
@@ -2114,6 +2335,9 @@ mod tests {
                 url: None,
                 server_type: "stdio".to_string(),
                 origin: Default::default(),
+                tools: vec![],
+                read_only_tools: vec![],
+                allow_in_private: false,
             },
         );
         mgr.shutdown();
@@ -2136,6 +2360,9 @@ mod tests {
                 url: None,
                 server_type: "stdio".to_string(),
                 origin: Default::default(),
+                tools: vec![],
+                read_only_tools: vec![],
+                allow_in_private: false,
             },
         );
         assert!(mgr.disconnect("server"));
@@ -2164,6 +2391,9 @@ mod tests {
                 url: Some("https://example.com/mcp".to_string()),
                 server_type: "http".to_string(),
                 origin: Default::default(),
+                tools: vec![],
+                read_only_tools: vec![],
+                allow_in_private: false,
             },
         );
 

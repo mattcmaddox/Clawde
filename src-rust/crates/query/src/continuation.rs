@@ -3128,7 +3128,7 @@ mod tests {
         );
         assert_eq!(
             classify_semantic_runner_error(
-                "Tool 'agent' is unavailable in Ollama offline mode: network-capable tools are disabled"
+                "Tool 'agent' is unavailable in network offline mode: network-capable tools are disabled"
             ),
             "network_boundary_blocked"
         );

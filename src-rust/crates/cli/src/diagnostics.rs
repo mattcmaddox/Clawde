@@ -29,8 +29,8 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
         let config = clawde_core::config::Settings::load_sync()
             .unwrap_or_default()
             .effective_config();
-        clawde_core::set_ollama_network_blocked(
-            config.resolve_ollama_mode() == clawde_core::OllamaMode::Isolated,
+        clawde_core::set_network_blocked(
+            config.resolve_network_mode() == clawde_core::NetworkMode::Offline,
         );
         Some(clawde_query::run_live_semantic_smoke_with_config(config).await)
     } else {

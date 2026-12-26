@@ -9,36 +9,40 @@ pub struct AdvisorCommand;
 pub struct FastCommand;
 pub struct ImageCommand;
 pub struct ColorSetCommand;
-pub struct OllamaModeCommand;
+pub struct OllamaCommand;
 pub struct OnlineCommand;
+pub struct PrivateCommand;
 pub struct OfflineCommand;
 
-fn apply_ollama_mode_command(
+fn apply_network_mode_command(
     ctx: &mut CommandContext,
-    mode: clawde_core::OllamaMode,
+    mode: clawde_core::NetworkMode,
 ) -> CommandResult {
     let mut settings = match Settings::load_sync() {
         Ok(settings) => settings,
         Err(error) => {
             return CommandResult::Error(format!(
-                "Failed to load settings before changing Ollama mode: {error}"
+                "Failed to load settings before changing network mode: {error}"
             ));
         }
     };
-    settings.set_ollama_mode(mode);
+    settings.set_network_mode(mode);
     if let Err(error) = settings.save_sync() {
-        return CommandResult::Error(format!("Failed to persist Ollama mode: {error}"));
+        return CommandResult::Error(format!("Failed to persist network mode: {error}"));
     }
-    ctx.config.set_ollama_mode(mode);
-    clawde_core::set_ollama_network_blocked(mode == clawde_core::OllamaMode::Isolated);
+    ctx.config.set_network_mode(mode);
+    clawde_core::set_network_blocked(mode == clawde_core::NetworkMode::Offline);
     let label = match mode {
-        clawde_core::OllamaMode::Online => "online (network allowed)",
-        clawde_core::OllamaMode::Isolated => "offline (isolated, network blocked)",
+        clawde_core::NetworkMode::Public => "public (network tools allowed)",
+        clawde_core::NetworkMode::Private => {
+            "private (WebSearch via SearXNG only; other network tools blocked)"
+        }
+        clawde_core::NetworkMode::Offline => "offline (network blocked)",
     };
-    CommandResult::ConfigChangeMessage(ctx.config.clone(), format!("Ollama mode: {label}."))
+    CommandResult::ConfigChangeMessage(ctx.config.clone(), format!("Network mode: {label}."))
 }
 
-// ---- /online and /offline ------------------------------------------------
+// ---- /online, /private and /offline ---------------------------------------
 
 #[async_trait]
 impl SlashCommand for OnlineCommand {
@@ -46,16 +50,36 @@ impl SlashCommand for OnlineCommand {
         "online"
     }
     fn description(&self) -> &str {
-        "Switch Ollama to online mode (network tools allowed)"
+        "Switch to public network mode (all network tools allowed)"
     }
     fn help(&self) -> &str {
         "Usage: /online\n\n\
-         Sets Ollama to online mode and persists the choice. Network-capable tools\n\
-         stay available. Equivalent to /ollama online."
+         Sets network mode to public and persists the choice. Network-capable tools\n\
+         may connect directly. Equivalent to /ollama public (or /ollama online)."
     }
 
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
-        apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Online)
+        apply_network_mode_command(ctx, clawde_core::NetworkMode::Public)
+    }
+}
+
+#[async_trait]
+impl SlashCommand for PrivateCommand {
+    fn name(&self) -> &str {
+        "private"
+    }
+    fn description(&self) -> &str {
+        "Switch to private network mode (SearXNG-only WebSearch, no direct tools)"
+    }
+    fn help(&self) -> &str {
+        "Usage: /private\n\n\
+         Sets network mode to private and persists the choice. WebSearch must use\n\
+         strict SearXNG; WebFetch, shell, MCP and other network tools are blocked.\n\
+         Equivalent to /ollama private."
+    }
+
+    async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
+        apply_network_mode_command(ctx, clawde_core::NetworkMode::Private)
     }
 }
 
@@ -65,17 +89,17 @@ impl SlashCommand for OfflineCommand {
         "offline"
     }
     fn description(&self) -> &str {
-        "Switch Ollama to offline/isolated mode (network tools blocked)"
+        "Switch to offline network mode (all network tools blocked)"
     }
     fn help(&self) -> &str {
         "Usage: /offline\n\n\
-         Sets Ollama to isolated (offline) mode and persists the choice.\n\
+         Sets network mode to offline and persists the choice.\n\
          Network-capable and indirect-process tools are removed immediately.\n\
-         Equivalent to /ollama isolated (or /ollama offline)."
+         Equivalent to /ollama offline."
     }
 
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
-        apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Isolated)
+        apply_network_mode_command(ctx, clawde_core::NetworkMode::Offline)
     }
 }
 
@@ -423,9 +447,10 @@ fn ollama_options_report(
         .resolve_provider_api_base("ollama")
         .and_then(|base| clawde_core::config::normalize_ollama_host(&base))
         .unwrap_or_else(|| "(not configured)".to_string());
-    let mode = match ctx.config.resolve_ollama_mode() {
-        clawde_core::OllamaMode::Online => "Online (network tools allowed)",
-        clawde_core::OllamaMode::Isolated => "Isolated (network tools blocked)",
+    let mode = match ctx.config.resolve_network_mode() {
+        clawde_core::NetworkMode::Public => "Public (network tools allowed)",
+        clawde_core::NetworkMode::Private => "Private (WebSearch via SearXNG only)",
+        clawde_core::NetworkMode::Offline => "Offline (network tools blocked)",
     };
     let registry = clawde_api::ModelRegistry::new();
     let context_window = clawde_query::compact::resolve_context_window_for_config(
@@ -523,12 +548,12 @@ fn persist_ollama_option_command(
 }
 
 #[async_trait]
-impl SlashCommand for OllamaModeCommand {
+impl SlashCommand for OllamaCommand {
     fn name(&self) -> &str {
         "ollama"
     }
     fn description(&self) -> &str {
-        "Configure Ollama mode, remote host, and inference options"
+        "Configure Ollama host and options, and the session network mode"
     }
     fn arg_completions(&self, _partial: &str) -> Vec<ArgCompletion> {
         vec![
@@ -558,19 +583,30 @@ impl SlashCommand for OllamaModeCommand {
                 available: true,
             },
             ArgCompletion {
-                value: "online".into(),
-                description: "Apply and persist Online mode (network tools allowed)".into(),
+                value: "public".into(),
+                description: "Apply and persist public network mode (network tools allowed)".into(),
                 available: true,
             },
             ArgCompletion {
-                value: "isolated".into(),
-                description: "Apply and persist Isolated/offline mode (network tools blocked)"
+                value: "private".into(),
+                description: "Apply and persist private network mode (SearXNG-only WebSearch)"
                     .into(),
                 available: true,
             },
             ArgCompletion {
                 value: "offline".into(),
-                description: "Alias for isolated mode (network tools blocked)".into(),
+                description: "Apply and persist offline network mode (network tools blocked)"
+                    .into(),
+                available: true,
+            },
+            ArgCompletion {
+                value: "online".into(),
+                description: "Alias for public network mode".into(),
+                available: true,
+            },
+            ArgCompletion {
+                value: "isolated".into(),
+                description: "Alias for offline network mode".into(),
                 available: true,
             },
             ArgCompletion {
@@ -704,12 +740,15 @@ impl SlashCommand for OllamaModeCommand {
         }
 
         match lower.as_str() {
-            "online" => apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Online),
+            "public" | "online" => {
+                apply_network_mode_command(ctx, clawde_core::NetworkMode::Public)
+            }
+            "private" => apply_network_mode_command(ctx, clawde_core::NetworkMode::Private),
             "isolated" | "offline" => {
-                apply_ollama_mode_command(ctx, clawde_core::OllamaMode::Isolated)
+                apply_network_mode_command(ctx, clawde_core::NetworkMode::Offline)
             }
             _ => CommandResult::Message(
-                "Usage: /ollama [config|status|options|set <option> <value>|unset <option>|online|isolated|offline]. Online permits network tools; isolated/offline blocks them immediately. The TUI configuration screen shows every Ollama option with its source and lets you edit them.".to_string(),
+                "Usage: /ollama [config|status|options|set <option> <value>|unset <option>|public|private|offline]. Public permits network tools; private allows only WebSearch via strict SearXNG; offline blocks network tools immediately. The TUI configuration screen shows every Ollama option with its source and lets you edit them.".to_string(),
             ),
         }
     }
@@ -740,9 +779,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn online_and_offline_apply_and_persist_ollama_mode() {
+    async fn online_and_offline_apply_and_persist_network_mode() {
         let _home = crate::keys::tests::TestHome::new();
-        let was_blocked = clawde_core::is_ollama_network_blocked();
+        let was_blocked = clawde_core::is_network_blocked();
         let mut ctx = test_ctx();
 
         assert!(crate::find_command("online").is_some());
@@ -752,47 +791,77 @@ mod tests {
         let CommandResult::ConfigChangeMessage(cfg, message) = result else {
             panic!("expected ConfigChangeMessage, got {result:?}");
         };
-        assert_eq!(cfg.resolve_ollama_mode(), clawde_core::OllamaMode::Isolated);
         assert_eq!(
-            ctx.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+            cfg.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
         );
-        assert!(clawde_core::is_ollama_network_blocked());
+        assert_eq!(
+            ctx.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
+        );
+        assert!(clawde_core::is_network_blocked());
         assert!(message.contains("offline"));
         assert_eq!(
             Settings::load_sync()
                 .expect("settings load")
                 .config
-                .resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+                .resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
         );
 
         // `/ollama offline` is accepted as the same quick switch.
-        let result = OllamaModeCommand.execute("offline", &mut ctx).await;
+        let result = OllamaCommand.execute("offline", &mut ctx).await;
         assert!(matches!(result, CommandResult::ConfigChangeMessage(..)));
         assert_eq!(
-            ctx.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Isolated
+            ctx.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
         );
 
         let result = OnlineCommand.execute("", &mut ctx).await;
         let CommandResult::ConfigChangeMessage(cfg, message) = result else {
             panic!("expected ConfigChangeMessage, got {result:?}");
         };
-        assert_eq!(cfg.resolve_ollama_mode(), clawde_core::OllamaMode::Online);
-        assert!(!clawde_core::is_ollama_network_blocked());
-        assert!(message.contains("online"));
+        assert_eq!(cfg.resolve_network_mode(), clawde_core::NetworkMode::Public);
+        assert!(!clawde_core::is_network_blocked());
+        assert!(message.contains("public"));
         let settings = Settings::load_sync().expect("settings load");
         assert_eq!(
-            settings.config.resolve_ollama_mode(),
-            clawde_core::OllamaMode::Online
+            settings.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Public
         );
         assert!(settings
             .providers
             .get("ollama")
             .and_then(|c| c.options.get("mode"))
             .is_none());
-        clawde_core::set_ollama_network_blocked(was_blocked);
+
+        // `/private` and `/ollama private` select online private search.
+        assert!(crate::find_command("private").is_some());
+        let result = PrivateCommand.execute("", &mut ctx).await;
+        let CommandResult::ConfigChangeMessage(cfg, message) = result else {
+            panic!("expected ConfigChangeMessage, got {result:?}");
+        };
+        assert_eq!(
+            cfg.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        assert!(!clawde_core::is_network_blocked());
+        assert!(message.contains("private"));
+        assert!(message.contains("SearXNG"));
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .config
+                .resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        let result = OllamaCommand.execute("private", &mut ctx).await;
+        assert!(matches!(result, CommandResult::ConfigChangeMessage(..)));
+        assert_eq!(
+            ctx.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        clawde_core::set_network_blocked(was_blocked);
     }
 
     #[tokio::test]
@@ -811,7 +880,7 @@ mod tests {
             .insert("num_ctx".to_string(), serde_json::json!(4096));
         settings.save_sync().expect("settings save");
 
-        let report = OllamaModeCommand.execute("options", &mut ctx).await;
+        let report = OllamaCommand.execute("options", &mut ctx).await;
         let CommandResult::Message(report) = report else {
             panic!("expected options report, got {report:?}");
         };
@@ -821,7 +890,7 @@ mod tests {
         assert!(report.contains("Ollama/model default"));
         assert!(report.contains("/ollama set"));
 
-        let result = OllamaModeCommand.execute("set num_ctx 32K", &mut ctx).await;
+        let result = OllamaCommand.execute("set num_ctx 32K", &mut ctx).await;
         let CommandResult::ConfigChangeMessage(cfg, message) = result else {
             panic!("expected config change, got {result:?}");
         };
@@ -842,7 +911,7 @@ mod tests {
             Some(32_768)
         );
 
-        let result = OllamaModeCommand.execute("set top_k 20", &mut ctx).await;
+        let result = OllamaCommand.execute("set top_k 20", &mut ctx).await;
         assert!(matches!(result, CommandResult::ConfigChangeMessage(..)));
         assert_eq!(
             ctx.config.provider_configs["ollama"]
@@ -852,14 +921,14 @@ mod tests {
             Some(20)
         );
 
-        let report = OllamaModeCommand.execute("options", &mut ctx).await;
+        let report = OllamaCommand.execute("options", &mut ctx).await;
         let CommandResult::Message(report) = report else {
             panic!("expected options report");
         };
         assert!(report.contains("32768"));
         assert!(report.contains("Clawde override"));
 
-        let result = OllamaModeCommand.execute("unset num_ctx", &mut ctx).await;
+        let result = OllamaCommand.execute("unset num_ctx", &mut ctx).await;
         assert!(matches!(result, CommandResult::ConfigChangeMessage(..)));
         let settings = Settings::load_sync().expect("settings load");
         assert!(!settings.config.provider_configs["ollama"]
@@ -870,13 +939,13 @@ mod tests {
             .options
             .contains_key("num_ctx"));
 
-        let result = OllamaModeCommand.execute("set top_p 1.5", &mut ctx).await;
+        let result = OllamaCommand.execute("set top_p 1.5", &mut ctx).await;
         assert!(matches!(result, CommandResult::Error(ref e) if e.contains("between 0 and 1")));
-        let result = OllamaModeCommand.execute("set bogus 1", &mut ctx).await;
+        let result = OllamaCommand.execute("set bogus 1", &mut ctx).await;
         assert!(
             matches!(result, CommandResult::Error(ref e) if e.contains("Unknown Ollama option"))
         );
-        let result = OllamaModeCommand.execute("unset bogus", &mut ctx).await;
+        let result = OllamaCommand.execute("unset bogus", &mut ctx).await;
         assert!(
             matches!(result, CommandResult::Error(ref e) if e.contains("Unknown Ollama option"))
         );

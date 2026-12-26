@@ -40,7 +40,7 @@ impl AgentRuntime {
         let Some(manager) = session_mcp else {
             return self.tools.clone();
         };
-        let network_blocked = clawde_core::network_isolation_enabled(&self.config);
+        let non_public = self.config.resolve_network_mode() != clawde_core::NetworkMode::Public;
         let mut tools = builtin_tools_for_config(&self.config);
         let agent_allowed = self.config.allowed_tools.is_empty()
             || self
@@ -53,28 +53,31 @@ impl AgentRuntime {
             .disallowed_tools
             .iter()
             .any(|name| name.eq_ignore_ascii_case(clawde_core::constants::TOOL_NAME_AGENT));
-        if agent_allowed && !agent_denied && !network_blocked {
+        if agent_allowed && !agent_denied && !non_public {
             tools.push(Box::new(clawde_query::AgentTool::default()));
         }
-        if !network_blocked {
-            tools.extend(
-                clawde_tools::mcp_tool_wrappers(manager)
-                    .into_iter()
-                    .filter(|tool| {
-                        (self.config.allowed_tools.is_empty()
-                            || self
-                                .config
-                                .allowed_tools
-                                .iter()
-                                .any(|name| name.eq_ignore_ascii_case(tool.name())))
-                            && !self
-                                .config
-                                .disallowed_tools
-                                .iter()
-                                .any(|name| name.eq_ignore_ascii_case(tool.name()))
-                    }),
-            );
-        }
+        tools.extend(
+            clawde_tools::mcp_tool_wrappers(manager)
+                .into_iter()
+                .filter(|tool| {
+                    !clawde_core::network_mode_blocks_tool(
+                        &self.config,
+                        tool.name(),
+                        tool.network_capable(),
+                        tool.available_in_ollama_isolated_mode(),
+                    ) && (self.config.allowed_tools.is_empty()
+                        || self
+                            .config
+                            .allowed_tools
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(tool.name())))
+                        && !self
+                            .config
+                            .disallowed_tools
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(tool.name()))
+                }),
+        );
         Arc::new(tools)
     }
 
@@ -85,8 +88,8 @@ impl AgentRuntime {
     pub async fn build(working_dir: PathBuf) -> anyhow::Result<Self> {
         let settings = Settings::load_sync().unwrap_or_default();
         let mut config = settings.effective_config();
-        clawde_core::set_ollama_network_blocked(
-            config.resolve_ollama_mode() == clawde_core::OllamaMode::Isolated,
+        clawde_core::set_network_blocked(
+            config.resolve_network_mode() == clawde_core::NetworkMode::Offline,
         );
         // Plan mode requires interactive UI — fall back to Default so the
         // ACP permission bridge can route decisions to the client.
@@ -123,12 +126,12 @@ impl AgentRuntime {
         // visible to every session. Per-session MCP servers supplied via
         // `session/new` are connected separately by the session-owned MCP
         // context in the ACP dispatcher.
+        let non_public = config.resolve_network_mode() != clawde_core::NetworkMode::Public;
         let mcp_manager = build_mcp_manager(&config, &settings, &working_dir).await;
 
         // Build tools: built-ins + AgentTool + trusted configured MCP tools.
         // MCP wrappers are treated as network-capable and are omitted in
-        // isolated Ollama mode, matching the CLI registry boundary.
-        let network_blocked = clawde_core::network_isolation_enabled(&config);
+        // offline/private network modes, matching the CLI registry boundary.
         let mut tools = builtin_tools_for_config(&config);
         let agent_allowed = config.allowed_tools.is_empty()
             || config
@@ -139,27 +142,30 @@ impl AgentRuntime {
             .disallowed_tools
             .iter()
             .any(|name| name.eq_ignore_ascii_case(clawde_core::constants::TOOL_NAME_AGENT));
-        if agent_allowed && !agent_denied && !network_blocked {
+        if agent_allowed && !agent_denied && !non_public {
             tools.push(Box::new(clawde_query::AgentTool::default()));
         }
-        if !network_blocked {
-            if let Some(manager) = &mcp_manager {
-                tools.extend(
-                    clawde_tools::mcp_tool_wrappers(manager.clone())
-                        .into_iter()
-                        .filter(|tool| {
-                            (config.allowed_tools.is_empty()
-                                || config
-                                    .allowed_tools
-                                    .iter()
-                                    .any(|name| name.eq_ignore_ascii_case(tool.name())))
-                                && !config
-                                    .disallowed_tools
-                                    .iter()
-                                    .any(|name| name.eq_ignore_ascii_case(tool.name()))
-                        }),
-                );
-            }
+        if let Some(manager) = &mcp_manager {
+            tools.extend(
+                clawde_tools::mcp_tool_wrappers(manager.clone())
+                    .into_iter()
+                    .filter(|tool| {
+                        !clawde_core::network_mode_blocks_tool(
+                            &config,
+                            tool.name(),
+                            tool.network_capable(),
+                            tool.available_in_ollama_isolated_mode(),
+                        ) && (config.allowed_tools.is_empty()
+                            || config
+                                .allowed_tools
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(tool.name())))
+                            && !config
+                                .disallowed_tools
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(tool.name()))
+                    }),
+            );
         }
         let tools = Arc::new(tools);
 
@@ -182,18 +188,19 @@ impl AgentRuntime {
 }
 
 fn builtin_tools_for_config(config: &Config) -> Vec<Box<dyn Tool>> {
-    let network_blocked = clawde_core::network_isolation_enabled(config);
     clawde_tools::all_tools()
         .into_iter()
         .filter(|tool| {
-            (!network_blocked
-                || !tool.network_capable()
-                || tool.available_in_ollama_isolated_mode())
-                && (config.allowed_tools.is_empty()
-                    || config
-                        .allowed_tools
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(tool.name())))
+            !clawde_core::network_mode_blocks_tool(
+                config,
+                tool.name(),
+                tool.network_capable(),
+                tool.available_in_ollama_isolated_mode(),
+            ) && (config.allowed_tools.is_empty()
+                || config
+                    .allowed_tools
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(tool.name())))
                 && !config
                     .disallowed_tools
                     .iter()
@@ -231,10 +238,20 @@ async fn build_mcp_manager(
             "Skipping untrusted project-defined MCP server(s) in ACP runtime"
         );
     }
-    if decision.allowed.is_empty() {
+    let startup_servers: Vec<clawde_core::config::McpServerConfig> =
+        match config.resolve_network_mode() {
+            clawde_core::NetworkMode::Public => decision.allowed,
+            clawde_core::NetworkMode::Private => decision
+                .allowed
+                .into_iter()
+                .filter(|server| server.allow_in_private)
+                .collect(),
+            clawde_core::NetworkMode::Offline => Vec::new(),
+        };
+    if startup_servers.is_empty() {
         return None;
     }
-    let mgr = Arc::new(clawde_mcp::McpManager::connect_all(&decision.allowed).await);
+    let mgr = Arc::new(clawde_mcp::McpManager::connect_all(&startup_servers).await);
     mgr.clone().spawn_notification_poll_loop();
     Some(mgr)
 }

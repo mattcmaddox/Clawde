@@ -2,8 +2,8 @@ use crate::backend::{McpBackendKind, McpClientBackend, McpClientSnapshot};
 use crate::transport;
 use crate::types::{
     CallToolResult, GetPromptResult, McpContent, McpPrompt, McpPromptArgument, McpResource,
-    McpTool, PromptMessage, PromptMessageContent, PromptsCapability, ResourceContents,
-    ResourcesCapability, ServerCapabilities, ServerInfo, ToolsCapability,
+    McpTool, McpToolAnnotations, PromptMessage, PromptMessageContent, PromptsCapability,
+    ResourceContents, ResourcesCapability, ServerCapabilities, ServerInfo, ToolsCapability,
 };
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -775,6 +775,13 @@ fn convert_tool(tool: rmcp_model::Tool) -> McpTool {
         name: tool.name.into_owned(),
         description: tool.description.map(|description| description.into_owned()),
         input_schema: Value::Object((*tool.input_schema).clone()),
+        annotations: tool.annotations.map(|annotations| McpToolAnnotations {
+            title: annotations.title,
+            read_only_hint: annotations.read_only_hint,
+            destructive_hint: annotations.destructive_hint,
+            idempotent_hint: annotations.idempotent_hint,
+            open_world_hint: annotations.open_world_hint,
+        }),
     }
 }
 
@@ -941,6 +948,9 @@ mod tests {
             url: Some(url),
             server_type: "sse".to_string(),
             origin: Default::default(),
+            tools: vec![],
+            read_only_tools: vec![],
+            allow_in_private: false,
         }
     }
 
@@ -1079,7 +1089,12 @@ mod tests {
                 "tools": [{
                     "name": "echo",
                     "description": "Echo tool",
-                    "inputSchema": { "type": "object", "properties": {} }
+                    "inputSchema": { "type": "object", "properties": {} },
+                    "annotations": {
+                        "title": "Echo",
+                        "readOnlyHint": true,
+                        "openWorldHint": true
+                    }
                 }]
             }),
             "ping" => serde_json::json!({}),
@@ -1099,6 +1114,9 @@ mod tests {
             url: Some(url.clone()),
             server_type: "http".to_string(),
             origin: Default::default(),
+            tools: vec![],
+            read_only_tools: vec![],
+            allow_in_private: false,
         };
         let manager = crate::McpManager::connect_session(&[config])
             .await
@@ -1108,6 +1126,22 @@ mod tests {
             .server_catalog("local-http")
             .expect("catalog for connected server");
         assert_eq!(catalog.tool_count, 1, "must discover the echo tool");
+        let annotations = manager
+            .clients
+            .get("local-http")
+            .and_then(|client| client.tools.first())
+            .and_then(|tool| tool.annotations.as_ref())
+            .expect("tool annotations must be preserved");
+        assert_eq!(annotations.title.as_deref(), Some("Echo"));
+        assert_eq!(annotations.read_only_hint, Some(true));
+        assert_eq!(annotations.open_world_hint, Some(true));
+        let bindings = manager.try_tool_bindings().expect("exact bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].public_name, "local-http_echo");
+        assert!(
+            !bindings[0].read_only,
+            "server annotations alone must not grant read-only permission"
+        );
     }
 
     #[tokio::test]
@@ -1120,6 +1154,9 @@ mod tests {
             url: Some("https://192.168.1.1:8080/mcp".to_string()),
             server_type: "http".to_string(),
             origin: Default::default(),
+            tools: vec![],
+            read_only_tools: vec![],
+            allow_in_private: false,
         };
         let result = crate::McpManager::connect_session(&[config]).await;
         let Err(error) = result else {

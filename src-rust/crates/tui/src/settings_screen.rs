@@ -15,7 +15,7 @@ use clawde_core::config::{Config, PermissionMode, Settings};
 use clawde_core::constants::DEFAULT_MAX_TOKENS;
 use clawde_core::keybindings::UserKeybindings;
 use clawde_core::output_styles::{builtin_styles, find_style};
-use clawde_tools::web_search::check_backend_configured;
+use clawde_tools::web_search::check_backend_configured_with_settings;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -170,6 +170,8 @@ pub struct SettingsScreen {
     pub fallback_retries: String,
     /// Preferred web search backend.
     pub preferred_search_backend: String,
+    /// Comma-separated persisted SearXNG base URLs.
+    pub searxng_urls: String,
     /// Health warning message for the search backend (shown in description area).
     pub health_warning: String,
     /// Keybinding preset from keybindings.json ("default"/"vim"/"emacs").
@@ -266,6 +268,7 @@ impl SettingsScreen {
             health_poll_interval_secs: "300".to_string(),
             fallback_retries: "1".to_string(),
             preferred_search_backend: "auto".to_string(),
+            searxng_urls: String::new(),
             health_warning: String::new(),
             last_visible_rows: Cell::new(10),
             confirming_discard: false,
@@ -424,8 +427,9 @@ impl SettingsScreen {
             .map(|n| n.to_string())
             .unwrap_or_else(|| "0".to_string());
 
-        // Read preferred search backend from settings
+        // Read preferred search backend and SearXNG endpoints from settings.
         self.preferred_search_backend = s.preferred_search_backend.clone();
+        self.searxng_urls = s.searxng_urls.join(", ");
 
         // Read Ollama options from provider config.
         let ollama_opts = effective_config
@@ -464,21 +468,11 @@ impl SettingsScreen {
             .label()
             .to_string();
 
-        // Sync the env var so web_search.rs respects the stored preference immediately.
-        let val = self.preferred_search_backend.trim();
-        if val == "auto" || val.is_empty() {
-            std::env::remove_var("PREFERRED_SEARCH_BACKEND");
-            self.health_warning.clear();
-        } else {
-            std::env::set_var("PREFERRED_SEARCH_BACKEND", val);
-            // Check if the selected backend is properly configured
-            match check_backend_configured(val) {
-                Ok(()) => self.health_warning.clear(),
-                Err(msg) => {
-                    self.health_warning = format!("Warning: {} not configured — {}", val, msg);
-                }
-            }
-        }
+        // Compute the health warning from effective settings. Do not mirror
+        // the preference into the process env: env is an explicit override and
+        // a settings edit must not outrank a project layer.
+        self.health_warning =
+            search_health_warning(&self.preferred_search_backend, &self.effective_snapshot);
     }
 
     /// Open the screen, loading the effective (global + project) view for the
@@ -920,6 +914,20 @@ impl SettingsScreen {
                     config.verify.container_image = image.clone();
                     self.settings_snapshot.config.verify.container_image = image;
                 }
+                "searxngUrls" => {
+                    let parsed: Vec<String> = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|url| !url.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    self.searxng_urls = parsed.join(", ");
+                    self.settings_snapshot.searxng_urls = parsed;
+                    self.health_warning = search_health_warning(
+                        &self.preferred_search_backend,
+                        &self.settings_snapshot,
+                    );
+                }
                 _ => {}
             }
         }
@@ -1043,6 +1051,19 @@ fn get_or_create_routing_json(config: &Config) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()))
 }
 
+/// Warning shown for the selected search backend. Reads persisted/env endpoint
+/// configuration through the shared resolver; never mutates the process env.
+fn search_health_warning(backend: &str, settings: &Settings) -> String {
+    let val = backend.trim();
+    if val.is_empty() || val == "auto" {
+        return String::new();
+    }
+    match check_backend_configured_with_settings(val, settings) {
+        Ok(()) => String::new(),
+        Err(msg) => format!("Warning: {} not configured — {}", val, msg),
+    }
+}
+
 // Extract a single setting's raw value (as stored) from a settings
 // snapshot. Returns the empty string when the setting is unset — the caller
 // distinguishes "unset" (default) from "customized" via [`default_value_for`].
@@ -1114,6 +1135,7 @@ fn value_from_settings(settings: &Settings, key: &str) -> String {
         "health_poll_interval_secs" => routing_u64_str(c, "health_poll_interval_secs"),
         "fallback_retries" => routing_u64_str(c, "fallback_retries"),
         "preferredSearchBackend" => settings.preferred_search_backend.clone(),
+        "searxngUrls" => settings.searxng_urls.join(", "),
         "fileInjectionEnabled" => c.file_injection_enabled.to_string(),
         "fileAutocompleteLimit" => c.file_autocomplete_limit.to_string(),
         "fileAutocompleteShowHiddenFiles" => c.file_autocomplete_show_hidden_files.to_string(),
@@ -1169,6 +1191,7 @@ fn default_value_for(key: &str) -> String {
         | "allowed_tools"
         | "disallowed_tools"
         | "ollama_default_host"
+        | "searxngUrls"
         | "keybinding_preset"
         | "verify_container_image"
         | "memory_max_tokens"
@@ -1491,6 +1514,16 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
                 options: vec!["auto", "searxng", "firecrawl", "duckduckgo"],
             },
             screen.preferred_search_backend.clone(),
+        ),
+        make_entry(
+            "searxngUrls",
+            "SearXNG URLs",
+            "Comma-separated SearXNG base URLs (http/https), tried in order. Used by the searxng backend and auto mode; SEARXNG_URL overrides this list.",
+            SECTION_INTERFACE,
+            String::new(),
+            SettingEffect::Immediate,
+            SettingKind::Text,
+            screen.searxng_urls.clone(),
         ),
         make_entry(
             "verbose",
@@ -2575,6 +2608,7 @@ fn reset_setting_to_default(screen: &mut SettingsScreen, config: &mut Config, ke
         "memory_autodream_min_hours" => c.memory.auto_dream_min_hours = None,
         "memory_autodream_min_importance_kb" => c.memory.auto_dream_min_importance_kb = None,
         "preferredSearchBackend" => s.preferred_search_backend = "auto".to_string(),
+        "searxngUrls" => s.searxng_urls.clear(),
         // Routing entries — remove from the routing JSON.
         "routing_strategy" => {
             c.provider_configs
@@ -2699,6 +2733,10 @@ fn reset_setting_to_default(screen: &mut SettingsScreen, config: &mut Config, ke
     screen.pending_changes.remove(key);
     // Propagate the reset value into the screen's display field.
     sync_screen_field(screen, key);
+    if matches!(key, "preferredSearchBackend" | "searxngUrls") {
+        let snapshot = screen.settings_snapshot.clone();
+        screen.health_warning = search_health_warning(&screen.preferred_search_backend, &snapshot);
+    }
 }
 
 /// After a reset writes the default value to `settings_snapshot`, mirror the
@@ -2748,6 +2786,7 @@ fn sync_screen_field(screen: &mut SettingsScreen, key: &str) {
             screen.refresh_memory_readout();
         }
         "preferredSearchBackend" => screen.preferred_search_backend = "auto".to_string(),
+        "searxngUrls" => screen.searxng_urls.clear(),
         "routing_strategy" => screen.routing_strategy = "auto".to_string(),
         "first_byte_timeout_secs" => screen.first_byte_timeout_secs = "0".to_string(),
         "staggered_probe" => screen.staggered_probe = true,
@@ -3025,26 +3064,8 @@ fn toggle_or_cycle_current(screen: &mut SettingsScreen, config: &mut Config) {
                     "preferredSearchBackend" => {
                         screen.preferred_search_backend = new_value.to_string();
                         screen.settings_snapshot.preferred_search_backend = new_value.to_string();
-                        // Also set the env var so it takes effect immediately.
-                        if new_value == "auto" {
-                            std::env::remove_var("PREFERRED_SEARCH_BACKEND");
-                        } else {
-                            std::env::set_var("PREFERRED_SEARCH_BACKEND", new_value);
-                        }
-                        // Check if the selected backend is properly configured
-                        if new_value != "auto" {
-                            match check_backend_configured(new_value) {
-                                Ok(()) => {
-                                    screen.health_warning = String::new();
-                                }
-                                Err(msg) => {
-                                    screen.health_warning =
-                                        format!("Warning: {} not configured — {}", new_value, msg);
-                                }
-                            }
-                        } else {
-                            screen.health_warning.clear();
-                        }
+                        let snapshot = screen.settings_snapshot.clone();
+                        screen.health_warning = search_health_warning(new_value, &snapshot);
                         let _ = screen.settings_snapshot.save_sync();
                     }
                     "ollama_num_ctx" => {
@@ -3288,6 +3309,7 @@ mod tests {
             "allowed_tools",
             "disallowed_tools",
             "preferredSearchBackend",
+            "searxngUrls",
             "ollama_auto_unload",
         ] {
             assert!(
@@ -3802,5 +3824,71 @@ mod tests {
         assert!(matches!(entry.kind, SettingKind::Text));
         assert_eq!(entry.value, "http://gpu-host.example:11434");
         assert_eq!(entry.section, SECTION_OLLAMA);
+    }
+
+    #[test]
+    fn searxng_urls_setting_persists_and_updates_warning_without_env_mutation() {
+        let _home = MemoryTestHome::acquire();
+        let mut screen = fresh_controlled_screen();
+        let mut config = Config::default();
+        let env_before = std::env::var_os("PREFERRED_SEARCH_BACKEND");
+
+        screen.preferred_search_backend = "searxng".to_string();
+        screen.settings_snapshot.preferred_search_backend = "searxng".to_string();
+        screen.pending_changes.insert(
+            "searxngUrls".to_string(),
+            " http://one.example:8765/ , http://two.example:8765 ".to_string(),
+        );
+        screen.apply_and_save(&mut config);
+
+        assert_eq!(
+            screen.settings_snapshot.searxng_urls,
+            vec![
+                "http://one.example:8765/".to_string(),
+                "http://two.example:8765".to_string()
+            ]
+        );
+        assert_eq!(
+            screen.searxng_urls,
+            "http://one.example:8765/, http://two.example:8765"
+        );
+        assert_eq!(screen.health_warning, "");
+        let persisted = Settings::load_sync().expect("settings load");
+        assert_eq!(
+            persisted.searxng_urls,
+            screen.settings_snapshot.searxng_urls
+        );
+        assert_eq!(std::env::var_os("PREFERRED_SEARCH_BACKEND"), env_before);
+
+        let entries = all_entries(&screen);
+        let entry = entries
+            .iter()
+            .find(|e| e.key == "searxngUrls")
+            .expect("searxngUrls entry");
+        assert_eq!(entry.section, SECTION_INTERFACE);
+        assert!(matches!(entry.kind, SettingKind::Text));
+        assert_eq!(
+            value_from_settings(&screen.settings_snapshot, "searxngUrls"),
+            "http://one.example:8765/, http://two.example:8765"
+        );
+
+        screen
+            .pending_changes
+            .insert("searxngUrls".to_string(), "  ".to_string());
+        screen.apply_and_save(&mut config);
+        assert!(screen.settings_snapshot.searxng_urls.is_empty());
+        let env_endpoint = std::env::var("SEARXNG_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .is_some();
+        if env_endpoint {
+            assert!(screen.health_warning.is_empty());
+        } else {
+            assert!(screen
+                .health_warning
+                .contains("Warning: searxng not configured"));
+            assert!(screen.health_warning.contains("searxngUrls"));
+        }
+        assert_eq!(std::env::var_os("PREFERRED_SEARCH_BACKEND"), env_before);
     }
 }

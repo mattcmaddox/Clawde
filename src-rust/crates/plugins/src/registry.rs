@@ -251,6 +251,9 @@ impl PluginRegistry {
                     server_type: mcp.server_type.clone(),
                     // Plugins are enabled explicitly by the user: trusted.
                     origin: Default::default(),
+                    tools: vec![],
+                    read_only_tools: vec![],
+                    allow_in_private: false,
                 });
             }
         }

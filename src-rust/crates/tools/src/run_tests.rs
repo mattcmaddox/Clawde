@@ -399,7 +399,7 @@ impl Tool for RunTestsTool {
             if !is_local_test_command(&command) {
                 return ToolResult::error_with_code(
                     ToolErrorCode::NetworkIsolationBlocked,
-                    "Ollama offline mode only permits a direct local test command ".to_string()
+                    "network offline mode only permits a direct local test command ".to_string()
                         + "(for example, `python3 -m pytest -q`); shell wrappers and "
                         + "arbitrary commands are blocked.",
                 );
@@ -407,7 +407,7 @@ impl Tool for RunTestsTool {
             if !network_isolation_available() {
                 return ToolResult::error_with_code(
                     ToolErrorCode::NetworkSandboxUnavailable,
-                    "Cannot run local tests in Ollama offline mode: no network ".to_string()
+                    "Cannot run local tests in network offline mode: no network ".to_string()
                         + "namespace backend (bwrap or unshare) is available.",
                 );
             }

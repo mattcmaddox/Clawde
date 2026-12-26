@@ -2806,28 +2806,49 @@ impl SlashCommand for SourcesCommand {
     fn help(&self) -> &str {
         "Usage: /sources\n\n\
          Shows which search backend was used for the most recent web search.\n\
-         The search backend is also shown in the footer as 'search:<backend>'.\n\n\
-         Possible backends: searxng, firecrawl, duckduckgo"
+         The search backend is also shown in the footer as 'search:<backend>'.\n\
+         Possible backends: searxng, firecrawl, duckduckgo\n\n\
+         SearXNG endpoints come from SEARXNG_URL (comma-separated env override) or the\n\
+         persisted searxngUrls setting. Strict privacy requires preferredSearchBackend\n\
+         set to searxng (or PREFERRED_SEARCH_BACKEND=searxng); auto can fall back to\n\
+         Firecrawl or DuckDuckGo, which do not use Tor."
     }
 
-    async fn execute(&self, _args: &str, _ctx: &mut CommandContext) -> CommandResult {
+    async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         let backend = clawde_tools::web_search::get_last_search_backend();
-        if backend.is_empty() {
-            CommandResult::Message(
-                "No web search has been performed yet in this session.\n\
-                 Backends: SearXNG, Firecrawl, DuckDuckGo (in order of priority)"
-                    .to_string(),
-            )
+        let settings = clawde_core::config::Settings::load_effective_sync(&ctx.working_dir);
+        let env_backend = std::env::var("PREFERRED_SEARCH_BACKEND").ok();
+        let env_url = std::env::var("SEARXNG_URL").ok();
+        let resolved = clawde_tools::web_search::resolve_search_config(
+            env_backend.as_deref(),
+            env_url.as_deref(),
+            &settings,
+        );
+        let preferred = resolved.preferred_backend.as_deref().unwrap_or("auto");
+        let endpoints = if resolved.searxng_urls.is_empty() {
+            "(none)".to_string()
         } else {
-            CommandResult::Message(format!(
-                "Last search backend used: {}\n\
-                 \n\
-                 The search backend is also shown in the footer as 'search:{backend}'.\n\
-                 Configure credentials via FIRECRAWL_API_KEY or /keys, and choose a backend via\n\
-                 PREFERRED_SEARCH_BACKEND or the persisted preferredSearchBackend setting.",
-                backend
-            ))
-        }
+            resolved.searxng_urls.join(", ")
+        };
+        let last = if backend.is_empty() {
+            "No web search has been performed yet in this session."
+        } else {
+            "Last search backend used: "
+        };
+        let mut message = if backend.is_empty() {
+            format!("{last}\n")
+        } else {
+            format!("{last}{backend}\nThe search backend is also shown in the footer as 'search:{backend}'.\n")
+        };
+        message.push_str(&format!(
+            "Configured preference: {preferred}\n\
+             SearXNG endpoints: {endpoints}\n\
+             Backends: SearXNG, Firecrawl, DuckDuckGo (auto tries them in that order).\n\
+             Strict privacy: set preferredSearchBackend=searxng and searxngUrls (or SEARXNG_URL);\n\
+             auto can fall back to Firecrawl or DuckDuckGo, which do not use Tor.\n\
+             Firecrawl keys: FIRECRAWL_API_KEY or /keys add firecrawl <key>."
+        ));
+        CommandResult::Message(message)
     }
 }
 
@@ -3083,8 +3104,9 @@ pub fn all_commands() -> Vec<Box<dyn SlashCommand>> {
         Box::new(ExtraUsageCommand),
         Box::new(ImageCommand),
         Box::new(FastCommand),
-        Box::new(OllamaModeCommand),
+        Box::new(OllamaCommand),
         Box::new(OnlineCommand),
+        Box::new(PrivateCommand),
         Box::new(OfflineCommand),
         Box::new(ThinkBackCommand),
         Box::new(ThinkBackPlayCommand),

@@ -124,14 +124,14 @@ pub use key_ring::{KeyRing, KeyStatus};
 
 // Re-export commonly used types at the crate root
 pub use config::{
-    builtin_managed_agent_presets, default_agents, is_ollama_network_blocked,
-    network_isolation_enabled, ollama_ctx_mismatch_warning_for_config, ollama_status,
-    ollama_status_for_config, ollama_unload_models, ollama_unload_models_for_config,
-    set_ollama_network_blocked, spawn_ollama_preload_for_config, spawn_ollama_unload,
+    builtin_managed_agent_presets, default_agents, is_network_blocked, network_isolation_enabled,
+    network_mode_blocks_tool, network_private_enabled, ollama_ctx_mismatch_warning_for_config,
+    ollama_status, ollama_status_for_config, ollama_unload_models, ollama_unload_models_for_config,
+    set_network_blocked, spawn_ollama_preload_for_config, spawn_ollama_unload,
     spawn_ollama_unload_for_config, strip_jsonc_comments, substitute_env_vars, AcpServerConfig,
     AgentDefinition, BudgetSplitPolicy, CommandTemplate, Config, FormatterConfig, GatewayConfig,
     GatewayVirtualKey, ManagedAgentConfig, ManagedAgentPreset, McpServerConfig, McpServerOrigin,
-    OllamaLoadedModel, OllamaMode, OllamaStatus, OutputFormat, PermissionMode, ProviderConfig,
+    NetworkMode, OllamaLoadedModel, OllamaStatus, OutputFormat, PermissionMode, ProviderConfig,
     Settings, SkillsConfig, Theme, VerifyConfig, VerifySandbox,
 };
 pub use error::{ClaudeError, Result};
@@ -1053,50 +1053,101 @@ pub mod config {
         ]
     }
 
-    // ---- OllamaMode -------------------------------------------------------
+    // ---- NetworkMode ------------------------------------------------------
 
-    /// Controls whether Ollama runs with full network tool access (Online) or
-    /// with network-capable tools blocked for local/LAN privacy (Isolated).
+    /// Session network policy. It is independent of the active model provider:
+    /// Ollama is only the inference backend, not the owner of tool egress.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
     #[serde(rename_all = "snake_case")]
-    pub enum OllamaMode {
-        /// Ollama is explicitly selected and may use network-capable tools.
+    pub enum NetworkMode {
+        /// No network-capable tools. Legacy name: `isolated`.
+        #[serde(alias = "isolated")]
+        Offline,
+        /// Direct network tools are allowed. Legacy name: `online`.
         #[default]
-        Online,
-        /// Ollama runs in isolation — only reachable via explicit
-        /// `--provider ollama`, never automatically selected in free-mode.
-        /// When isolated, network-capable tools (WebSearch, WebFetch) are
-        /// also blocked to prevent data leakage.
-        Isolated,
+        #[serde(alias = "online")]
+        Public,
+        /// Online mode for private search only: WebSearch must use strict
+        /// SearXNG, and every other network-capable tool is blocked.
+        Private,
+    }
+
+    impl NetworkMode {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                NetworkMode::Offline => "offline",
+                NetworkMode::Public => "public",
+                NetworkMode::Private => "private",
+            }
+        }
     }
 
     /// Global flag controlling whether network-level tool operations are
-    /// blocked.  Set by the `/ollama` toggle; read by
+    /// blocked. Set by network mode changes; read by
     /// [`PermissionManager::evaluate`] to auto-deny network-capable tool
-    /// operations.
-    static OLLAMA_NETWORK_BLOCKED: std::sync::atomic::AtomicBool =
+    /// operations in offline mode.
+    static NETWORK_BLOCKED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
     /// Set the global network block flag. When `true`, all network-capable
     /// tool operations are denied by the compatibility evaluator.
-    pub fn set_ollama_network_blocked(blocked: bool) {
-        OLLAMA_NETWORK_BLOCKED.store(blocked, std::sync::atomic::Ordering::SeqCst);
+    pub fn set_network_blocked(blocked: bool) {
+        NETWORK_BLOCKED.store(blocked, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Return `true` when network-level tool operations are blocked
-    /// (ollama is in isolated / offline mode).
-    pub fn is_ollama_network_blocked() -> bool {
-        OLLAMA_NETWORK_BLOCKED.load(std::sync::atomic::Ordering::Relaxed)
+    /// Return `true` when the process-global offline flag is set.
+    pub fn is_network_blocked() -> bool {
+        NETWORK_BLOCKED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Resolve network isolation for a session from its own configuration.
+    /// Resolve offline network isolation for a session from its own config.
     ///
     /// Session code must use this instead of the process-global compatibility
     /// flag: one TUI/ACP session must not change another session's tool policy.
-    /// Legacy APIs without a `Config` continue to use
-    /// [`is_ollama_network_blocked`] directly.
     pub fn network_isolation_enabled(config: &Config) -> bool {
-        config.resolve_ollama_mode() == OllamaMode::Isolated
+        config.resolve_network_mode() == NetworkMode::Offline
+    }
+
+    /// True when the session is in private online mode (SearXNG-only search).
+    pub fn network_private_enabled(config: &Config) -> bool {
+        config.resolve_network_mode() == NetworkMode::Private
+    }
+
+    /// Whether the session's network mode removes this tool from the active
+    /// set and blocks its dispatch. `offline_exception` is the tool's narrow
+    /// self-gated local exception (see `available_in_ollama_isolated_mode`).
+    /// Public allows every network-capable tool; offline blocks all of them;
+    /// private allows only WebSearch (which then requires strict SearXNG) and
+    /// tools from MCP servers that opted in with `allowInPrivate: true`.
+    pub fn network_mode_blocks_tool(
+        config: &Config,
+        tool_name: &str,
+        network_capable: bool,
+        offline_exception: bool,
+    ) -> bool {
+        if !network_capable || offline_exception {
+            return false;
+        }
+        match config.resolve_network_mode() {
+            NetworkMode::Public => false,
+            NetworkMode::Offline => true,
+            NetworkMode::Private => {
+                tool_name != crate::constants::TOOL_NAME_WEB_SEARCH
+                    && !mcp_tool_opted_in_for_private(config, tool_name)
+            }
+        }
+    }
+
+    /// True when `tool_name` is an MCP public tool name (`<server>_<tool>`)
+    /// of a server configured with `allowInPrivate: true`. Mirrors
+    /// `public_tool_name` in the MCP crate.
+    fn mcp_tool_opted_in_for_private(config: &Config, tool_name: &str) -> bool {
+        config.mcp_servers.iter().any(|server| {
+            server.allow_in_private
+                && tool_name
+                    .strip_prefix(server.name.as_str())
+                    .is_some_and(|rest| rest.starts_with('_'))
+        })
     }
 
     /// Fire-and-forget: unload the selected Ollama model from VRAM.
@@ -2527,6 +2578,16 @@ pub mod config {
         )]
         pub default_effort: Option<crate::effort::EffortLevel>,
         pub permission_mode: PermissionMode,
+        /// Session network policy (`offline` / `public` / `private`). It is
+        /// independent of the model provider; `None` falls back to a legacy
+        /// `provider_configs.ollama.options.mode` value.
+        #[serde(
+            default,
+            rename = "networkMode",
+            alias = "network_mode",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub network_mode: Option<NetworkMode>,
         /// Active mode preset name (e.g. `"careful"`, `"fast"`), applied to
         /// the effective config at session start and per-turn prompt guidance
         /// in the query loop. `None` = current behavior. Per project (project
@@ -2793,6 +2854,21 @@ pub mod config {
         /// servers loaded from a repo. See [`McpServerOrigin`].
         #[serde(skip)]
         pub origin: McpServerOrigin,
+        /// Remote tool names exposed by this server. Empty means all tools.
+        /// The allowlist narrows exposure only and applies to every origin.
+        #[serde(default)]
+        pub tools: Vec<String>,
+        /// Remote tool names granted read-only permission without approval.
+        /// Honored only for user-origin servers; project-origin configs ignore it.
+        #[serde(default, alias = "readOnlyTools")]
+        pub read_only_tools: Vec<String>,
+        /// Allow this server's tools in network private mode. Private mode
+        /// blocks network-capable tools by default; `allowInPrivate: true`
+        /// opts this server in. `private` is accepted as an alias. The server
+        /// is still subject to the normal permission checks, and `offline`
+        /// mode ignores this flag.
+        #[serde(default, rename = "allowInPrivate", alias = "private")]
+        pub allow_in_private: bool,
     }
 
     fn default_mcp_type() -> String {
@@ -3213,6 +3289,17 @@ pub mod config {
             rename = "preferredSearchBackend"
         )]
         pub preferred_search_backend: String,
+        /// Persisted SearXNG base URLs, tried in order. JSON `searxngUrls`
+        /// array or `searxngUrl` single string; an empty project list inherits
+        /// the global list. `SEARXNG_URL` remains an env override.
+        #[serde(
+            default,
+            rename = "searxngUrls",
+            alias = "searxng_urls",
+            alias = "searxngUrl",
+            deserialize_with = "deserialize_searxng_urls"
+        )]
+        pub searxng_urls: Vec<String>,
 
         /// ACP TCP server configuration (standalone or embedded).
         #[serde(default, rename = "acpServer")]
@@ -3225,6 +3312,30 @@ pub mod config {
 
     fn default_preferred_search_backend() -> String {
         "auto".to_string()
+    }
+
+    fn deserialize_searxng_urls<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            Many(Vec<String>),
+            One(String),
+        }
+        let value = Option::<OneOrMany>::deserialize(deserializer)?;
+        Ok(match value {
+            None => Vec::new(),
+            Some(OneOrMany::Many(urls)) => urls,
+            Some(OneOrMany::One(url)) => {
+                if url.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![url]
+                }
+            }
+        })
     }
 
     /// Configuration for the ACP TCP server (standalone or embedded).
@@ -3598,44 +3709,34 @@ pub mod config {
     }
 
     impl Config {
-        /// Resolve the Ollama connectivity mode from settings.
+        /// Resolve the session network policy.
         ///
-        /// Reads `provider_configs.ollama.options.mode` — `"online"` (the
-        /// default) or `"isolated"`. On an effective config (see
-        /// [`Settings::effective_config`]) a top-level
-        /// `providers.ollama.options.mode` is folded in when the nested key
-        /// is absent, so legacy hand-written settings keep working. Ollama is
-        /// never part of free-model routing and always requires explicit
-        /// provider selection.
-        pub fn resolve_ollama_mode(&self) -> OllamaMode {
+        /// `config.networkMode` is canonical. A legacy
+        /// `provider_configs.ollama.options.mode` is honored when the new key
+        /// is absent (old values `online`/`isolated` map to `public`/`offline`),
+        /// so an existing strict setting cannot silently become public. On an
+        /// effective config a top-level `providers.ollama.options.mode` is
+        /// folded in when the nested key is absent.
+        pub fn resolve_network_mode(&self) -> NetworkMode {
+            if let Some(mode) = self.network_mode {
+                return mode;
+            }
             self.provider_configs
                 .get("ollama")
                 .and_then(|cfg| cfg.options.get("mode"))
-                .and_then(|v| serde_json::from_value::<OllamaMode>(v.clone()).ok())
+                .and_then(|v| serde_json::from_value::<NetworkMode>(v.clone()).ok())
                 .unwrap_or_default()
         }
 
-        /// Automatic VRAM eviction is opt-in because an Ollama endpoint may
-        /// be shared by multiple Clawde instances or other applications.
-        /// Set the Ollama connectivity mode in the live config.
-        ///
-        /// The nested `provider_configs.ollama.options.mode` is the canonical
-        /// location. [`Settings::set_ollama_mode`] also clears any stale
-        /// top-level `providers.ollama.options.mode`; all persisting callers
-        /// use that setter.
-        pub fn set_ollama_mode(&mut self, mode: OllamaMode) {
-            let mode_val = match mode {
-                OllamaMode::Online => "online",
-                OllamaMode::Isolated => "isolated",
-            };
-            self.provider_configs
-                .entry("ollama".to_string())
-                .or_default()
-                .options
-                .insert(
-                    "mode".to_string(),
-                    serde_json::Value::String(mode_val.to_string()),
-                );
+        /// Set the session network policy in the live config and remove the
+        /// legacy Ollama-scoped mode keys so the two can never disagree.
+        /// [`Settings::set_network_mode`] also clears the top-level legacy
+        /// `providers.ollama.options.mode`.
+        pub fn set_network_mode(&mut self, mode: NetworkMode) {
+            self.network_mode = Some(mode);
+            if let Some(provider) = self.provider_configs.get_mut("ollama") {
+                provider.options.remove("mode");
+            }
         }
 
         pub fn ollama_auto_unload_enabled(&self) -> bool {
@@ -4631,19 +4732,14 @@ pub mod config {
             config
         }
 
-        /// Persist the Ollama connectivity mode to settings.
+        /// Persist the session network policy to settings.
         ///
-        /// The nested `config.provider_configs.ollama.options.mode` is the
-        /// canonical write target: every reader (CLI startup, ACP runtime,
-        /// tool policy) resolves the mode from the *effective* config, where
-        /// a nested key wins per-key over the top-level `providers` merge in
-        /// [`Settings::effective_config`]. Writing only the top-level key —
-        /// the historical behavior — was silently overridden on restart by a
-        /// stale nested `mode` from an older persist path or a hand edit, so
-        /// this setter also removes any stale top-level key to keep the two
-        /// locations from drifting.
-        pub fn set_ollama_mode(&mut self, mode: OllamaMode) {
-            self.config.set_ollama_mode(mode);
+        /// `config.networkMode` is canonical and no longer stored under the
+        /// Ollama provider. Legacy `mode` keys under `providers.ollama.options`
+        /// and `config.provider_configs.ollama.options` are removed so a stale
+        /// value cannot disagree with the user's choice.
+        pub fn set_network_mode(&mut self, mode: NetworkMode) {
+            self.config.set_network_mode(mode);
             if let Some(provider) = self.providers.get_mut("ollama") {
                 provider.options.remove("mode");
             }
@@ -4774,6 +4870,7 @@ pub mod config {
                 max_tokens: over.config.max_tokens.or(base.config.max_tokens),
                 default_effort: over.config.default_effort.or(base.config.default_effort),
                 permission_mode: over.config.permission_mode,
+                network_mode: over.config.network_mode.or(base.config.network_mode),
                 mode: over.config.mode.or(base.config.mode),
                 theme: over.config.theme,
                 output_style: over.config.output_style.or(base.config.output_style),
@@ -5011,6 +5108,11 @@ pub mod config {
                     over.preferred_search_backend.clone()
                 } else {
                     base.preferred_search_backend.clone()
+                },
+                searxng_urls: if over.searxng_urls.is_empty() {
+                    base.searxng_urls
+                } else {
+                    over.searxng_urls
                 },
                 acp_server: if over.acp_server.enabled {
                     over.acp_server.clone()
@@ -5253,6 +5355,61 @@ pub mod config {
         }
 
         #[test]
+        fn searxng_urls_parse_array_snake_case_alias_and_single_url() {
+            let array: Settings = serde_json::from_str(
+                r#"{"searxngUrls":["http://one.example:8765","https://two.example/searx/"]}"#,
+            )
+            .expect("camelCase array");
+            assert_eq!(
+                array.searxng_urls,
+                vec!["http://one.example:8765", "https://two.example/searx/"]
+            );
+
+            let snake: Settings =
+                serde_json::from_str(r#"{"searxng_urls":["http://snake.example:8765"]}"#)
+                    .expect("snake_case alias");
+            assert_eq!(snake.searxng_urls, vec!["http://snake.example:8765"]);
+
+            let single: Settings =
+                serde_json::from_str(r#"{"searxngUrl":"http://single.example:8765/"}"#)
+                    .expect("single URL string");
+            assert_eq!(single.searxng_urls, vec!["http://single.example:8765/"]);
+
+            let missing: Settings = serde_json::from_str("{}").expect("missing defaults empty");
+            assert!(missing.searxng_urls.is_empty());
+            let null: Settings =
+                serde_json::from_str(r#"{"searxngUrls":null}"#).expect("null defaults empty");
+            assert!(null.searxng_urls.is_empty());
+        }
+
+        #[test]
+        fn merge_searxng_urls_project_nonempty_overrides_and_empty_inherits() {
+            let base = Settings {
+                searxng_urls: vec!["http://global.example:8765".to_string()],
+                ..Default::default()
+            };
+
+            let project = Settings {
+                preferred_search_backend: "auto".to_string(),
+                ..Default::default()
+            };
+            let inherited = Settings::merge(base.clone(), project);
+            assert_eq!(inherited.searxng_urls, base.searxng_urls);
+
+            let project = Settings {
+                searxng_urls: vec!["https://project.example/searx".to_string()],
+                preferred_search_backend: "firecrawl".to_string(),
+                ..Default::default()
+            };
+            let overridden = Settings::merge(base, project);
+            assert_eq!(
+                overridden.searxng_urls,
+                vec!["https://project.example/searx".to_string()]
+            );
+            assert_eq!(overridden.preferred_search_backend, "firecrawl");
+        }
+
+        #[test]
         fn ollama_status_payload_parses_vram_fields() {
             let payload: OllamaPsResponse = serde_json::from_value(serde_json::json!({
                 "models": [{
@@ -5319,43 +5476,47 @@ pub mod config {
         }
 
         #[test]
-        fn set_ollama_mode_persists_to_nested_and_clears_stale_top_level() {
+        fn set_network_mode_persists_to_config_and_clears_legacy_keys() {
             let mut settings = Settings::default();
-            // A stale top-level `mode` from an older persist path must not
-            // survive a write: it would win the effective-config merge over
-            // every future top-level write and silently revert the user's
-            // choice after restart.
+            // Stale legacy Ollama-scoped mode keys must not survive a write:
+            // they would win the effective-config fallback and silently revert
+            // the user's choice after restart.
             settings
                 .providers
                 .entry("ollama".to_string())
                 .or_default()
                 .options
                 .insert("mode".to_string(), serde_json::json!("isolated"));
-
-            settings.set_ollama_mode(OllamaMode::Online);
-
-            let nested = settings
+            settings
                 .config
                 .provider_configs
-                .get("ollama")
-                .and_then(|c| c.options.get("mode"))
-                .and_then(|v| v.as_str().map(str::to_owned));
-            assert_eq!(nested.as_deref(), Some("online"));
+                .entry("ollama".to_string())
+                .or_default()
+                .options
+                .insert("mode".to_string(), serde_json::json!("isolated"));
+
+            settings.set_network_mode(NetworkMode::Private);
+
+            assert_eq!(settings.config.network_mode, Some(NetworkMode::Private));
             assert!(settings
                 .providers
                 .get("ollama")
                 .and_then(|c| c.options.get("mode"))
                 .is_none());
+            assert!(settings
+                .config
+                .provider_configs
+                .get("ollama")
+                .and_then(|c| c.options.get("mode"))
+                .is_none());
             assert_eq!(
-                settings.effective_config().resolve_ollama_mode(),
-                OllamaMode::Online
+                settings.effective_config().resolve_network_mode(),
+                NetworkMode::Private
             );
         }
 
         #[test]
-        fn stale_nested_mode_no_longer_reverts_a_new_top_level_write() {
-            // The P2 regression: an old nested `mode` must not shadow the
-            // value the user just persisted.
+        fn legacy_network_modes_map_to_offline_and_public() {
             let mut settings = Settings::default();
             settings
                 .config
@@ -5364,12 +5525,21 @@ pub mod config {
                 .or_default()
                 .options
                 .insert("mode".to_string(), serde_json::json!("isolated"));
-
-            settings.set_ollama_mode(OllamaMode::Online);
-
             assert_eq!(
-                settings.effective_config().resolve_ollama_mode(),
-                OllamaMode::Online
+                settings.effective_config().resolve_network_mode(),
+                NetworkMode::Offline
+            );
+
+            settings
+                .config
+                .provider_configs
+                .entry("ollama".to_string())
+                .or_default()
+                .options
+                .insert("mode".to_string(), serde_json::json!("online"));
+            assert_eq!(
+                settings.effective_config().resolve_network_mode(),
+                NetworkMode::Public
             );
         }
 
@@ -5387,9 +5557,87 @@ pub mod config {
                 .insert("mode".to_string(), serde_json::json!("isolated"));
 
             assert_eq!(
-                settings.effective_config().resolve_ollama_mode(),
-                OllamaMode::Isolated
+                settings.effective_config().resolve_network_mode(),
+                NetworkMode::Offline
             );
+        }
+
+        #[test]
+        fn network_mode_tool_policy_allows_only_websearch_in_private() {
+            let mut config = Config {
+                network_mode: Some(NetworkMode::Private),
+                ..Default::default()
+            };
+            assert!(!crate::network_mode_blocks_tool(
+                &config,
+                "WebSearch",
+                true,
+                false
+            ));
+            assert!(crate::network_mode_blocks_tool(
+                &config, "WebFetch", true, false
+            ));
+            assert!(crate::network_mode_blocks_tool(
+                &config, "Bash", true, false
+            ));
+            assert!(crate::network_mode_blocks_tool(
+                &config,
+                "searxng_web_url_read",
+                true,
+                false
+            ));
+            let mut opted_in = config.clone();
+            opted_in.mcp_servers.push(McpServerConfig {
+                name: "searxng".to_string(),
+                command: None,
+                args: vec![],
+                env: std::collections::HashMap::new(),
+                url: Some("http://192.168.1.55:3008/mcp".to_string()),
+                server_type: "http".to_string(),
+                origin: McpServerOrigin::User,
+                tools: vec![],
+                read_only_tools: vec![],
+                allow_in_private: true,
+            });
+            assert!(!crate::network_mode_blocks_tool(
+                &opted_in,
+                "searxng_web_url_read",
+                true,
+                false
+            ));
+            assert!(crate::network_mode_blocks_tool(
+                &opted_in,
+                "other_web_url_read",
+                true,
+                false
+            ));
+            config = opted_in;
+            config.network_mode = Some(NetworkMode::Offline);
+            assert!(crate::network_mode_blocks_tool(
+                &config,
+                "WebSearch",
+                true,
+                false
+            ));
+            assert!(!crate::network_mode_blocks_tool(
+                &config, "RunTests", true, true
+            ));
+            config.network_mode = Some(NetworkMode::Public);
+            assert!(!crate::network_mode_blocks_tool(
+                &config, "WebFetch", true, false
+            ));
+        }
+
+        #[test]
+        fn mcp_server_allow_in_private_accepts_camel_and_short_alias() {
+            let camel: McpServerConfig =
+                serde_json::from_str(r#"{"name":"s","allowInPrivate":true}"#).unwrap();
+            assert!(camel.allow_in_private);
+            let short: McpServerConfig =
+                serde_json::from_str(r#"{"name":"s","private":true}"#).unwrap();
+            assert!(short.allow_in_private);
+            let defaulted: McpServerConfig = serde_json::from_str(r#"{"name":"s"}"#).unwrap();
+            assert!(!defaulted.allow_in_private);
         }
 
         /// A config whose active provider is Ollama, with the given knobs in
@@ -7624,7 +7872,7 @@ pub mod permissions {
                 path,
                 working_dir,
                 allowed_roots,
-                crate::config::is_ollama_network_blocked(),
+                crate::config::is_network_blocked(),
             )
         }
 
@@ -8448,7 +8696,7 @@ pub mod permissions {
 
         #[test]
         fn isolated_mode_denies_network_tools_even_with_bypass() {
-            crate::config::set_ollama_network_blocked(true);
+            crate::config::set_network_blocked(true);
             let m = mgr(PermissionMode::BypassPermissions);
             assert_eq!(
                 m.evaluate("WebSearch", "search the web", None, None, &[]),
@@ -8458,7 +8706,7 @@ pub mod permissions {
                 m.evaluate("WebFetch", "fetch a URL", None, None, &[]),
                 PermissionDecision::Deny
             );
-            crate::config::set_ollama_network_blocked(false);
+            crate::config::set_network_blocked(false);
         }
 
         #[test]
@@ -10761,6 +11009,9 @@ mod tests {
             url: None,
             server_type: "stdio".to_string(),
             origin: McpServerOrigin::User,
+            tools: vec![],
+            read_only_tools: vec![],
+            allow_in_private: false,
         });
         let json = serde_json::to_string_pretty(&project).unwrap();
         assert!(

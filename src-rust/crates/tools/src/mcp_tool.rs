@@ -25,8 +25,12 @@ impl Tool for McpToolWrapper {
     }
 
     fn permission_level(&self) -> PermissionLevel {
-        // MCP tools may launch external processes or make network requests.
-        PermissionLevel::Execute
+        if self.binding.read_only {
+            PermissionLevel::ReadOnly
+        } else {
+            // MCP tools may launch external processes or make network requests.
+            PermissionLevel::Execute
+        }
     }
 
     fn network_capable(&self) -> bool {
@@ -42,14 +46,24 @@ impl Tool for McpToolWrapper {
     }
 
     fn contract(&self) -> ToolContract {
-        // MCP servers are third-party integrations with unknown side effects.
-        // Never retry automatically and treat their output as external data.
-        ToolContract {
-            mutation: ToolMutation::Mutating,
-            idempotency: ToolIdempotency::NonIdempotent,
-            retry_safety: ToolRetrySafety::NeverRetry,
-            approval: ToolApprovalRequirement::Required,
-            workspace_scope: ToolWorkspaceScope::Network,
+        if self.binding.read_only {
+            ToolContract {
+                mutation: ToolMutation::ReadOnly,
+                idempotency: ToolIdempotency::Idempotent,
+                retry_safety: ToolRetrySafety::RetrySafe,
+                approval: ToolApprovalRequirement::NotRequired,
+                workspace_scope: ToolWorkspaceScope::Network,
+            }
+        } else {
+            // MCP servers are third-party integrations with unknown side effects.
+            // Never retry automatically and treat their output as external data.
+            ToolContract {
+                mutation: ToolMutation::Mutating,
+                idempotency: ToolIdempotency::NonIdempotent,
+                retry_safety: ToolRetrySafety::NeverRetry,
+                approval: ToolApprovalRequirement::Required,
+                workspace_scope: ToolWorkspaceScope::Network,
+            }
         }
     }
 
@@ -65,7 +79,7 @@ impl Tool for McpToolWrapper {
                 error.to_string(),
             );
         }
-        if let Err(error) = ctx.check_permission_for_tool(self, &desc, false) {
+        if let Err(error) = ctx.check_permission_for_tool(self, &desc, self.binding.read_only) {
             return ToolResult::error_with_code(ToolErrorCode::PermissionDenied, error.to_string());
         }
 
@@ -135,8 +149,8 @@ pub fn mcp_tool_wrappers(manager: Arc<clawde_mcp::McpManager>) -> Vec<Box<dyn To
 mod tests {
     use super::{mcp_tool_wrappers, McpToolWrapper};
     use crate::{
-        Tool, ToolApprovalRequirement, ToolErrorCode, ToolIdempotency, ToolMutation,
-        ToolRetrySafety, ToolWorkspaceScope,
+        PermissionLevel, Tool, ToolApprovalRequirement, ToolContext, ToolErrorCode,
+        ToolIdempotency, ToolMutation, ToolRetrySafety, ToolWorkspaceScope,
     };
     use clawde_core::types::ToolDefinition;
     use std::sync::Arc;
@@ -172,6 +186,7 @@ mod tests {
                     description: "test".to_string(),
                     input_schema: serde_json::json!({"type": "object"}),
                 },
+                read_only: false,
             },
             manager: Arc::new(clawde_mcp::McpManager::new()),
         };
@@ -209,5 +224,98 @@ mod tests {
         assert_eq!(images[0].source_type, "base64");
         assert_eq!(images[0].media_type.as_deref(), Some("image/png"));
         assert_eq!(images[0].data.as_deref(), Some("AAAA"));
+    }
+
+    fn test_wrapper(read_only: bool) -> McpToolWrapper {
+        McpToolWrapper {
+            binding: clawde_mcp::McpToolBinding {
+                public_name: "searxng_web_url_read".to_string(),
+                server_name: "searxng".to_string(),
+                remote_name: "web_url_read".to_string(),
+                definition: ToolDefinition {
+                    name: "searxng_web_url_read".to_string(),
+                    description: "test".to_string(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+                read_only,
+            },
+            manager: Arc::new(clawde_mcp::McpManager::new()),
+        }
+    }
+
+    fn test_context(mode: clawde_core::config::PermissionMode) -> ToolContext {
+        let mut ctx = crate::test_support::allow_all_context(std::env::temp_dir());
+        ctx.permission_mode = mode.clone();
+        ctx.permission_handler = Arc::new(clawde_core::permissions::AutoPermissionHandler { mode });
+        ctx.non_interactive = true;
+        ctx
+    }
+
+    #[test]
+    fn declared_read_only_wrapper_reports_read_only_contract_without_approval() {
+        let wrapper = test_wrapper(true);
+        assert_eq!(wrapper.permission_level(), PermissionLevel::ReadOnly);
+        assert!(wrapper.network_capable());
+        assert!(wrapper.self_gates());
+        let contract = wrapper.contract();
+        assert_eq!(contract.mutation, ToolMutation::ReadOnly);
+        assert_eq!(contract.idempotency, ToolIdempotency::Idempotent);
+        assert_eq!(contract.retry_safety, ToolRetrySafety::RetrySafe);
+        assert_eq!(contract.approval, ToolApprovalRequirement::NotRequired);
+        assert_eq!(contract.workspace_scope, ToolWorkspaceScope::Network);
+        assert!(contract.permits_automatic_retry());
+
+        let undeclared = test_wrapper(false);
+        assert_eq!(undeclared.permission_level(), PermissionLevel::Execute);
+        assert_eq!(undeclared.contract().mutation, ToolMutation::Mutating);
+    }
+
+    #[tokio::test]
+    async fn declared_read_only_tool_passes_plan_and_headless_permission_then_runs() {
+        use clawde_core::config::PermissionMode;
+
+        let wrapper = test_wrapper(true);
+        for mode in [PermissionMode::Plan, PermissionMode::Default] {
+            let label = format!("{mode:?}");
+            let ctx = test_context(mode);
+            let result = wrapper
+                .execute(serde_json::json!({"url": "https://example.com"}), &ctx)
+                .await;
+            assert_eq!(
+                result.error_code,
+                Some(ToolErrorCode::ExecutionFailed),
+                "declared read-only tool must pass permission in {} and reach the call",
+                label
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn undeclared_tool_is_still_denied_in_plan_mode() {
+        use clawde_core::config::PermissionMode;
+
+        let wrapper = test_wrapper(false);
+        let ctx = test_context(PermissionMode::Plan);
+        let result = wrapper
+            .execute(serde_json::json!({"url": "https://example.com"}), &ctx)
+            .await;
+        assert_eq!(result.error_code, Some(ToolErrorCode::PermissionDenied));
+    }
+
+    #[tokio::test]
+    async fn declared_read_only_tool_is_still_blocked_by_network_isolation() {
+        use clawde_core::config::{NetworkMode, PermissionMode};
+
+        let wrapper = test_wrapper(true);
+        let mut ctx = test_context(PermissionMode::Default);
+        ctx.config.set_network_mode(NetworkMode::Offline);
+        let result = wrapper
+            .execute(serde_json::json!({"url": "https://example.com"}), &ctx)
+            .await;
+        assert_eq!(
+            result.error_code,
+            Some(ToolErrorCode::NetworkIsolationBlocked),
+            "network isolation must still block declared read-only MCP tools"
+        );
     }
 }

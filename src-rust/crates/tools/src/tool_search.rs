@@ -92,15 +92,17 @@ fn one_line(desc: &str) -> String {
 /// Build the searchable catalog from the live tool registry plus supplements.
 fn build_catalog(ctx: &ToolContext) -> Vec<CatalogEntry> {
     let tool_is_active = |tool: &dyn Tool| {
-        (!clawde_core::network_isolation_enabled(&ctx.config)
-            || !tool.network_capable()
-            || tool.available_in_ollama_isolated_mode())
-            && (ctx.config.allowed_tools.is_empty()
-                || ctx
-                    .config
-                    .allowed_tools
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(tool.name())))
+        !clawde_core::network_mode_blocks_tool(
+            &ctx.config,
+            tool.name(),
+            tool.network_capable(),
+            tool.available_in_ollama_isolated_mode(),
+        ) && (ctx.config.allowed_tools.is_empty()
+            || ctx
+                .config
+                .allowed_tools
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(tool.name())))
             && !ctx
                 .config
                 .disallowed_tools
@@ -118,7 +120,7 @@ fn build_catalog(ctx: &ToolContext) -> Vec<CatalogEntry> {
         .collect();
 
     for (name, desc) in SUPPLEMENTAL_TOOLS {
-        let agent_available = !clawde_core::network_isolation_enabled(&ctx.config)
+        let agent_available = ctx.config.resolve_network_mode() == clawde_core::NetworkMode::Public
             && (ctx.config.allowed_tools.is_empty()
                 || ctx
                     .config
