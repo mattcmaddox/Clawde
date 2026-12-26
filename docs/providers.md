@@ -744,10 +744,13 @@ clawde --provider ollama --model llama3.2 "explain this code"
 - `/ollama status` reports loaded models and the VRAM sizes reported by
   Ollama (headless-safe text output).
 - `/online`, `/private`, and `/offline` are top-level quick switches for the
-  session network mode (public, private search, offline). `/ollama public`,
-  `/ollama private`, `/ollama offline` (plus legacy `online`/`isolated`)
-  apply and persist the same mode immediately, in both the TUI and headless
-  slash-command execution.
+  session network mode (public, private search, offline). `/network` opens
+  the TUI Network & search panel (network mode, web search backend, SearXNG
+  endpoints; also Alt+Shift+S), and `/network public|private|offline|status`,
+  `/network backend <name>`, and `/network searxng <urls|clear>` work headless.
+  `/ollama public`, `/ollama private`, `/ollama offline` (plus legacy
+  `online`/`isolated`) apply and persist the same mode immediately, in both
+  the TUI and headless slash-command execution.
 - `/ollama refresh` re-probes the configured host and reopens the model
   list.
 - `/ollama discover` runs a bounded LAN scan for Ollama servers (never
@@ -915,9 +918,12 @@ explicit-selection provider for local/LAN models. The session network policy
   MCP tools) and blocks them at dispatch, including with
   `--dangerously-skip-permissions`. Legacy name: `isolated`.
 
-Toggle with `/online` (public), `/private`, `/offline`, `/ollama …`, or the
-Mode row in the Ollama screen. Inference remains available through the
-configured endpoint in every mode. Offline mode also removes shell/interpreter
+Toggle with `/online` (public), `/private`, `/offline`, `/ollama …`, the Mode
+row in the Ollama screen, the Network mode row in `/settings`, or the Network
+& search panel (`/network`, also Alt+Shift+S). The panel also selects the web
+search backend and edits SearXNG endpoints; the footer shows
+`search:searxng (strict)` in private mode. Inference remains available through
+the configured endpoint in every mode. Offline mode also removes shell/interpreter
 execution, sub-agents, LSP/MCP resources, test/lint commands, and configured
 formatter subprocesses; use an OS/container firewall as defense in depth for a
 strict air gap.

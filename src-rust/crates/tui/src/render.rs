@@ -1039,6 +1039,14 @@ pub fn render_app(frame: &mut Frame, app: &App) {
     if app.mode_panel.visible {
         render_mode_panel(frame, &app.mode_panel, size);
     }
+    // Network & search overlay
+    if app.network_search_panel.visible {
+        crate::network_search_panel::render_network_search_panel(
+            frame,
+            &app.network_search_panel,
+            size,
+        );
+    }
     // Theme creator overlay
     if app.theme_creator.visible {
         render_theme_creator(frame, &app.theme_creator, size);
@@ -4356,15 +4364,30 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ));
         }
 
-        // Last search backend indicator — shows which search backend was used.
-        let search_backend = clawde_tools::web_search::get_last_search_backend();
+        // Search backend indicator: shows the forced strict SearXNG backend
+        // in private mode, otherwise the backend used by the last web search.
+        let strict_private = app.network_mode == clawde_core::NetworkMode::Private;
+        let search_backend = if strict_private {
+            "searxng".to_string()
+        } else {
+            clawde_tools::web_search::get_last_search_backend()
+        };
         if !search_backend.is_empty() {
             if !spans.is_empty() {
                 spans.push(Span::raw("  "));
             }
+            let label = if strict_private {
+                format!("search:{search_backend} (strict)")
+            } else {
+                format!("search:{search_backend}")
+            };
             spans.push(Span::styled(
-                format!("search:{search_backend}"),
-                Style::default().fg(Color::DarkGray),
+                label,
+                Style::default().fg(if strict_private {
+                    Color::Rgb(60, 160, 200)
+                } else {
+                    Color::DarkGray
+                }),
             ));
         }
 
@@ -7913,6 +7936,29 @@ mod ollama_indicator_tests {
         );
         assert!(!out.contains("net:public"));
         assert!(!out.contains("net:offline"));
+    }
+
+    #[test]
+    fn private_mode_shows_strict_searxng_footer_badge() {
+        let mut app = App::new(Config::default(), CostTracker::new());
+        app.network_mode = clawde_core::NetworkMode::Private;
+        app.status_message = Some("test".to_string());
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|f| render_app(f, &app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        assert!(
+            out.contains("search:searxng (strict)"),
+            "private mode footer should name the forced strict SearXNG backend: {out:?}"
+        );
     }
 
     #[test]

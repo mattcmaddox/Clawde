@@ -2519,6 +2519,7 @@ pub fn render_keybindings_overlay(
             "scrollDown" => "Scroll down",
             "openModelPicker" => "Model picker",
             "openModePicker" => "Mode picker",
+            "openNetworkSearch" => "Network & search",
             "openCommandPalette" => "Command palette",
             "openKatbanControls" => "Katban controls",
             "openOllamaConfig" => "Ollama config screen",

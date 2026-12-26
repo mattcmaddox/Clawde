@@ -168,6 +168,8 @@ pub struct SettingsScreen {
     pub health_poll_interval_secs: String,
     /// Whole-chain retries after all upstreams fail.
     pub fallback_retries: String,
+    /// Session network mode ("public", "private", "offline").
+    pub network_mode: String,
     /// Preferred web search backend.
     pub preferred_search_backend: String,
     /// Comma-separated persisted SearXNG base URLs.
@@ -267,6 +269,7 @@ impl SettingsScreen {
             upstream_5xx_cooldown_secs: "45".to_string(),
             health_poll_interval_secs: "300".to_string(),
             fallback_retries: "1".to_string(),
+            network_mode: "public".to_string(),
             preferred_search_backend: "auto".to_string(),
             searxng_urls: String::new(),
             health_warning: String::new(),
@@ -427,7 +430,9 @@ impl SettingsScreen {
             .map(|n| n.to_string())
             .unwrap_or_else(|| "0".to_string());
 
-        // Read preferred search backend and SearXNG endpoints from settings.
+        // Read the session network mode, preferred search backend, and
+        // SearXNG endpoints from settings.
+        self.network_mode = effective_config.resolve_network_mode().as_str().to_string();
         self.preferred_search_backend = s.preferred_search_backend.clone();
         self.searxng_urls = s.searxng_urls.join(", ");
 
@@ -1134,6 +1139,7 @@ fn value_from_settings(settings: &Settings, key: &str) -> String {
         "upstream_5xx_cooldown_secs" => routing_u64_str(c, "upstream_5xx_cooldown_secs"),
         "health_poll_interval_secs" => routing_u64_str(c, "health_poll_interval_secs"),
         "fallback_retries" => routing_u64_str(c, "fallback_retries"),
+        "networkMode" => settings.config.resolve_network_mode().as_str().to_string(),
         "preferredSearchBackend" => settings.preferred_search_backend.clone(),
         "searxngUrls" => settings.searxng_urls.join(", "),
         "fileInjectionEnabled" => c.file_injection_enabled.to_string(),
@@ -1208,6 +1214,7 @@ fn default_value_for(key: &str) -> String {
         "permission_mode" => "default".to_string(),
         "verify_sandbox" => "direct".to_string(),
         "output_format" => "text".to_string(),
+        "networkMode" => "public".to_string(),
         "preferredSearchBackend" => "auto".to_string(),
         "fileAutocompleteLimit" => "15".to_string(),
         "fileInjectionMaxSize" => "100".to_string(),
@@ -1504,9 +1511,21 @@ fn all_entries(screen: &SettingsScreen) -> Vec<SettingsEntry> {
             screen.output_format.clone(),
         ),
         make_entry(
+            "networkMode",
+            "Network mode",
+            "Session network policy: public (all network tools allowed), private (WebSearch via strict SearXNG only; WebFetch, shell, MCP and other network tools blocked), offline (all network tools blocked).",
+            SECTION_INTERFACE,
+            "public".to_string(),
+            SettingEffect::Immediate,
+            SettingKind::Enum {
+                options: vec!["public", "private", "offline"],
+            },
+            screen.network_mode.clone(),
+        ),
+        make_entry(
             "preferredSearchBackend",
             "Search backend",
-            "Preferred web search backend (auto, searxng, firecrawl, duckduckgo).",
+            "Preferred web search backend (auto, searxng, firecrawl, duckduckgo). Private network mode forces SearXNG.",
             SECTION_INTERFACE,
             "auto".to_string(),
             SettingEffect::Immediate,
@@ -2561,6 +2580,17 @@ fn visual_line_for(filtered: &[&SettingsEntry], filtered_idx: usize) -> usize {
 /// override from `settings_snapshot` and re-saving. The row's origin tag flips
 /// from Global/Project → Default immediately.
 fn reset_setting_to_default(screen: &mut SettingsScreen, config: &mut Config, key: &str) {
+    if key == "networkMode" {
+        screen
+            .settings_snapshot
+            .set_network_mode(clawde_core::NetworkMode::Public);
+        config.set_network_mode(clawde_core::NetworkMode::Public);
+        let _ = screen.settings_snapshot.save_sync();
+        screen.settings_snapshot = Settings::load_sync().unwrap_or_default();
+        screen.pending_changes.remove(key);
+        screen.network_mode = "public".to_string();
+        return;
+    }
     let s = &mut screen.settings_snapshot;
     let c = &mut s.config;
     match key {
@@ -2785,6 +2815,7 @@ fn sync_screen_field(screen: &mut SettingsScreen, key: &str) {
             screen.memory_autodream_min_importance_kb = String::new();
             screen.refresh_memory_readout();
         }
+        "networkMode" => screen.network_mode = "public".to_string(),
         "preferredSearchBackend" => screen.preferred_search_backend = "auto".to_string(),
         "searxngUrls" => screen.searxng_urls.clear(),
         "routing_strategy" => screen.routing_strategy = "auto".to_string(),
@@ -3061,6 +3092,17 @@ fn toggle_or_cycle_current(screen: &mut SettingsScreen, config: &mut Config) {
                             .insert("routing".to_string(), routing);
                         let _ = screen.settings_snapshot.save_sync();
                     }
+                    "networkMode" => {
+                        let mode = match new_value {
+                            "private" => clawde_core::NetworkMode::Private,
+                            "offline" => clawde_core::NetworkMode::Offline,
+                            _ => clawde_core::NetworkMode::Public,
+                        };
+                        screen.network_mode = new_value.to_string();
+                        screen.settings_snapshot.set_network_mode(mode);
+                        config.set_network_mode(mode);
+                        let _ = screen.settings_snapshot.save_sync();
+                    }
                     "preferredSearchBackend" => {
                         screen.preferred_search_backend = new_value.to_string();
                         screen.settings_snapshot.preferred_search_backend = new_value.to_string();
@@ -3308,6 +3350,7 @@ mod tests {
             "permission_mode",
             "allowed_tools",
             "disallowed_tools",
+            "networkMode",
             "preferredSearchBackend",
             "searxngUrls",
             "ollama_auto_unload",
@@ -3824,6 +3867,72 @@ mod tests {
         assert!(matches!(entry.kind, SettingKind::Text));
         assert_eq!(entry.value, "http://gpu-host.example:11434");
         assert_eq!(entry.section, SECTION_OLLAMA);
+    }
+
+    #[test]
+    fn network_mode_setting_cycles_and_persists() {
+        let _home = MemoryTestHome::acquire();
+        let mut screen = fresh_controlled_screen();
+        screen.visible = true;
+        screen.search_query = "Network mode".to_string();
+        screen.selected_idx = 0;
+        let mut config = Config::default();
+        assert_eq!(screen.network_mode, "public");
+
+        handle_settings_key(
+            &mut screen,
+            &mut config,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            false,
+        );
+        assert_eq!(screen.network_mode, "private");
+        assert_eq!(
+            config.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .config
+                .resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        let entries = all_entries(&screen);
+        let entry = entries
+            .iter()
+            .find(|e| e.key == "networkMode")
+            .expect("networkMode entry");
+        assert!(entry.value.contains("private"));
+        assert_eq!(entry.section, SECTION_INTERFACE);
+        assert!(matches!(entry.kind, SettingKind::Enum { .. }));
+
+        handle_settings_key(
+            &mut screen,
+            &mut config,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            false,
+        );
+        assert_eq!(screen.network_mode, "offline");
+        assert_eq!(
+            config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
+        );
+        handle_settings_key(
+            &mut screen,
+            &mut config,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            false,
+        );
+        assert_eq!(screen.network_mode, "public");
     }
 
     #[test]

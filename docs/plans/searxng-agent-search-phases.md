@@ -1089,6 +1089,12 @@ Deferred / not verified:
   `/ollama public|online`, `/ollama private`, `/ollama isolated|offline`.
   The `/ollama` screen Mode row cycles Public → Private → Offline, and the
   footer badge reads `net:public` / `net:private` / `net:offline`.
+- TUI follow-up: `/network` (alias `/net`, also Alt+Shift+S) opens the Network
+  & search panel to pick the mode, web search backend, and SearXNG endpoints
+  in place; the `/settings` screen has a Network mode row, and private mode
+  shows `search:searxng (strict)` in the footer. Headless `/network` supports
+  `status`, `public|private|offline`, `backend <name>`, and
+  `searxng <urls|clear>`.
 - Ollama remains only the inference backend. Clawde sets per-request Ollama
   options and `keep_alive`, and preloads/unloads models; it does not edit the
   Ollama server's env, systemd unit, or Modelfiles.

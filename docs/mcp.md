@@ -202,6 +202,9 @@ SearXNG page reader available for private search, opt that one server in:
 
 Every other MCP server stays stopped in private mode unless it also sets
 `allowInPrivate: true`. Each call still passes the normal permission check.
+Switching network mode at runtime (`/network`, `/online`, `/private`,
+`/offline`, or the `/settings` Network mode row) reconnects the MCP runtime so
+the started servers match the new mode.
 
 ## The /mcp Command
 

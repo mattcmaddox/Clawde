@@ -9,7 +9,7 @@ This document is the complete reference for every slash command available in Cla
 1. [Command System Overview](#command-system-overview)
 2. [Session & Navigation](#session--navigation)
 3. [Streaming & Interrupts](#streaming--interrupts)
-4. [Model & Provider](#model--provider) — `/model`, `/models`, `/online`, `/private`, `/offline`, `/keys`, `/providers`, `/connect`, `/thinking`, `/effort`, `/advisor`, `/fast`, `/routing`, `/compare`
+4. [Model & Provider](#model--provider) — `/model`, `/models`, `/online`, `/private`, `/offline`, `/network`, `/keys`, `/providers`, `/connect`, `/thinking`, `/effort`, `/advisor`, `/fast`, `/routing`, `/compare`
 5. [Configuration & Settings](#configuration--settings) — `/config`, `/keybindings`, `/permissions`, `/autopilot`, `/hooks`, `/privacy-settings`, `/mcp`, `/output-style`, `/theme`, `/statusline`, `/vim`, `/voice`, `/terminal-setup`, `/mode`
 6. [Code & Git](#code--git) — `/commit`, `/diff`, `/undo`, `/review`, `/spec`, `/spec-mode`, `/spec-review`, `/security-review`, `/init`, `/search`
 7. [Search & Files](#search--files) — `/files`, `/context`
@@ -453,6 +453,26 @@ Quick-switch to offline network mode: all network-capable tools are blocked imme
 ```
 /offline
 ```
+
+---
+
+### /network
+
+**Aliases:** `net`
+
+Bare `/network` opens the interactive **Network & search** panel in the TUI (also `Alt+Shift+S`). It shows the three session network modes (Public, Private, Offline), the web search backend preference (Auto, SearXNG, Firecrawl, DuckDuckGo), and the SearXNG endpoint list. Use `j/k` or arrows to move, `Enter` to apply a mode or backend immediately, and `e` (or `Enter` on the endpoint row) to edit the comma-separated SearXNG URLs in place. Private mode forces strict SearXNG and warns when no endpoint is configured; the panel also shows environment overrides (`PREFERRED_SEARCH_BACKEND`, `SEARXNG_URL`) and the last backend used.
+
+Subcommands work in both TUI and headless mode:
+
+```
+/network status                    — show the current network and search configuration
+/network public | private | offline — apply and persist the session network mode
+/network backend <name>            — auto, searxng, firecrawl, or duckduckgo
+/network searxng <url[,url...]>    — set and persist SearXNG base URLs (http/https only)
+/network searxng clear             — remove saved SearXNG base URLs
+```
+
+Equivalent quick switches: `/online`, `/private`, `/offline`. The `/settings` screen also has a Network mode row.
 
 ---
 

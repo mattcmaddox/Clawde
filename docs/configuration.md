@@ -182,7 +182,10 @@ The mode is persisted at `config.networkMode`, and it is process-wide, so do
 not run conflicting modes in the same process. Quick switches are `/online`
 (`public`), `/private`, and `/offline`; `/ollama public|online`,
 `/ollama private`, and `/ollama isolated|offline` apply the same setting, and
-the `/ollama` screen cycles it in place. A legacy
+the `/ollama` screen cycles it in place. In the TUI, `/network` (or
+`Alt+Shift+S`) opens the Network & search panel with all three modes, the web
+search backend, and the SearXNG endpoints in one place; the settings screen
+(`/settings`) has a Network mode row too. A legacy
 `config.provider_configs.ollama.options.mode` (or top-level
 `providers.ollama.options.mode`) is still honored when `config.networkMode` is
 absent, with old values mapped `online` → `public` and `isolated` → `offline`;
@@ -265,7 +268,7 @@ See [Permission Modes](#permission-modes) for a full description of each value.
 | `preferredSearchBackend` | string | `"auto"` | Last-resort backend preference: `auto`, `searxng`, `firecrawl`, or `duckduckgo`. `PREFERRED_SEARCH_BACKEND` overrides it per process/session. `auto` tries SearXNG, Firecrawl, then DuckDuckGo and can fall back to non-Tor backends; set `searxng` for strict SearXNG-only search. |
 | `searxngUrls` | array of strings | `[]` | SearXNG base URLs tried in order. Each must be `http://` or `https://` without embedded credentials. A single `searxngUrl` string is accepted as an alias; `SEARXNG_URL` comma-separated env override wins. A non-empty project list overrides the global list; an empty project list inherits the global list. |
 
-Selecting `preferredSearchBackend` in `/settings` updates the warning immediately without mutating the process environment. `/sources` reports the last backend, the configured preference, and resolved SearXNG endpoints (never credentials).
+Selecting `preferredSearchBackend` in `/settings` updates the warning immediately without mutating the process environment. In the TUI, `/network` (or `Alt+Shift+S`) opens the Network & search panel to pick the backend and edit `searxngUrls` in place; the editor rejects non-http(s) URLs and URLs with credentials, query, or fragment. `/sources` reports the last backend, the configured preference, and resolved SearXNG endpoints (never credentials).
 
 ### Context compaction
 

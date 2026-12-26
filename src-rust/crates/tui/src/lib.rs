@@ -180,6 +180,7 @@ pub mod mode_panel;
 pub mod model_picker;
 /// Configurable provider/model menu (/models command).
 pub mod models_menu;
+pub mod network_search_panel;
 /// Notification / banner system.
 pub mod notifications;
 /// Modal dialog for configuring Ollama connection (host URL + model picker).

@@ -76,7 +76,7 @@ impl SlashCommand for McpCommand {
            /mcp prompts [server]       — list prompt templates from connected servers\n\
            /mcp get-prompt <server> <prompt> [key=value ...]  — expand a prompt template\n\n\
          To add/remove MCP servers, edit ~/.clawde/settings.json\n\
-         under the 'mcpServers' key.\n\
+         under config.mcp_servers.\n\
          Docs: https://docs.anthropic.com/claude-code/mcp"
     }
 
@@ -143,13 +143,16 @@ impl SlashCommand for McpCommand {
                 "No MCP servers configured.\n\n\
                  To add a MCP server, edit ~/.clawde/settings.json:\n\
                  {\n\
-                   \"mcpServers\": [\n\
-                     {\n\
-                       \"name\": \"my-server\",\n\
-                       \"command\": \"npx\",\n\
-                       \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/tmp\"]\n\
-                     }\n\
-                   ]\n\
+                   \"config\": {\n\
+                     \"mcp_servers\": [\n\
+                       {\n\
+                         \"name\": \"my-server\",\n\
+                         \"command\": \"npx\",\n\
+                         \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/tmp\"],\n\
+                         \"type\": \"stdio\"\n\
+                       }\n\
+                     ]\n\
+                   }\n\
                  }\n\n\
                  Docs: https://docs.anthropic.com/claude-code/mcp"
                     .to_string(),

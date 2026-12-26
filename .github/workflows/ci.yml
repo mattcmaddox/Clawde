@@ -23,7 +23,10 @@ on:
       # break how the code gets shipped, so it is worth a full run.
       - 'scripts/build.sh'
       - 'scripts/docker/**'
+      - 'npm/**'
+      - 'install.sh'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/npm-publish.yml'
   pull_request:
     branches: [main]
     paths:
@@ -46,7 +49,10 @@ on:
       # break how the code gets shipped, so it is worth a full run.
       - 'scripts/build.sh'
       - 'scripts/docker/**'
+      - 'npm/**'
+      - 'install.sh'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/npm-publish.yml'
 
 concurrency:
   group: ci-${{ github.ref }}

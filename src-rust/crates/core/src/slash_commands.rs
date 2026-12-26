@@ -116,6 +116,7 @@ pub const PROMPT_COMMANDS: &[PromptCommand] = &[
     PromptCommand { name: "online", description: "Switch to public network mode (network tools allowed)", category: "Model & Provider", tui_only: false },
     PromptCommand { name: "private", description: "Switch to private network mode (SearXNG-only WebSearch)", category: "Model & Provider", tui_only: false },
     PromptCommand { name: "offline", description: "Switch to offline network mode (network tools blocked)", category: "Model & Provider", tui_only: false },
+    PromptCommand { name: "network", description: "Open the network & search panel, or set network mode and web search options", category: "Model & Provider", tui_only: false },
     // Keep every visible executable command discoverable. This block is
     // intentionally explicit so adding a command without adding prompt
     // metadata fails the commands-crate registry audit.

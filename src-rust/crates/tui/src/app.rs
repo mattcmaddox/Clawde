@@ -15,7 +15,7 @@ use crate::model_picker::{EffortLevel, FreeTask, ModelPickerState};
 use crate::notifications::{NotificationKind, NotificationQueue};
 use crate::overlays::{
     GlobalSearchState, HelpEntry, HelpOverlay, HistorySearchOverlay, KeybindingsOverlayState,
-    RewindFlowOverlay, SelectorMessage,
+    PopupMessageKind, RewindFlowOverlay, SelectorMessage,
 };
 use crate::plugin_views::{PluginHintBanner, PluginListItem, PluginListState};
 use crate::prompt_input::{InputMode, PromptInputState, VimMode};
@@ -57,6 +57,16 @@ fn prompt_slash_commands() -> &'static [(&'static str, &'static str)] {
 
 fn help_command_category(name: &str) -> &'static str {
     clawde_core::slash_commands::prompt_command_category(name)
+}
+
+fn network_mode_status_label(mode: clawde_core::NetworkMode) -> &'static str {
+    match mode {
+        clawde_core::NetworkMode::Public => "public (network tools allowed)",
+        clawde_core::NetworkMode::Private => {
+            "private (WebSearch via SearXNG only; other network tools blocked)"
+        }
+        clawde_core::NetworkMode::Offline => "offline (network blocked)",
+    }
 }
 
 fn hierarchy_help_entries() -> Vec<HelpEntry> {
@@ -1599,6 +1609,8 @@ pub struct App {
     pub theme_screen: ThemeScreen,
     /// Mode-preset quick-pick overlay (/mode).
     pub mode_panel: crate::mode_panel::ModePanel,
+    /// Network & search panel (network mode, web search backend, SearXNG URLs).
+    pub network_search_panel: crate::network_search_panel::NetworkSearchPanel,
     pub rustail_editor: RustailEditor,
     /// Modal text editor for the project AGENTS.md (`/edit-agents`).
     pub agents_editor: TextEditor,
@@ -2462,6 +2474,7 @@ impl App {
             settings_screen: SettingsScreen::new(),
             theme_screen: ThemeScreen::new(),
             mode_panel: crate::mode_panel::ModePanel::new(),
+            network_search_panel: crate::network_search_panel::NetworkSearchPanel::new(),
             rustail_editor: RustailEditor::new(),
             agents_editor: TextEditor::new("AGENTS.md"),
             skills_editor: TextEditor::new("Skill"),
@@ -3797,39 +3810,172 @@ impl App {
         }
     }
 
+    /// Open the interactive Network & search panel on the current mode and
+    /// effective web-search settings.
+    fn open_network_search_panel(&mut self) {
+        if self.is_streaming {
+            return;
+        }
+        self.close_secondary_views();
+        self.dismiss_error_notifications();
+        let cwd = self
+            .current_dir
+            .as_deref()
+            .map(std::path::Path::new)
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let settings = Settings::load_effective_sync(cwd);
+        let last = clawde_tools::web_search::get_last_search_backend();
+        self.network_search_panel
+            .open(self.config.resolve_network_mode(), &settings, &last);
+    }
+
+    /// Update the live session config and runtime side effects after a network
+    /// mode change. Persistence is handled by the caller (`apply_network_mode`
+    /// or the settings screen, which already saved).
+    fn sync_network_mode_runtime(&mut self, mode: clawde_core::NetworkMode) {
+        let previous_mode = self.network_mode;
+        // Update the live session config. The CLI copies App.config into
+        // ToolContext before the next turn; without this, the global flag would
+        // be the only live signal and could leak one session's mode into
+        // another. `config.networkMode` is canonical.
+        self.config.set_network_mode(mode);
+        self.network_mode = mode;
+        // Sync the network-block flag so tools are denied immediately.
+        clawde_core::set_network_blocked(mode == clawde_core::NetworkMode::Offline);
+        // MCP startup is filtered by network mode (public starts all, private
+        // only `allowInPrivate`, offline none). Ask the runtime to rebuild the
+        // manager so a mode switch starts or stops servers to match the new
+        // boundary instead of reusing the startup-time set.
+        if previous_mode != mode && !self.config.mcp_servers.is_empty() {
+            self.pending_mcp_reconnect = true;
+        }
+        // Rebuild the free provider chain so the mode change takes effect
+        // immediately without a restart, and refresh the TUI's free-model
+        // upstream list so the status bar and /ctx-viz reflect the rebuilt
+        // chain.
+        self.refresh_free_provider();
+        self.status_message = Some(format!("Network mode: {}", network_mode_status_label(mode)));
+    }
+
     /// Apply a network mode immediately: update the live session config,
     /// persist to settings, rebuild the free chain, and sync the network-block
-    /// flag. Shared by `/online`, `/private`, `/offline` and `/ollama …`.
+    /// flag. Shared by `/online`, `/private`, `/offline`, `/network`, and
+    /// `/ollama …`.
     fn apply_network_mode(&mut self, mode: clawde_core::NetworkMode) {
-        // Update the live session config before persisting. The CLI copies
-        // App.config into ToolContext before the next turn; without this, the
-        // global flag would be the only live signal and could leak one
-        // session's mode into another. `config.networkMode` is the canonical
-        // persisted location (see `Settings::set_network_mode`).
-        self.config.set_network_mode(mode);
         // Persist to settings so the choice survives restarts. The setter
         // also clears legacy Ollama-scoped `mode` keys so they cannot
         // disagree with the user's choice.
         if let Ok(mut settings) = Settings::load_sync() {
             settings.set_network_mode(mode);
             let _ = settings.save_sync();
-            // Rebuild the free provider chain so the mode change takes effect
-            // immediately without a restart, and refresh the TUI's free-model
-            // upstream list so the status bar and /ctx-viz reflect the
-            // rebuilt chain.
-            self.refresh_free_provider();
         }
-        self.network_mode = mode;
-        // Sync the network-block flag so tools are denied immediately.
-        clawde_core::set_network_blocked(mode == clawde_core::NetworkMode::Offline);
-        let label = match mode {
-            clawde_core::NetworkMode::Public => "public (network tools allowed)",
-            clawde_core::NetworkMode::Private => {
-                "private (WebSearch via SearXNG only; other network tools blocked)"
+        self.sync_network_mode_runtime(mode);
+    }
+
+    /// Persist the preferred web search backend (global settings) and mirror
+    /// the result into the Network & search panel.
+    fn apply_search_backend(&mut self, backend: &str) {
+        let result = (|| -> Result<String, String> {
+            let mut settings = Settings::load_sync()
+                .map_err(|error| format!("Failed to load settings: {error}"))?;
+            settings.preferred_search_backend = backend.to_string();
+            settings
+                .save_sync()
+                .map_err(|error| format!("Failed to save search backend: {error}"))?;
+            let mut message = format!("Search backend set to {backend}.");
+            if self.config.resolve_network_mode() == clawde_core::NetworkMode::Private
+                && backend != "searxng"
+            {
+                message.push_str(" Private mode still forces SearXNG for WebSearch.");
             }
-            clawde_core::NetworkMode::Offline => "offline (network blocked)",
-        };
-        self.status_message = Some(format!("Network mode: {}.", label));
+            if std::env::var("PREFERRED_SEARCH_BACKEND")
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                message.push_str(
+                    " PREFERRED_SEARCH_BACKEND is set in the environment and overrides this preference.",
+                );
+            }
+            Ok(message)
+        })();
+        match result {
+            Ok(message) => {
+                self.network_search_panel.set_backend(backend);
+                self.network_search_panel
+                    .set_message(PopupMessageKind::Success, message.clone());
+                self.status_message = Some(message);
+            }
+            Err(error) => {
+                self.network_search_panel
+                    .set_message(PopupMessageKind::Error, error.clone());
+                self.status_message = Some(error);
+            }
+        }
+    }
+
+    /// Persist the SearXNG endpoint list (global settings) and mirror the
+    /// result into the Network & search panel.
+    fn apply_searxng_urls(&mut self, urls: &[String]) {
+        let result = (|| -> Result<String, String> {
+            let mut settings = Settings::load_sync()
+                .map_err(|error| format!("Failed to load settings: {error}"))?;
+            settings.searxng_urls = urls.to_vec();
+            settings
+                .save_sync()
+                .map_err(|error| format!("Failed to save SearXNG endpoints: {error}"))?;
+            let shown = if urls.is_empty() {
+                "(cleared)".to_string()
+            } else {
+                urls.join(", ")
+            };
+            let mut message = format!("SearXNG endpoints: {shown}.");
+            if std::env::var("SEARXNG_URL")
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                message.push_str(
+                    " SEARXNG_URL is set in the environment and overrides the saved list.",
+                );
+            }
+            Ok(message)
+        })();
+        match result {
+            Ok(message) => {
+                self.network_search_panel.set_urls(urls.to_vec());
+                self.network_search_panel
+                    .set_message(PopupMessageKind::Success, message.clone());
+                self.status_message = Some(message);
+            }
+            Err(error) => {
+                self.network_search_panel
+                    .set_message(PopupMessageKind::Error, error.clone());
+                self.status_message = Some(error);
+            }
+        }
+    }
+
+    /// Apply an action returned by the Network & search panel.
+    fn handle_network_search_action(
+        &mut self,
+        action: Option<crate::network_search_panel::NetworkSearchAction>,
+    ) {
+        use crate::network_search_panel::NetworkSearchAction;
+        match action {
+            Some(NetworkSearchAction::ApplyMode(mode)) => {
+                self.apply_network_mode(mode);
+                self.network_search_panel.set_mode(mode);
+                let message = format!("Network mode: {}.", network_mode_status_label(mode));
+                self.network_search_panel
+                    .set_message(PopupMessageKind::Success, message);
+            }
+            Some(NetworkSearchAction::ApplyBackend(backend)) => {
+                self.apply_search_backend(&backend);
+            }
+            Some(NetworkSearchAction::SaveUrls(urls)) => {
+                self.apply_searxng_urls(&urls);
+            }
+            None => {}
+        }
     }
 
     /// Persist the dialog's request options immediately, mirroring the Mode
@@ -5341,6 +5487,11 @@ impl App {
         };
         let cmd = cmd.as_str();
 
+        // `/network <args>` subcommands (`public`, `backend searxng`, ...) run
+        // at the commands layer; only bare `/network` opens the TUI panel.
+        if cmd == "network" && !args.trim().is_empty() {
+            return false;
+        }
         // Quick network-mode switches: /online, /private and /offline apply
         // and persist the mode immediately without opening a screen.
         if cmd == "online" {
@@ -5959,6 +6110,10 @@ impl App {
                 self.settings_screen.open(cwd);
                 true
             }
+            "network" => {
+                self.open_network_search_panel();
+                true
+            }
             "theme" => {
                 let current = match &self.config.theme {
                     Theme::Dark => "dark",
@@ -6407,6 +6562,7 @@ impl App {
         self.elicitation.close();
         self.ask_user_dialog.close();
         self.settings_screen.close();
+        self.network_search_panel.close();
         self.theme_screen.close();
         self.theme_creator.close();
         self.mode_panel.close();
@@ -6454,6 +6610,7 @@ impl App {
             || self.theme_screen.visible
             || self.theme_creator.visible
             || self.mode_panel.visible
+            || self.network_search_panel.visible
             || self.rustail_editor.visible
             || self.agents_editor.visible
             || self.skills_editor.visible
@@ -10307,6 +10464,16 @@ impl App {
             return false;
         }
 
+        // Network & search panel intercepts keys.
+        if self.network_search_panel.visible {
+            let action = crate::network_search_panel::handle_network_search_key(
+                &mut self.network_search_panel,
+                key,
+            );
+            self.handle_network_search_action(action);
+            return false;
+        }
+
         // Settings screen intercepts keys
         if self.settings_screen.visible {
             crate::settings_screen::handle_settings_key(
@@ -10315,6 +10482,12 @@ impl App {
                 key,
                 self.prompt_input.vim_enabled,
             );
+            // The settings screen can change networkMode directly in the live
+            // config; mirror it into the session runtime so tools update now.
+            let mode = self.config.resolve_network_mode();
+            if mode != self.network_mode {
+                self.sync_network_mode_runtime(mode);
+            }
             return false;
         }
 
@@ -12804,6 +12977,12 @@ impl App {
                 }
                 false
             }
+            "openNetworkSearch" => {
+                if !self.is_streaming {
+                    self.open_network_search_panel();
+                }
+                false
+            }
             "openSettings" => {
                 self.intercept_slash_command("settings");
                 false
@@ -13377,7 +13556,12 @@ impl App {
     /// are intentionally excluded so the caller falls back to the input-area
     /// heuristic instead of treating every click as "inside".
     fn get_active_popup_rect(&self) -> Option<ratatui::layout::Rect> {
-        if self.key_input_dialog.visible {
+        if self.network_search_panel.visible {
+            let r = self.network_search_panel.last_rect.get();
+            if r.area() > 0 {
+                return Some(r);
+            }
+        } else if self.key_input_dialog.visible {
             let r = self.key_input_dialog.last_rect.get();
             if r.area() > 0 {
                 return Some(r);
@@ -14215,6 +14399,7 @@ impl App {
             || self.spec_review.visible
             || self.compare_dialog.visible
             || self.mode_panel.visible
+            || self.network_search_panel.visible
             || self.file_injection_dialog.visible
             || self.credential_import.visible
             || self.settings_screen.visible
@@ -20881,6 +21066,177 @@ mod tests {
             clawde_core::NetworkMode::Offline
         );
         assert!(clawde_core::is_network_blocked());
+        clawde_core::set_network_blocked(was_blocked);
+    }
+
+    #[test]
+    fn bare_network_command_and_shortcut_open_panel() {
+        let _home = TestHome::acquire();
+        let mut app = make_app();
+        assert!(!app.network_search_panel.visible);
+        assert!(app.intercept_slash_command_with_args("network", ""));
+        assert!(app.network_search_panel.visible);
+        app.network_search_panel.close();
+
+        // Alt+Shift+S (openNetworkSearch) routes to the same panel.
+        app.handle_keybinding_action("openNetworkSearch");
+        assert!(app.network_search_panel.visible);
+
+        // Subcommands stay at the commands layer so headless/CLI can run them.
+        assert!(!app.intercept_slash_command_with_args("network", "status"));
+    }
+
+    #[test]
+    fn network_panel_applies_mode_backend_and_searxng_urls() {
+        let _home = TestHome::acquire();
+        let was_blocked = clawde_core::is_network_blocked();
+        let mut app = make_app();
+        app.intercept_slash_command("network");
+        assert!(app.network_search_panel.visible);
+
+        // Row 1 is Private. Down from row 0 (Public) selects it.
+        app.handle_key_event(press_key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        assert_eq!(app.network_mode, clawde_core::NetworkMode::Private);
+        assert_eq!(
+            app.network_search_panel.mode,
+            clawde_core::NetworkMode::Private
+        );
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .config
+                .resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        assert!(app.network_search_panel.visible, "panel stays open");
+        assert!(!clawde_core::is_network_blocked());
+
+        // Row 4 is SearXNG. Apply it and persist preferredSearchBackend.
+        app.network_search_panel.selected = 4;
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.network_search_panel.preferred_backend, "searxng");
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .preferred_search_backend,
+            "searxng"
+        );
+
+        // Edit the SearXNG endpoint in place and save with Enter.
+        app.handle_key_event(press_key(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(app.network_search_panel.editing_urls);
+        for c in "http://searx.example:8765".chars() {
+            app.handle_key_event(press_key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.network_search_panel.editing_urls);
+        assert_eq!(
+            app.network_search_panel.searxng_urls,
+            vec!["http://searx.example:8765".to_string()]
+        );
+        assert_eq!(
+            Settings::load_sync().expect("settings load").searxng_urls,
+            vec!["http://searx.example:8765".to_string()]
+        );
+
+        // Row 2 is Offline; applying it sets the global block flag.
+        app.network_search_panel.selected = 2;
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Offline
+        );
+        assert!(clawde_core::is_network_blocked());
+
+        app.handle_key_event(press_key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.network_search_panel.visible);
+        clawde_core::set_network_blocked(was_blocked);
+    }
+
+    #[test]
+    fn settings_network_mode_toggle_syncs_app_runtime() {
+        let _home = TestHome::acquire();
+        let was_blocked = clawde_core::is_network_blocked();
+        let mut app = make_app();
+        assert!(app.intercept_slash_command("settings"));
+        app.settings_screen.search_query = "Network mode".to_string();
+        app.settings_screen.selected_idx = 0;
+
+        // Public -> Private.
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.settings_screen.network_mode, "private",
+            "filtered first row must be the networkMode entry"
+        );
+        assert_eq!(app.network_mode, clawde_core::NetworkMode::Private);
+        assert_eq!(
+            app.config.resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+        assert!(!clawde_core::is_network_blocked());
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .config
+                .resolve_network_mode(),
+            clawde_core::NetworkMode::Private
+        );
+
+        // Private -> Offline sets the live global block flag.
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.network_mode, clawde_core::NetworkMode::Offline);
+        assert!(clawde_core::is_network_blocked());
+
+        // Offline -> Public clears it again.
+        app.handle_key_event(press_key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.network_mode, clawde_core::NetworkMode::Public);
+        assert!(!clawde_core::is_network_blocked());
+        clawde_core::set_network_blocked(was_blocked);
+    }
+
+    #[test]
+    fn network_mode_change_requests_mcp_reconnect_when_servers_exist() {
+        let _home = TestHome::acquire();
+        let was_blocked = clawde_core::is_network_blocked();
+        let mut app = make_app();
+        app.config
+            .mcp_servers
+            .push(clawde_core::config::McpServerConfig {
+                name: "github".to_string(),
+                command: None,
+                args: vec![],
+                env: std::collections::HashMap::new(),
+                url: Some("http://192.168.1.45:3007/mcp".to_string()),
+                server_type: "http".to_string(),
+                origin: clawde_core::config::McpServerOrigin::User,
+                tools: vec![],
+                read_only_tools: vec![],
+                allow_in_private: true,
+            });
+        app.pending_mcp_reconnect = false;
+
+        // Private <-> public <-> offline must rebuild the MCP manager: private
+        // starts only allowInPrivate servers, public starts all, offline none.
+        app.apply_network_mode(clawde_core::NetworkMode::Private);
+        assert!(app.take_pending_mcp_reconnect());
+        app.apply_network_mode(clawde_core::NetworkMode::Public);
+        assert!(app.take_pending_mcp_reconnect());
+        app.apply_network_mode(clawde_core::NetworkMode::Offline);
+        assert!(app.take_pending_mcp_reconnect());
+
+        // Re-applying the same mode is a no-op; no servers means no reconnect.
+        app.pending_mcp_reconnect = false;
+        app.apply_network_mode(clawde_core::NetworkMode::Offline);
+        assert!(!app.take_pending_mcp_reconnect());
+        app.config.mcp_servers.clear();
+        app.apply_network_mode(clawde_core::NetworkMode::Public);
+        assert!(!app.take_pending_mcp_reconnect());
+
         clawde_core::set_network_blocked(was_blocked);
     }
 

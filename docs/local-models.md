@@ -154,7 +154,7 @@ Clawde's default `public` network mode keeps tools and web access available.
 local ACP profile above intentionally uses offline mode so external privacy
 apps cannot send online tool requests through that endpoint. The network mode
 is independent of the Ollama provider (`config.networkMode`, commands
-`/online`, `/private`, `/offline`).
+`/online`, `/private`, `/offline`, TUI panel `/network` or `Alt+Shift+S`).
 
 ---
 

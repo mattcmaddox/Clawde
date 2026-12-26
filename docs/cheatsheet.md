@@ -52,6 +52,7 @@ The essentials. Type `/command` at the prompt. For everything else, type `/help`
 | `/online` | Quick-switch to public network mode (network tools allowed) |
 | `/private` | Quick-switch to private network mode (strict SearXNG WebSearch only; direct tools blocked) |
 | `/offline` | Quick-switch to offline network mode (network tools blocked) |
+| `/network` | Open the Network & search panel: pick Public / Private / Offline, search backend, and SearXNG endpoints; also `/network status`, `backend <name>`, `searxng <urls|clear>` |
 
 ## Code & git
 
@@ -123,7 +124,8 @@ Guest-link management lives under `/chat`, not `/katban` — old `/katban link .
 | `Enter` | Submit your message |
 | `Shift+Enter` | New line (multi-line message) |
 | `Ctrl+K` | Command palette (search any command) |
-| `Ctrl+,` | Open settings |
+| `Ctrl+,` | Open settings (includes the Network mode row) |
+| `Alt+Shift+S` | Open the Network & search panel (mode, search backend, SearXNG endpoint) |
 | `Alt+J / Alt+K` | Free models (dropdown) |
 | `Alt+H / Alt+L` | Reasoning down / up (clamped) |
 | `Alt+R` | Search command history |

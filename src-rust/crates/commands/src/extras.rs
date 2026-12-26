@@ -13,6 +13,7 @@ pub struct OllamaCommand;
 pub struct OnlineCommand;
 pub struct PrivateCommand;
 pub struct OfflineCommand;
+pub struct NetworkCommand;
 
 fn apply_network_mode_command(
     ctx: &mut CommandContext,
@@ -100,6 +101,228 @@ impl SlashCommand for OfflineCommand {
 
     async fn execute(&self, _args: &str, ctx: &mut CommandContext) -> CommandResult {
         apply_network_mode_command(ctx, clawde_core::NetworkMode::Offline)
+    }
+}
+
+/// Report the live network mode and resolved web-search configuration.
+fn network_status_report(ctx: &CommandContext) -> String {
+    let settings = Settings::load_effective_sync(&ctx.working_dir);
+    let env_backend = std::env::var("PREFERRED_SEARCH_BACKEND").ok();
+    let env_url = std::env::var("SEARXNG_URL").ok();
+    let resolved = clawde_tools::web_search::resolve_search_config(
+        env_backend.as_deref(),
+        env_url.as_deref(),
+        &settings,
+    );
+    let mode = ctx.config.resolve_network_mode();
+    let mode_label = match mode {
+        clawde_core::NetworkMode::Public => "public (network tools allowed)",
+        clawde_core::NetworkMode::Private => {
+            "private (WebSearch via strict SearXNG only; other network tools blocked)"
+        }
+        clawde_core::NetworkMode::Offline => "offline (network blocked)",
+    };
+    let preferred = resolved.preferred_backend.as_deref().unwrap_or("auto");
+    let effective = if mode == clawde_core::NetworkMode::Private {
+        "searxng (forced by private mode)".to_string()
+    } else {
+        preferred.to_string()
+    };
+    let endpoints = if resolved.searxng_urls.is_empty() {
+        "(none)".to_string()
+    } else {
+        resolved.searxng_urls.join(", ")
+    };
+    let last = clawde_tools::web_search::get_last_search_backend();
+    let last_line = if last.is_empty() {
+        "none yet in this session".to_string()
+    } else {
+        last
+    };
+    format!(
+        "Network mode: {mode_label}\n\
+         Web search backend: {effective} (saved preference: {preferred})\n\
+         SearXNG endpoints: {endpoints}\n\
+         Last search backend: {last_line}\n\
+         TUI: /network opens the Network & search panel (Alt+Shift+S).\n\
+         Set with: /network public|private|offline · /network backend auto|searxng|firecrawl|duckduckgo · /network searxng <url[,url...]|clear"
+    )
+}
+
+// ---- /network -------------------------------------------------------------
+
+#[async_trait]
+impl SlashCommand for NetworkCommand {
+    fn name(&self) -> &str {
+        "network"
+    }
+    fn aliases(&self) -> Vec<&str> {
+        vec!["net"]
+    }
+    fn description(&self) -> &str {
+        "Open the network & search panel, or set network mode and web search options"
+    }
+    fn arg_completions(&self, partial: &str) -> Vec<ArgCompletion> {
+        let prefix = partial.trim().to_ascii_lowercase();
+        [
+            (
+                "status",
+                "Show the current network mode and web search configuration",
+            ),
+            (
+                "public",
+                "Apply public network mode (network tools allowed)",
+            ),
+            (
+                "private",
+                "Apply private network mode (SearXNG-only WebSearch, no direct tools)",
+            ),
+            (
+                "offline",
+                "Apply offline network mode (network tools blocked)",
+            ),
+            (
+                "backend",
+                "Set the search backend: /network backend <auto|searxng|firecrawl|duckduckgo>",
+            ),
+            (
+                "searxng",
+                "Set SearXNG endpoints: /network searxng <url[,url...]|clear>",
+            ),
+        ]
+        .into_iter()
+        .filter(|(value, _)| value.starts_with(prefix.as_str()))
+        .map(|(value, description)| ArgCompletion {
+            value: value.into(),
+            description: description.into(),
+            available: true,
+        })
+        .collect()
+    }
+    fn help(&self) -> &str {
+        "Usage: /network [status|public|private|offline|backend <name>|searxng <urls|clear>]\n\n\
+         Bare /network opens the interactive Network & search panel in the TUI\n\
+         (also Alt+Shift+S): pick Public, Private or Offline, choose the web search\n\
+         backend, and edit the SearXNG endpoints in place.\n\n\
+         Subcommands:\n\
+           /network status                    — show the current configuration\n\
+           /network public|private|offline    — apply and persist the network mode\n\
+           /network backend <name>            — auto, searxng, firecrawl, duckduckgo\n\
+           /network searxng <url[,url...]>    — set and persist SearXNG base URLs\n\
+           /network searxng clear             — remove saved SearXNG base URLs\n\n\
+         Private network mode forces strict SearXNG for WebSearch regardless of\n\
+         the saved backend preference."
+    }
+
+    async fn execute(&self, args: &str, ctx: &mut CommandContext) -> CommandResult {
+        let arg = args.trim();
+        let lower = arg.to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "status" => CommandResult::Message(network_status_report(ctx)),
+            "public" | "online" => {
+                apply_network_mode_command(ctx, clawde_core::NetworkMode::Public)
+            }
+            "private" => apply_network_mode_command(ctx, clawde_core::NetworkMode::Private),
+            "offline" | "isolated" => {
+                apply_network_mode_command(ctx, clawde_core::NetworkMode::Offline)
+            }
+            _ => {
+                let mut parts = arg.splitn(2, char::is_whitespace);
+                let head = parts.next().unwrap_or_default().to_ascii_lowercase();
+                let rest = parts.next().unwrap_or_default().trim();
+                match head.as_str() {
+                    "backend" | "search" => {
+                        let backend = rest.to_ascii_lowercase();
+                        if !matches!(
+                            backend.as_str(),
+                            "auto" | "searxng" | "firecrawl" | "duckduckgo"
+                        ) {
+                            return CommandResult::Error(format!(
+                                "Unknown search backend '{}'. Valid values: auto, searxng, firecrawl, duckduckgo.",
+                                rest
+                            ));
+                        }
+                        let mut settings = match Settings::load_sync() {
+                            Ok(settings) => settings,
+                            Err(error) => {
+                                return CommandResult::Error(format!(
+                                    "Failed to load settings: {error}"
+                                ));
+                            }
+                        };
+                        settings.preferred_search_backend = backend.clone();
+                        if let Err(error) = settings.save_sync() {
+                            return CommandResult::Error(format!(
+                                "Failed to persist search backend: {error}"
+                            ));
+                        }
+                        let mut message = format!("Search backend set to {backend}.");
+                        if ctx.config.resolve_network_mode()
+                            == clawde_core::NetworkMode::Private
+                            && backend != "searxng"
+                        {
+                            message.push_str(
+                                " Private network mode still forces strict SearXNG for WebSearch.",
+                            );
+                        }
+                        if std::env::var("PREFERRED_SEARCH_BACKEND")
+                            .ok()
+                            .is_some_and(|value| !value.trim().is_empty())
+                        {
+                            message.push_str(
+                                " PREFERRED_SEARCH_BACKEND is set in the environment and overrides this preference.",
+                            );
+                        }
+                        CommandResult::Message(message)
+                    }
+                    "searxng" => {
+                        let urls = if rest.eq_ignore_ascii_case("clear")
+                            || rest.eq_ignore_ascii_case("none")
+                        {
+                            Vec::new()
+                        } else {
+                            match clawde_tools::web_search::parse_searxng_url_list(rest) {
+                                Ok(urls) => urls,
+                                Err(error) => return CommandResult::Error(error),
+                            }
+                        };
+                        let mut settings = match Settings::load_sync() {
+                            Ok(settings) => settings,
+                            Err(error) => {
+                                return CommandResult::Error(format!(
+                                    "Failed to load settings: {error}"
+                                ));
+                            }
+                        };
+                        settings.searxng_urls = urls.clone();
+                        if let Err(error) = settings.save_sync() {
+                            return CommandResult::Error(format!(
+                                "Failed to persist SearXNG endpoints: {error}"
+                            ));
+                        }
+                        let shown = if urls.is_empty() {
+                            "(cleared)".to_string()
+                        } else {
+                            urls.join(", ")
+                        };
+                        let mut message = format!("SearXNG endpoints: {shown}.");
+                        if std::env::var("SEARXNG_URL")
+                            .ok()
+                            .is_some_and(|value| !value.trim().is_empty())
+                        {
+                            message.push_str(
+                                " SEARXNG_URL is set in the environment and overrides the saved list.",
+                            );
+                        }
+                        CommandResult::Message(message)
+                    }
+                    _ => CommandResult::Error(
+                        "Usage: /network [status|public|private|offline|backend <name>|searxng <urls|clear>]"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
     }
 }
 
@@ -862,6 +1085,67 @@ mod tests {
             clawde_core::NetworkMode::Private
         );
         clawde_core::set_network_blocked(was_blocked);
+    }
+
+    #[tokio::test]
+    async fn network_command_reports_and_sets_search_options() {
+        let _home = crate::keys::tests::TestHome::new();
+        let mut ctx = test_ctx();
+        assert!(crate::find_command("network").is_some());
+
+        let result = NetworkCommand.execute("status", &mut ctx).await;
+        let CommandResult::Message(report) = result else {
+            panic!("expected status report, got {result:?}");
+        };
+        assert!(report.contains("Network mode: public"));
+        assert!(report.contains("Web search backend: auto"));
+        assert!(report.contains("/network"));
+
+        let result = NetworkCommand.execute("backend searxng", &mut ctx).await;
+        let CommandResult::Message(message) = result else {
+            panic!("expected backend confirmation, got {result:?}");
+        };
+        assert!(message.contains("Search backend set to searxng"));
+        assert_eq!(
+            Settings::load_sync()
+                .expect("settings load")
+                .preferred_search_backend,
+            "searxng"
+        );
+
+        let result = NetworkCommand
+            .execute(
+                "searxng http://one.example:8765/, http://two.example:8765",
+                &mut ctx,
+            )
+            .await;
+        let CommandResult::Message(message) = result else {
+            panic!("expected endpoint confirmation, got {result:?}");
+        };
+        assert!(message.contains("http://one.example:8765, http://two.example:8765"));
+        assert_eq!(
+            Settings::load_sync().expect("settings load").searxng_urls,
+            vec![
+                "http://one.example:8765".to_string(),
+                "http://two.example:8765".to_string()
+            ]
+        );
+
+        let result = NetworkCommand
+            .execute("searxng ftp://bad.example", &mut ctx)
+            .await;
+        assert!(matches!(result, CommandResult::Error(ref e) if e.contains("Invalid SearXNG URL")));
+        let result = NetworkCommand.execute("backend bogus", &mut ctx).await;
+        assert!(
+            matches!(result, CommandResult::Error(ref e) if e.contains("Unknown search backend"))
+        );
+
+        let result = NetworkCommand.execute("searxng clear", &mut ctx).await;
+        assert!(matches!(result, CommandResult::Message(ref m) if m.contains("cleared")));
+        assert!(Settings::load_sync()
+            .expect("settings load")
+            .searxng_urls
+            .is_empty());
     }
 
     #[tokio::test]

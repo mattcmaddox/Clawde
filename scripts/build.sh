@@ -418,6 +418,22 @@ release() {
     [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || die "release requires --version vMAJOR.MINOR.PATCH"
     require_signing_key >/dev/null
+    # Release builds from this working tree, not from a checkout of the tag, so
+    # uncommitted source or packaging inputs would ship code that is not in the
+    # tag. Refuse tracked modifications anywhere and untracked files under the
+    # build/packaging inputs; ignored files and root scratch notes never ship.
+    local dirty
+    dirty="$({
+        git -C "$REPO_ROOT" status --porcelain --untracked-files=no
+        git -C "$REPO_ROOT" ls-files --others --exclude-standard -- \
+            src-rust scripts install.sh LICENSE.md NOTICE npm docs
+    })"
+    if [[ -n "$dirty" ]]; then
+        echo "error: uncommitted release inputs — commit or remove these first:" >&2
+        printf '%s\n' "$dirty" >&2
+        echo "  (a release builds this working tree, not the tag)" >&2
+        exit 1
+    fi
     if (( publish_only )); then
         echo ":: Publishing $version from existing dist/ artifacts."
     else

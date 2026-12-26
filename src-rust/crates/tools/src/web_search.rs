@@ -375,6 +375,29 @@ fn normalize_searxng_base_url(raw: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+/// Parse a comma-separated SearXNG endpoint list into normalized base URLs.
+///
+/// Empty entries are ignored and duplicates are dropped. Any invalid entry
+/// fails the whole list so a typo cannot be silently discarded on save.
+pub fn parse_searxng_url_list(raw: &str) -> Result<Vec<String>, String> {
+    let mut urls = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(normalized) = normalize_searxng_base_url(trimmed) else {
+            return Err(format!(
+                "Invalid SearXNG URL '{trimmed}' — use http:// or https:// without credentials, query, or fragment."
+            ));
+        };
+        if !urls.contains(&normalized) {
+            urls.push(normalized);
+        }
+    }
+    Ok(urls)
+}
+
 fn resolve_searxng_urls(env_value: Option<&str>, persisted: &[String]) -> Vec<String> {
     let from_env = env_value.map(parse_comma_separated).unwrap_or_default();
     let source = if from_env.is_empty() {
@@ -439,13 +462,6 @@ pub fn check_backend_configured_with_settings(
         }
         other => Err(format!("Unknown search backend '{}'", other)),
     }
-}
-
-/// Check if a specific search backend is properly configured. Uses the global
-/// settings snapshot; the settings screen calls the settings-aware variant.
-pub fn check_backend_configured(backend: &str) -> Result<(), String> {
-    let settings = Settings::load_sync().unwrap_or_default();
-    check_backend_configured_with_settings(backend, &settings)
 }
 
 /// Public API: return the last search backend name.
@@ -1383,6 +1399,37 @@ mod tests {
             Ok(requests)
         });
         (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn searxng_url_list_normalizes_dedupes_and_rejects_bad_entries() {
+        let parsed = parse_searxng_url_list(
+            " http://one.example:8765/ , , http://two.example:8765 , http://one.example:8765 ",
+        )
+        .expect("valid list");
+        assert_eq!(
+            parsed,
+            vec![
+                "http://one.example:8765".to_string(),
+                "http://two.example:8765".to_string()
+            ]
+        );
+        assert!(parse_searxng_url_list("  , ")
+            .expect("empty list")
+            .is_empty());
+
+        for bad in [
+            "ftp://one.example",
+            "http://user:pass@one.example",
+            "http://one.example?q=1",
+            "http://one.example#frag",
+            "not-a-url",
+        ] {
+            let error = parse_searxng_url_list(bad).expect_err("must reject invalid URL");
+            assert!(error.contains("Invalid SearXNG URL"), "{error}");
+        }
+        // One bad entry rejects the whole list instead of dropping it.
+        assert!(parse_searxng_url_list("http://good.example, ftp://bad.example").is_err());
     }
 
     #[test]

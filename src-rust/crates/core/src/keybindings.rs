@@ -361,6 +361,9 @@ pub fn default_bindings() -> Vec<ParsedBinding> {
         // App shortcuts
         ("alt+m", "openModelPicker", KeyContext::Chat),
         ("alt+shift+m", "openModePicker", KeyContext::Chat),
+        // Alt+Shift+S opens the Network & search panel (network mode, web
+        // search backend, SearXNG endpoints).
+        ("alt+shift+s", "openNetworkSearch", KeyContext::Chat),
         ("ctrl+,", "openSettings", KeyContext::Chat),
         ("ctrl+k", "openCommandPalette", KeyContext::Chat),
         // ========== FREE MODE UPSTREAM CYCLE ==========
